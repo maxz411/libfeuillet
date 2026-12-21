@@ -125,6 +125,11 @@ impl<T> Viewport<T> {
             return;
         }
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        // Recomputing the scroll for the same zoom only adds rounding, which
+        // can move a half-pixel origin by a whole pixel.
+        if zoom == self.zoom {
+            return;
+        }
         let under_anchor = (anchor.to_vec2() - self.logical_origin()) / self.zoom;
         self.moving(|v| {
             v.zoom = zoom;
