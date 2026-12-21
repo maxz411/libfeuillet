@@ -3,7 +3,9 @@
 use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
-use feuillet_page::{DisplayList, GlyphRun, ImageOp, Op, PathPaint, PixelRect, RunGlyph, Source};
+use feuillet_page::{
+    DisplayList, GlyphRun, ImageOp, Op, PathPaint, PixelRect, Raster, RunGlyph, Source,
+};
 use hayro::vello_cpu::{
     Image as CpuImage, ImageSource, PixelMetadata, Pixmap, RenderContext,
     peniko::{ImageAlphaType as CpuAlphaType, ImageQuality as CpuQuality, ImageSampler},
@@ -129,7 +131,7 @@ impl Laid {
                     }
                 },
                 Op::Image(image) => {
-                    if let Some(piece) = self.shared.rasters.piece(image, to_device, visible) {
+                    for piece in self.shared.rasters.pieces(image, to_device, visible) {
                         canvas.image(&piece, to_device * image.transform * piece.transform);
                     }
                 }
@@ -336,27 +338,29 @@ const GRID: u32 = 512;
 
 impl Rasters {
     /// The part of an image that `visible` (in device pixels) shows, decoded
-    /// at the resolution `to_device` (from page points) shows it at.
-    fn piece(&self, image: &ImageOp, to_device: Affine, visible: Rect) -> Option<Arc<Piece>> {
+    /// at the resolution `to_device` (from page points) shows it at, in
+    /// pieces of at most [`MAX_PIECE`] pixels a side.
+    fn pieces(&self, image: &ImageOp, to_device: Affine, visible: Rect) -> Vec<Arc<Piece>> {
         let raster = &image.raster;
         let (width, height) = raster.size();
         if width == 0 || height == 0 {
-            return None;
+            return Vec::new();
         }
         let to_pixels = to_device * image.transform;
         let [a, b, c, d, ..] = to_pixels.as_coeffs();
         let shown = a.hypot(b).max(c.hypot(d));
         if !shown.is_finite() || shown <= 0. || to_pixels.determinant() == 0. {
-            return None;
+            return Vec::new();
         }
         let area = to_pixels
             .inverse()
             .transform_rect_bbox(visible)
             .intersect(Rect::new(0., 0., width.into(), height.into()));
         if area.is_zero_area() || !area.is_finite() {
-            return None;
+            return Vec::new();
         }
-        // The coarsest power of two that still has a pixel per pixel shown.
+        // The coarsest power of two that still has a pixel per pixel shown,
+        // coarser only if what is shown wouldn't fit the cache.
         let mut reduction = 1u32;
         while reduction < 1 << 12 && f64::from(reduction * 2) * shown <= 1. {
             reduction *= 2;
@@ -373,23 +377,45 @@ impl Rasters {
                 .div_ceil(cell)
                 .saturating_mul(cell)
                 .min(height);
-            let region = PixelRect {
-                x: x0,
-                y: y0,
-                width: x1.saturating_sub(x0),
-                height: y1.saturating_sub(y0),
-            };
-            if region
-                .width
-                .div_ceil(reduction)
-                .max(region.height.div_ceil(reduction))
-                <= MAX_PIECE
-                || reduction >= 1 << 12
-            {
-                break region;
+            let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
+            let bytes = w.div_ceil(reduction) as usize * h.div_ceil(reduction) as usize * 4;
+            if bytes <= MAX_RASTER_BYTES / 2 || reduction >= 1 << 12 {
+                break PixelRect {
+                    x: x0,
+                    y: y0,
+                    width: w,
+                    height: h,
+                };
             }
             reduction *= 2;
         };
+        // Cut on a grid of MAX_PIECE decoded pixels, a multiple of GRID.
+        let tile = MAX_PIECE.saturating_mul(reduction);
+        let (x1, y1) = (region.x + region.width, region.y + region.height);
+        let mut pieces = Vec::new();
+        let mut y = region.y;
+        while y < y1 {
+            let bottom = ((y / tile).saturating_add(1)).saturating_mul(tile).min(y1);
+            let mut x = region.x;
+            while x < x1 {
+                let right = ((x / tile).saturating_add(1)).saturating_mul(tile).min(x1);
+                let part = PixelRect {
+                    x,
+                    y,
+                    width: right - x,
+                    height: bottom - y,
+                };
+                pieces.extend(self.piece(&**raster, reduction, part));
+                x = right;
+            }
+            y = bottom;
+        }
+        pieces
+    }
+
+    /// A region of a picture decoded at `reduction`, from the cache if it
+    /// was decoded lately.
+    fn piece(&self, raster: &dyn Raster, reduction: u32, region: PixelRect) -> Option<Arc<Piece>> {
         if region.width == 0 || region.height == 0 {
             return None;
         }

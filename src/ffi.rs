@@ -1,5 +1,6 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
 use crate::arena::AppendArena;
+use crate::formats::FileKind;
 use crate::{
     Action, Annotation, DecryptionError, Destination, Document, Edit, EditError, Format, HitTester,
     Kind, LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier, OpenError, OpenOptions,
@@ -802,22 +803,26 @@ unsafe extern "C" fn feuillet_open_with(
         }
         // SAFETY: as above, for the file's data.
         let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-        // Room for a PDF layer's update up front, so the document keeps this copy.
-        let capacity = length
-            .checked_add(AppendArena::TAIL_CAPACITY)
-            .ok_or_else(|| OpenError::Damaged("too large".into()))?;
-        let mut copy = Vec::with_capacity(capacity);
-        copy.extend_from_slice(data);
-        Document::open(
-            copy,
-            &OpenOptions {
-                format: named,
-                password,
-                layout: FeuilletLayout::options(layout),
-                resources: resources.as_ref().map(|r| r as &dyn Resources),
-                fonts: &[],
-            },
-        )
+        let options = OpenOptions {
+            format: named,
+            password,
+            layout: FeuilletLayout::options(layout),
+            resources: resources.as_ref().map(|r| r as &dyn Resources),
+            fonts: &[],
+        };
+        match FileKind::of(data, &options)? {
+            FileKind::Pdf { detected } => {
+                // Room for a PDF layer's update up front, so the document
+                // keeps this copy.
+                let capacity = length
+                    .checked_add(AppendArena::TAIL_CAPACITY)
+                    .ok_or_else(|| OpenError::Damaged("too large".into()))?;
+                let mut copy = Vec::with_capacity(capacity);
+                copy.extend_from_slice(data);
+                Document::open_pdf(copy, password, detected)
+            }
+            FileKind::Laid(format) => Document::open_laid(format, data.into(), &options),
+        }
     };
     let (document, status) = match catch_unwind(AssertUnwindSafe(open)) {
         Ok(Ok(document)) => (Box::into_raw(Box::new(document)), OPENED),

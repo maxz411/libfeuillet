@@ -2,7 +2,7 @@
 name = "libfeuillet"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.96"
+rust-version = "1.92"
 description = "A wgpu-rendered PDF viewer for embedding in other apps"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/maxz411/libfeuillet"

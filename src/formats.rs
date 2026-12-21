@@ -44,23 +44,31 @@ impl Document {
     /// as [`Document::new`] does, and is [`OpenError::Unsupported`] if it
     /// isn't one.
     pub fn open(data: Vec<u8>, options: &OpenOptions<'_>) -> Result<Self, OpenError> {
-        let detected = options.format.or_else(|| Format::detect(&data));
-        match detected.unwrap_or(Format::Pdf) {
-            Format::Pdf => {
-                Self::new_with_password(data, options.password).map_err(|error| match error {
-                    LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
-                        OpenError::Password
-                    }
-                    _ if detected.is_none() => OpenError::Unsupported("unrecognised format".into()),
-                    other => OpenError::Damaged(other.to_string()),
-                })
-            }
-            format => {
-                let bytes: Arc<[u8]> = data.into();
-                let source = source(format, bytes.clone(), options)?;
-                Ok(Self::from_source(source, bytes))
-            }
+        match FileKind::of(&data, options)? {
+            FileKind::Pdf { detected } => Self::open_pdf(data, options.password, detected),
+            FileKind::Laid(format) => Self::open_laid(format, data.into(), options),
         }
+    }
+
+    pub(crate) fn open_pdf(
+        data: Vec<u8>,
+        password: &str,
+        detected: bool,
+    ) -> Result<Self, OpenError> {
+        Self::new_with_password(data, password).map_err(|error| match error {
+            LoadPdfError::Decryption(DecryptionError::PasswordProtected) => OpenError::Password,
+            _ if !detected => OpenError::Unsupported("unrecognised format".into()),
+            other => OpenError::Damaged(other.to_string()),
+        })
+    }
+
+    pub(crate) fn open_laid(
+        format: Format,
+        bytes: Arc<[u8]>,
+        options: &OpenOptions<'_>,
+    ) -> Result<Self, OpenError> {
+        let source = source(format, bytes.clone(), options)?;
+        Ok(Self::from_source(source, bytes))
     }
 
     /// A document of pages from any [`Source`], such as a format libfeuillet
@@ -173,7 +181,35 @@ impl Document {
 }
 
 /// Opens a format that isn't PDF as a [`Source`].
-pub(crate) fn source(
+/// What [`Document::open`] reads a file as.
+pub(crate) enum FileKind {
+    /// A PDF, `detected` from its header or named, or tried as one.
+    Pdf { detected: bool },
+    /// Another format this build includes.
+    Laid(Format),
+}
+
+impl FileKind {
+    /// Refuses a format this build doesn't include.
+    pub(crate) fn of(data: &[u8], options: &OpenOptions<'_>) -> Result<Self, OpenError> {
+        const BUILT_IN: &[Format] = &[
+            #[cfg(feature = "djvu")]
+            Format::Djvu,
+            #[cfg(feature = "epub")]
+            Format::Epub,
+            #[cfg(feature = "markdown")]
+            Format::Markdown,
+        ];
+        match options.format.or_else(|| Format::detect(data)) {
+            None => Ok(Self::Pdf { detected: false }),
+            Some(Format::Pdf) => Ok(Self::Pdf { detected: true }),
+            Some(format) if BUILT_IN.contains(&format) => Ok(Self::Laid(format)),
+            Some(format) => Err(OpenError::Unsupported(format!("{format:?} isn't built in"))),
+        }
+    }
+}
+
+fn source(
     format: Format,
     bytes: Arc<[u8]>,
     options: &OpenOptions<'_>,
