@@ -873,7 +873,8 @@ impl Renderer {
     /// IOSurface) without allocating an intermediate full-page image on
     /// unannotated pages. Preserves trailing stride padding bytes
     /// `[width * 4, stride)` on return (including on cancellation) and never
-    /// writes past `height * stride`.
+    /// writes past `height * stride`. The padding is copied aside while the
+    /// page draws, so keep `stride` close to `width * 4`.
     ///
     /// On [`SnapshotError::Cancelled`], pixel contents in `target` (within the
     /// rendered `width * 4` bytes per row) are unspecified and internal caches

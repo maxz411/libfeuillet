@@ -336,9 +336,12 @@ FeuilletPixelSize feuillet_snapshot_size(const FeuilletRenderer *renderer, size_
 // Renders directly into a caller-owned pixel buffer (for example a locked
 // IOSurface) without allocating an intermediate full-page image on unannotated
 // pages. stride is bytes per row (multiple of 4, at least width * 4), and
-// length must be at least height * stride. Preserves trailing padding bytes
-// [width * 4, stride) on return (including on cancellation) and never writes
-// past height * stride. cancel may be NULL. On FEUILLET_RENDER_CANCELLED,
+// length must be at least height * stride, all of it initialized memory.
+// Preserves trailing padding bytes [width * 4, stride) on return (including on
+// cancellation) and never writes past height * stride. The padding is copied
+// aside while the page draws, so keep stride close to width * 4: a tile of a
+// much wider canvas is cheaper drawn into its own buffer. cancel may be NULL.
+// On FEUILLET_RENDER_CANCELLED,
 // pixel contents within the first width * 4 bytes per row are unspecified and
 // internal caches remain consistent.
 FeuilletRenderStatus feuillet_render_into(const FeuilletRenderer *renderer, size_t page,
