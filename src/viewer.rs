@@ -419,11 +419,11 @@ impl Viewer {
 
             let has_dirty_complex = complex
                 .iter()
-                .any(|&(_, paper, _)| paper.y1 > dy0 && paper.y0 < dy1);
+                .any(|&(_, paper)| paper.y1 > dy0 && paper.y0 < dy1);
 
             if has_dirty_complex {
                 let mut scene = Scene::new();
-                for &(index, paper, _) in complex {
+                for &(index, paper) in complex {
                     if paper.y1 <= dy0 || paper.y0 >= dy1 {
                         continue;
                     }
@@ -504,7 +504,7 @@ impl Viewer {
             } else {
                 self.backend
                     .complex
-                    .retain(|i, (z, _)| *z == zoom && complex.iter().any(|(idx, ..)| i == idx));
+                    .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
             }
 
             if self
@@ -541,7 +541,7 @@ impl Viewer {
         let target = frame_tex.create_view(&Default::default());
         if !complex.is_empty() {
             let mut scene = Scene::new();
-            for &(index, paper, _) in complex {
+            for &(index, paper) in complex {
                 scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &paper);
                 let onto = Affine::translate(paper.origin().to_vec2()) * Affine::scale(zoom);
                 if let Content::Laid(laid) = &self.document.content {
@@ -564,7 +564,7 @@ impl Viewer {
             }
             self.backend
                 .complex
-                .retain(|i, (z, _)| *z == zoom && complex.iter().any(|(idx, ..)| i == idx));
+                .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
 
             let renderer = match &mut self.backend.renderer {
                 Some(renderer) => renderer,

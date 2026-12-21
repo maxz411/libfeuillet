@@ -1,7 +1,7 @@
-use std::collections::BTreeSet;
+use std::collections::{BTreeMap, BTreeSet};
 use std::sync::{Arc, OnceLock};
 
-use hayro_edit::{Annotation, Edit, Found, Layer};
+use hayro_edit::{Annotation, Edit, Editable, Expected, Found, Layer};
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, object::ObjectIdentifier, page::Page};
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{
@@ -14,7 +14,7 @@ use crate::Encryption;
 use crate::arena::AppendArena;
 use crate::cache::{SnapshotCache, SourceCachePool};
 use crate::device::{Cache, SceneDevice};
-use crate::hits::HitTester;
+use crate::hits::{HitTester, Shown};
 use crate::laid::Laid;
 
 /// A document of any format, laid out into fixed-size pages that can be
@@ -31,7 +31,7 @@ pub(crate) enum Content {
 
 /// Why an annotation edit didn't apply: hayro-edit's reasons, and a document
 /// that isn't a PDF.
-#[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EditError {
     /// The document isn't a PDF, the only format that takes annotations.
     #[error("only PDF files take annotations")]
@@ -39,7 +39,8 @@ pub enum EditError {
     /// The trailer names an encryption the file wasn't opened with.
     #[error("the PDF's encryption can't be written")]
     Encrypted,
-    /// The file has no usable trailer; it only opened by repair.
+    /// The file has no usable trailer, it only opened by repair, or the
+    /// update wouldn't read back as the opened file with the layer's edits.
     #[error("the PDF is damaged and has no usable trailer")]
     Damaged,
     #[error("page {0} is out of range")]
@@ -156,7 +157,8 @@ impl Document {
 
     /// The highlight, underline, strike-out, ink and note annotations the
     /// opened file has on a page, in displayed page points from its top left.
-    /// The layer's edits are not included. An invalid page, and a document
+    /// The layer's edits are not included, nor an annotation more than one
+    /// page lists, which can't be edited. An invalid page, and a document
     /// that isn't a PDF, has none.
     pub fn annotations(&self, page: usize) -> Vec<Found> {
         self.pdf()
@@ -172,7 +174,7 @@ impl Document {
             None => HitTester {
                 spaces: Arc::default(),
                 found: Vec::new(),
-                layer: Arc::default(),
+                edited: Arc::default(),
             },
         }
     }
@@ -181,9 +183,11 @@ impl Document {
     /// displayed page points from the page's top left. An empty list shows the
     /// opened PDF again. The displayed layer is never saved: [`Document::save`]
     /// takes its own edits, so it can include things shown only here, such as
-    /// a stroke still being drawn. If the file can't be edited or an edit
-    /// doesn't apply, returns the reason and leaves the document as it was. A
-    /// document that isn't a PDF takes only an empty list.
+    /// a stroke still being drawn. If the file can't be edited, an edit
+    /// doesn't apply, or the PDF with the layer doesn't read back as the
+    /// opened one with exactly these edits, returns the reason and leaves the
+    /// document, and hit-testing, as they were. A document that isn't a PDF
+    /// takes only an empty list.
     pub fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
         match &mut self.content {
             Content::Pdf(pdf) => pdf.set_layer(edits),
@@ -195,8 +199,10 @@ impl Document {
     /// The file to save: the opened bytes followed by one incremental update
     /// holding `edits` (in displayed page points, as for
     /// [`Document::set_layer`]), with `modified` (Unix seconds) as each written
-    /// annotation's `/M`. With no edits, the opened bytes. The displayed layer
-    /// is neither read nor changed. Fails for a document that isn't a PDF.
+    /// annotation's `/M`, verified to read back as the opened file with
+    /// exactly these edits. With no edits, the opened bytes. The displayed
+    /// layer is neither read nor changed. Fails for a document that isn't a
+    /// PDF.
     pub fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
         self.pdf()
             .ok_or(EditError::Unsupported)?
@@ -231,12 +237,21 @@ pub(crate) struct PdfDocument {
     /// The opened bytes, followed by room for the displayed layer's update.
     arena: AppendArena,
     /// The PDF as opened, over the arena's base. It never holds an update, so
-    /// it doesn't keep the arena from reusing its tail.
+    /// it doesn't keep the arena from reusing its tail. Only what's displayed
+    /// reads it: the hayro reading it holds changes only when hayro had to
+    /// repair the file to draw it.
     pub(crate) source: Arc<Pdf>,
+    /// The same bytes opened again, for writing and verifying layers: an edit
+    /// that has hayro repair its reading of the file never changes what's
+    /// displayed. Opened on the first edit.
+    editor: OnceLock<Result<Editor, EditError>>,
     /// The PDF with the displayed layer: what every page is drawn and read from.
     pub(crate) pdf: Arc<Pdf>,
     /// The displayed edits, in PDF user space.
     pub(crate) layer: Arc<Layer>,
+    /// What the displayed layer shows on each page it edits, read back from
+    /// `pdf`.
+    edited: Arc<BTreeMap<usize, Arc<[Shown]>>>,
     /// Each page's annotations in the opened file, in user space, read once.
     found: Vec<OnceLock<Arc<[Found]>>>,
     /// The annotations more than one page lists, which no edit may change.
@@ -253,6 +268,13 @@ pub(crate) struct PdfDocument {
     page_objects: OnceLock<rustc_hash::FxHashMap<ObjectIdentifier, usize>>,
 }
 
+/// The opened file as layers are written against it.
+struct Editor {
+    pdf: Pdf,
+    /// From [`hayro_edit::check`], for every write.
+    editable: Editable,
+}
+
 impl PdfDocument {
     pub(crate) fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
         let arena = AppendArena::new(data);
@@ -261,6 +283,8 @@ impl PdfDocument {
         Ok(Self {
             arena,
             source: pdf.clone(),
+            editor: OnceLock::new(),
+            edited: Arc::default(),
             found: (0..pages.len()).map(|_| OnceLock::new()).collect(),
             shared: OnceLock::new(),
             spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
@@ -390,72 +414,195 @@ impl PdfDocument {
             found: (0..self.found.len())
                 .map(|page| self.found(page).clone())
                 .collect(),
-            layer: self.layer.clone(),
+            edited: self.edited.clone(),
         }
+    }
+
+    /// What `pdf`, verified to show `layer` as `expected` describes, displays
+    /// on each page the layer edits: every annotation it reads there, with
+    /// the edit that wrote it, if one did.
+    fn edited_pages(
+        &self,
+        pdf: &Pdf,
+        layer: &Layer,
+        expected: &Expected,
+    ) -> BTreeMap<usize, Arc<[Shown]>> {
+        let shared = self.shared.get_or_init(|| hayro_edit::shared(&self.source));
+        let pages = pdf.pages();
+        layer
+            .edits
+            .iter()
+            .map(|edit| match edit {
+                Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => {
+                    *page
+                }
+            })
+            .collect::<BTreeSet<_>>()
+            .into_iter()
+            .map(|page| {
+                let shown = hayro_edit::annotations(&pages[page])
+                    .into_iter()
+                    .filter(|f| !shared.contains(&f.object))
+                    .map(|f| {
+                        let edit = expected.edit(f.object);
+                        let added =
+                            edit.is_some_and(|i| matches!(layer.edits[i], Edit::Add { .. }));
+                        Shown {
+                            object: (!added).then_some(f.object),
+                            edit,
+                            annotation: f.annotation,
+                            drawn: f.has_appearance,
+                        }
+                    })
+                    .collect();
+                (page, shown)
+            })
+            .collect()
     }
 
     /// Replaces the displayed layer with `edits`, whose geometry is in
     /// displayed page points from the page's top left. An empty list shows the
     /// opened PDF again. The displayed layer is never saved: [`Document::save`]
     /// takes its own edits, so it can include things shown only here, such as
-    /// a stroke still being drawn. If the file can't be edited or an edit
-    /// doesn't apply, returns the reason and leaves the document as it was.
+    /// a stroke still being drawn. If the file can't be edited, an edit
+    /// doesn't apply, or the PDF with the layer doesn't read back as the
+    /// opened one with exactly these edits, returns the reason and leaves the
+    /// document, and hit-testing, as they were.
     pub(crate) fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
         let layer = Arc::new(self.user_layer(edits)?);
         if layer.edits.is_empty() {
             self.pdf = self.source.clone();
             self.layer = layer;
+            self.edited = Arc::default();
             return Ok(());
         }
+        let editor = self.editor()?;
         // Write the update while the PDF shown is still there, so a layer that
-        // doesn't apply leaves the document, and hit-testing, as they were.
-        // It's written for where the arena puts it once that PDF is released;
-        // the PDF shown pins the arena's tail until then.
+        // doesn't apply leaves the document as it was. It's written for where
+        // the arena puts it once that PDF is released; the PDF shown pins the
+        // arena's tail until then.
         let releasing = !self.layer.edits.is_empty() && Arc::strong_count(&self.pdf) == 1;
         let offset = self.arena.next_offset(usize::from(releasing));
-        let mut ready = Some(layer.update(&self.source, offset, None)?);
+        let update = layer.write(&editor.pdf, &editor.editable, offset, None)?;
 
         // Drop the PDF shown, and everything read from it, first: its view of
         // the arena would keep the arena from reusing the tail it holds.
+        let previous = std::mem::take(&mut self.layer);
         self.pdf = self.source.clone();
-        self.layer = Arc::default();
+        match self.show(&layer, Some((offset, update))) {
+            Ok((pdf, expected)) => {
+                self.edited = Arc::new(self.edited_pages(&pdf, &layer, &expected));
+                self.pdf = pdf;
+                self.layer = layer;
+                Ok(())
+            }
+            Err(error) => {
+                // The refused PDF is gone, so the previous layer's update goes
+                // where it did: written and verified again, as it was before.
+                // What it shows was read from the PDF it replaces and stays.
+                if !previous.edits.is_empty()
+                    && let Ok((pdf, _)) = self.show(&previous, None)
+                {
+                    self.pdf = pdf;
+                    self.layer = previous;
+                } else {
+                    self.edited = Arc::default();
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The PDF with `layer` over the arena, verified to read as the opened
+    /// PDF with exactly the layer's edits. `ready` is the layer's update if
+    /// it was already written, with the offset it was written for.
+    fn show(
+        &mut self,
+        layer: &Layer,
+        mut ready: Option<(usize, hayro_edit::Update)>,
+    ) -> Result<(Arc<Pdf>, Expected), EditError> {
+        let Some(Ok(editor)) = self.editor.get() else {
+            return Err(EditError::Damaged);
+        };
+        let mut written = None;
         let mut error = None;
-        let view = self.arena.append_with(|at| match ready.take() {
-            Some(bytes) if at == offset => bytes,
-            // Another holder let go of the shown PDF meanwhile, or the update
-            // didn't fit: write it again for where it goes.
-            _ => layer.update(&self.source, at, None).unwrap_or_else(|e| {
-                error = Some(e);
-                Vec::new()
-            }),
+        let view = self.arena.append_with(|at| {
+            let update = match ready.take() {
+                Some((offset, update)) if offset == at => Ok(update),
+                // Another holder let go of the shown PDF meanwhile, or the
+                // update didn't fit: write it again for where it goes.
+                _ => layer.write(&editor.pdf, &editor.editable, at, None),
+            };
+            match update {
+                Ok(hayro_edit::Update { bytes, expected }) => {
+                    written = Some(expected);
+                    bytes
+                }
+                Err(e) => {
+                    error = Some(e);
+                    Vec::new()
+                }
+            }
         });
         if let Some(error) = error {
             return Err(error.into());
         }
-        let pdf = match self.source.encryption() {
-            Some(encryption) => Pdf::new_with_encryption(view, &encryption),
-            None => Pdf::new(view),
-        };
-        self.pdf = Arc::new(pdf.map_err(|_| EditError::Damaged)?);
-        self.layer = layer;
-        Ok(())
+        let expected = written.ok_or(EditError::Damaged)?;
+        let pdf = editor.reopen(view)?;
+        expected.verify(&editor.pdf, &pdf)?;
+        Ok((Arc::new(pdf), expected))
     }
 
     /// The file to save: the opened bytes followed by one incremental update
     /// holding `edits` (in displayed page points, as for
     /// [`Document::set_layer`]), with `modified` (Unix seconds) as each written
-    /// annotation's `/M`. With no edits, the opened bytes. The displayed layer
-    /// is neither read nor changed.
+    /// annotation's `/M`, verified to read back as the opened file with
+    /// exactly these edits. With no edits, the opened bytes. The displayed
+    /// layer is neither read nor changed.
     pub(crate) fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
-        Ok(self
-            .user_layer(edits)?
-            .apply(&self.source, Some(modified))?)
+        let layer = self.user_layer(edits)?;
+        let base = self.source.data().as_ref();
+        if layer.edits.is_empty() {
+            return Ok(base.to_vec());
+        }
+        let editor = self.editor()?;
+        let update = layer.write(&editor.pdf, &editor.editable, base.len(), Some(modified))?;
+        let saved = Arc::new([base, &update.bytes].concat());
+        update
+            .expected
+            .verify(&editor.pdf, &editor.reopen(saved.clone())?)?;
+        // The reread file is gone, so the buffer is ours again.
+        Ok(Arc::try_unwrap(saved).unwrap_or_else(|saved| saved.to_vec()))
     }
 
     /// Why the file can't take edits (damaged), or `None` if it can. An
     /// encrypted file takes them like any other, and saves encrypted.
     pub(crate) fn edit_error(&self) -> Option<EditError> {
-        hayro_edit::check(&self.source).err().map(Into::into)
+        self.editor().err()
+    }
+
+    /// The file as layers are written against it, opened and checked on the
+    /// first edit. Once hayro has had to repair the file, either to display
+    /// it or to edit it, no edit is trusted again.
+    fn editor(&self) -> Result<&Editor, EditError> {
+        let editor = self
+            .editor
+            .get_or_init(|| {
+                let view = self.arena.base_view();
+                let pdf = match self.source.encryption() {
+                    Some(encryption) => Pdf::new_with_encryption(view, &encryption),
+                    None => Pdf::new(view),
+                }
+                .map_err(|_| EditError::Damaged)?;
+                let editable = hayro_edit::check(&pdf)?;
+                Ok(Editor { pdf, editable })
+            })
+            .as_ref()
+            .map_err(|e| *e)?;
+        if self.source.xref().is_repaired() || editor.pdf.xref().is_repaired() {
+            return Err(EditError::Damaged);
+        }
+        Ok(editor)
     }
 
     /// How the file is encrypted, when it is: its permission flags (`/P`) and
@@ -519,6 +666,20 @@ impl PdfDocument {
 
 /// From the page's user space to displayed points from its top left, and how
 /// much that scales lengths.
+impl Editor {
+    /// The opened file followed by an update, opened as the file was.
+    fn reopen(
+        &self,
+        data: impl Into<hayro_interpret::hayro_syntax::PdfData>,
+    ) -> Result<Pdf, EditError> {
+        match self.pdf.encryption() {
+            Some(encryption) => Pdf::new_with_encryption(data, &encryption),
+            None => Pdf::new(data),
+        }
+        .map_err(|_| EditError::Damaged)
+    }
+}
+
 fn page_space(page: &Page<'_>) -> (Affine, f64) {
     let to_page = page.initial_transform(true).to_kurbo();
     (to_page, to_page.determinant().abs().sqrt())
@@ -602,5 +763,160 @@ mod tests {
         assert_eq!(doc.arena.capacity(), capacity);
         assert_eq!(doc.arena.base().as_ptr(), base);
         assert_eq!(doc.source(), blank_page());
+    }
+
+    /// `pages` pages, each with a content stream, two highlights and, when
+    /// `image` is non-zero, an uncompressed gray image of that many bytes.
+    fn many_pages(pages: usize, image: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = vec![0; 2];
+        let object = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
+            let n = offsets.len() + 1;
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+            n
+        };
+        let side = (image as f64).sqrt() as usize;
+        let pixels = vec![0x80_u8; side * side];
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            let n = offsets.len() + 1;
+            kids.push(format!("{n} 0 R"));
+            let xobject = if image > 0 {
+                format!("/XObject << /Im {} 0 R >>", n + 4)
+            } else {
+                String::new()
+            };
+            let page = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R /Resources << {xobject} >> /Annots [{} 0 R {} 0 R] >>",
+                n + 1,
+                n + 2,
+                n + 3
+            );
+            object(&mut pdf, &mut offsets, page.as_bytes());
+            let content = if image > 0 {
+                "q 400 0 0 400 100 200 cm /Im Do Q 0 0 0 rg 20 90 160 20 re f"
+            } else {
+                "0 0 0 rg 20 90 160 20 re f"
+            };
+            object(
+                &mut pdf,
+                &mut offsets,
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                )
+                .as_bytes(),
+            );
+            for _ in 0..2 {
+                object(&mut pdf, &mut offsets, format!("<< /Type /Annot /Subtype /Highlight /Rect [70 700 200 730] /P {n} 0 R /C [1 1 0] /F 4 /QuadPoints [70 730 200 730 70 700 200 700] >>").as_bytes());
+            }
+            if image > 0 {
+                let mut body = format!("<< /Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n", pixels.len()).into_bytes();
+                body.extend_from_slice(&pixels);
+                body.extend_from_slice(b"\nendstream");
+                object(&mut pdf, &mut offsets, &body);
+            }
+        }
+        offsets[0] = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[1] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {pages} >>\nendobj\n",
+                kids.join(" ")
+            )
+            .as_bytes(),
+        );
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for at in &offsets {
+            pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// The pen-stroke path, verified and not. Run with `cargo test --release
+    /// --lib layer_change_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn layer_change_cost() {
+        use std::time::Instant;
+        for (name, bytes) in [
+            ("1,000 pages", many_pages(1000, 0)),
+            ("50 pages of 10 MB images", many_pages(50, 10_000_000)),
+        ] {
+            let len = bytes.len();
+            let mut doc = PdfDocument::new_with_password(bytes, "").unwrap();
+            let (capacity, base) = (doc.arena.capacity(), doc.arena.base().as_ptr());
+            let page = doc.page_count() / 2;
+            let stroke = |i: usize| {
+                let ink = vec![
+                    (0..=i % 64)
+                        .map(|j| Point::new(100. + j as f64, 300. + (j % 7) as f64))
+                        .collect(),
+                ];
+                vec![Edit::Add {
+                    page,
+                    annotation: hayro_edit::Annotation {
+                        ink,
+                        width: 2.,
+                        ..hayro_edit::Annotation::new(Kind::Ink, [0., 0., 1.])
+                    },
+                }]
+            };
+            // Opening the file for editing checks it, once.
+            let start = Instant::now();
+            assert_eq!(doc.edit_error(), None);
+            let check = start.elapsed();
+            let runs = 200;
+            let start = Instant::now();
+            for i in 0..runs {
+                doc.set_layer(&stroke(i)).unwrap();
+            }
+            let verified = start.elapsed() / runs as u32;
+
+            // The same path without the postcondition: write, append, open.
+            doc.set_layer(&[]).unwrap();
+            let start = Instant::now();
+            let mut verify = std::time::Duration::ZERO;
+            for i in 0..runs {
+                let layer = doc.user_layer(&stroke(i)).unwrap();
+                let mut expected = None;
+                let view = doc.arena.append_with(|at| {
+                    let editor = doc.editor.get().unwrap().as_ref().unwrap();
+                    let update = layer
+                        .write(&editor.pdf, &editor.editable, at, None)
+                        .unwrap();
+                    expected = Some(update.expected);
+                    update.bytes
+                });
+                let pdf = Pdf::new(view).unwrap();
+                let t = Instant::now();
+                let editor = doc.editor.get().unwrap().as_ref().unwrap();
+                expected.unwrap().verify(&editor.pdf, &pdf).unwrap();
+                verify += t.elapsed();
+            }
+            let total = start.elapsed() / runs as u32;
+            let verify = verify / runs as u32;
+            println!(
+                "{name} ({:.1} MB): check {check:?}; set_layer {verified:?}; unverified {:?}, verify alone {verify:?}",
+                len as f64 / 1e6,
+                total - verify,
+            );
+            assert_eq!(doc.arena.capacity(), capacity, "the arena moved");
+            assert_eq!(doc.arena.base().as_ptr(), base, "the base was copied");
+        }
     }
 }

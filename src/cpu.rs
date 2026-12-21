@@ -100,7 +100,7 @@ impl CpuViewer {
 
                 let mut cx0 = w;
                 let mut cx1 = 0usize;
-                for &(_, paper, _) in &self.coverage.complex {
+                for &(_, paper) in &self.coverage.complex {
                     if paper.y1 <= dy0 || paper.y0 >= dy1 {
                         continue;
                     }
@@ -132,8 +132,9 @@ impl CpuViewer {
                                 render_content: RenderContent::ANNOTATIONS,
                                 ..Default::default()
                             };
+                            let render_settings = hayro::RenderSettings::default();
 
-                            for &(i, paper, stroked_text) in &self.coverage.complex {
+                            for &(i, paper) in &self.coverage.complex {
                                 if paper.y1 <= dy0 || paper.y0 >= dy1 {
                                     continue;
                                 }
@@ -147,13 +148,6 @@ impl CpuViewer {
                                 ctx.reset_mask();
                                 ctx.set_paint(Color::WHITE);
                                 ctx.fill_rect(&shifted_paper);
-                                // Hayro fits fills only. On pages with stroked text use
-                                // the original contours for both passes, without cache snapping.
-                                let render_settings = hayro::RenderSettings {
-                                    hinting: !stroked_text,
-                                    glyph_caching: !stroked_text,
-                                    ..Default::default()
-                                };
                                 if !has_edits {
                                     source_cache.with_render(i, |page, cache| {
                                         let transform =
@@ -202,7 +196,7 @@ impl CpuViewer {
                         }
                         Content::Laid(laid) => {
                             let visible = Rect::new(0., 0., cw as f64, f64::from(dirty_h));
-                            for &(i, paper, _) in &self.coverage.complex {
+                            for &(i, paper) in &self.coverage.complex {
                                 if paper.y1 <= dy0 || paper.y0 >= dy1 {
                                     continue;
                                 }
@@ -621,7 +615,7 @@ fn laid_snapshot(laid: &Laid, index: usize, region: Rect, edge: u16) -> Option<S
                     scale,
                 )
             }
-            Drawing::Full { .. } => {
+            Drawing::Full => {
                 let mut guard = ContextGuard::checkout(width, height);
                 let (ctx, resources) = guard.parts();
                 let to_device =
@@ -695,7 +689,7 @@ impl PdfDocument {
         } else {
             let mut source_cache = self.source_caches.checkout();
             let pixels = match source_cache.snapshot_drawing(index) {
-                Ok((built_page, rasterizer, glyphs, coverage)) => {
+                Some((built_page, rasterizer, glyphs, coverage)) => {
                     let paper = Rect::from_origin_size(
                         (-region.x0 * scale, -region.y0 * scale),
                         bounds.size() * scale,
@@ -708,7 +702,7 @@ impl PdfDocument {
                         scale,
                     )
                 }
-                Err(stroked_text) => {
+                None => {
                     let mut guard = ContextGuard::checkout(width, height);
                     let (ctx, resources) = guard.parts();
                     let page_settings = InterpreterSettings {
@@ -717,7 +711,7 @@ impl PdfDocument {
                     };
                     let page_render_settings = hayro::RenderSettings {
                         hinting: false,
-                        glyph_caching: !stroked_text,
+                        glyph_caching: true,
                         ..Default::default()
                     };
                     source_cache.with_render(index, |src_page, cache| {
@@ -1266,5 +1260,103 @@ mod tests {
             .max()
             .unwrap_or(0);
         assert!(max_diff <= 1, "max channel diff was {max_diff}");
+    }
+
+    #[test]
+    fn complex_type3_extgstate_font_stroked_text_matches_direct() {
+        // An image XObject makes the page complex up front, then an ExtGState /Font
+        // selects a Type 3 font whose glyph procedure draws fill-and-stroke text
+        // (2 Tr) at a fractional baseline. Both Document::snapshot and CpuViewer
+        // must keep fill and stroke aligned without any pre-scan.
+        let char_proc = "500 0 d0 0 g 1 0 0 RG 1.2 w BT /F1 20 Tf 2 Tr 0 0.37 Td (T3!) Tj ET\n";
+        let page_content = "q 10 0 0 10 4 4 cm /Im1 Do Q\n\
+                            q /GSFont gs BT 20 40.29 Td (a) Tj ET Q\n";
+        let img = [20u8, 80, 160];
+        let bytes = {
+            let mut objects: Vec<Vec<u8>> = vec![
+                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+                b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 120] /Resources << /XObject << /Im1 4 0 R >> /ExtGState << /GSFont 5 0 R >> >> >>".to_vec(),
+                b"<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>".to_vec(),
+            ];
+            let mut im = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n".to_vec();
+            im.extend_from_slice(&img);
+            im.extend_from_slice(b"\nendstream");
+            objects.push(im);
+            // 5: ExtGState selecting Type 3 font (obj 6) at size 1.0
+            objects.push(b"<< /Type /ExtGState /Font [6 0 R 1] >>".to_vec());
+            // 6: Type 3 font whose /a CharProc draws fill-and-stroke text with /F1
+            objects.push(
+                b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 7 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [500] /Resources << /Font << /F1 8 0 R >> >> >>".to_vec(),
+            );
+            objects.push(
+                format!(
+                    "<< /Length {} >>\nstream\n{char_proc}\nendstream",
+                    char_proc.len()
+                )
+                .into_bytes(),
+            );
+            objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+            objects.push(
+                format!(
+                    "<< /Length {} >>\nstream\n{page_content}\nendstream",
+                    page_content.len()
+                )
+                .into_bytes(),
+            );
+
+            let mut pdf = b"%PDF-1.7\n".to_vec();
+            let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+            for (i, obj) in objects.iter().enumerate() {
+                xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+                pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
+                pdf.extend_from_slice(obj);
+                pdf.extend_from_slice(b"\nendobj\n");
+            }
+            let xref_pos = pdf.len();
+            pdf.extend_from_slice(xref.as_bytes());
+            pdf.extend_from_slice(
+                format!(
+                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
+                    objects.len() + 1
+                )
+                .as_bytes(),
+            );
+            pdf
+        };
+
+        let doc = Document::new(bytes.clone()).unwrap();
+        let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 300).unwrap();
+        let direct_snap = render_direct(&doc, 0, 300, false);
+        assert!(
+            snap.pixels
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 180 && p[1] < 80),
+            "expected stroked red text inside Type 3 glyph"
+        );
+        let max_diff = snap
+            .pixels
+            .iter()
+            .zip(&direct_snap)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "snapshot max channel diff was {max_diff}");
+
+        let mut viewer = CpuViewer::new(Document::new(bytes).unwrap());
+        viewer.resize(300, 180);
+        viewer.zoom_to(1.5, vello::kurbo::Point::ZERO);
+        let frame = viewer.render().unwrap();
+        let max_diff_cpu = frame
+            .iter()
+            .zip(&direct_snap)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(
+            max_diff_cpu <= 1,
+            "CpuViewer max channel diff was {max_diff_cpu}"
+        );
     }
 }
