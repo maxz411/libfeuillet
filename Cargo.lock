@@ -983,7 +983,7 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.10.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -991,6 +991,7 @@ dependencies = [
  "hayro-interpret",
  "kurbo",
  "pic-scale",
+ "rayon",
  "rustc-hash 2.1.4",
  "vello_cpu",
 ]
@@ -998,12 +999,12 @@ dependencies = [
 [[package]]
 name = "hayro-ccitt"
 version = "0.6.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 
 [[package]]
 name = "hayro-cmap"
 version = "0.1.2"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "brotli",
  "hayro-postscript",
@@ -1012,7 +1013,7 @@ dependencies = [
 [[package]]
 name = "hayro-edit"
 version = "0.1.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "getrandom 0.3.4",
  "hayro-syntax",
@@ -1022,7 +1023,7 @@ dependencies = [
 [[package]]
 name = "hayro-font"
 version = "0.6.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -1037,7 +1038,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.10.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -1046,6 +1047,7 @@ dependencies = [
  "hayro-syntax",
  "kurbo",
  "moxcms",
+ "rayon",
  "rustc-hash 2.1.4",
  "siphasher",
  "smallvec",
@@ -1054,35 +1056,38 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.5.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
+ "rayon",
 ]
 
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "fearless_simd",
+ "rayon",
 ]
 
 [[package]]
 name = "hayro-postscript"
 version = "0.2.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
-source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+source = "git+https://github.com/maxz411/hayro?rev=2ded81e148871f42c9158cad93209a26318f7fb7#2ded81e148871f42c9158cad93209a26318f7fb7"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
  "hayro-jpeg2000",
  "memchr",
  "miniz_oxide 0.8.9",
+ "rayon",
  "rustc-hash 2.1.4",
  "smallvec",
  "zlib-rs",
