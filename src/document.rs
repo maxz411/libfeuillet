@@ -36,7 +36,7 @@ pub struct Document {
     pub(crate) layer: Arc<Layer>,
     /// What the displayed layer shows on each page it edits, read back from
     /// `pdf`.
-    edited: Arc<BTreeMap<usize, Arc<[Shown]>>>,
+    edited: Arc<Edited>,
     /// Each page's annotations in the opened file, in user space, read once.
     found: Vec<OnceLock<Arc<[Found]>>>,
     /// The annotations more than one page lists, which no edit may change.
@@ -50,6 +50,9 @@ pub struct Document {
     /// Cached `RenderContent::PAGE` base snapshots, invariant across `set_layer`.
     pub(crate) snapshots: SnapshotCache,
 }
+
+/// What a layer shows on each page it edits.
+type Edited = BTreeMap<usize, Arc<[Shown]>>;
 
 /// The opened file as layers are written against it.
 struct Editor {
@@ -210,12 +213,7 @@ impl Document {
     /// What `pdf`, verified to show `layer` as `expected` describes, displays
     /// on each page the layer edits: every annotation it reads there, with
     /// the edit that wrote it, if one did.
-    fn edited_pages(
-        &self,
-        pdf: &Pdf,
-        layer: &Layer,
-        expected: &Expected,
-    ) -> BTreeMap<usize, Arc<[Shown]>> {
+    fn edited_pages(&self, pdf: &Pdf, layer: &Layer, expected: &Expected) -> Edited {
         let shared = self.shared.get_or_init(|| hayro_edit::shared(&self.source));
         let pages = pdf.pages();
         layer
@@ -279,8 +277,8 @@ impl Document {
         let previous = std::mem::take(&mut self.layer);
         self.pdf = self.source.clone();
         match self.show(&layer, Some((offset, update))) {
-            Ok((pdf, expected)) => {
-                self.edited = Arc::new(self.edited_pages(&pdf, &layer, &expected));
+            Ok((pdf, edited)) => {
+                self.edited = Arc::new(edited);
                 self.pdf = pdf;
                 self.layer = layer;
                 Ok(())
@@ -309,7 +307,7 @@ impl Document {
         &mut self,
         layer: &Layer,
         mut ready: Option<(usize, hayro_edit::Update)>,
-    ) -> Result<(Arc<Pdf>, Expected), EditError> {
+    ) -> Result<(Arc<Pdf>, Edited), EditError> {
         let Some(Ok(editor)) = self.editor.get() else {
             return Err(EditError::Damaged);
         };
@@ -339,7 +337,24 @@ impl Document {
         let expected = written.ok_or(EditError::Damaged)?;
         let pdf = editor.reopen(view)?;
         expected.verify(&editor.pdf, &pdf)?;
-        Ok((Arc::new(pdf), expected))
+        let edited = self.read_back(&pdf, layer, &expected)?;
+        Ok((Arc::new(pdf), edited))
+    }
+
+    /// What `pdf`, verified to show `layer`, displays on each page the layer
+    /// edits, unless reading it had hayro repair the file: then what it
+    /// shows isn't what was verified.
+    fn read_back(
+        &self,
+        pdf: &Pdf,
+        layer: &Layer,
+        expected: &Expected,
+    ) -> Result<Edited, EditError> {
+        let edited = self.edited_pages(pdf, layer, expected);
+        match pdf.xref().is_repaired() {
+            true => Err(EditError::Damaged),
+            false => Ok(edited),
+        }
     }
 
     /// The file to save: the opened bytes followed by one incremental update
@@ -357,9 +372,10 @@ impl Document {
         let editor = self.editor()?;
         let update = layer.write(&editor.pdf, &editor.editable, base.len(), Some(modified))?;
         let saved = Arc::new([base, &update.bytes].concat());
-        update
-            .expected
-            .verify(&editor.pdf, &editor.reopen(saved.clone())?)?;
+        let reread = editor.reopen(saved.clone())?;
+        update.expected.verify(&editor.pdf, &reread)?;
+        self.read_back(&reread, &layer, &update.expected)?;
+        drop(reread);
         // The reread file is gone, so the buffer is ours again.
         Ok(Arc::try_unwrap(saved).unwrap_or_else(|saved| saved.to_vec()))
     }
@@ -372,7 +388,8 @@ impl Document {
 
     /// The file as layers are written against it, opened and checked on the
     /// first edit. Once hayro has had to repair the file, either to display
-    /// it or to edit it, no edit is trusted again.
+    /// it, with or without the layer, or to edit it, no edit is trusted
+    /// again.
     fn editor(&self) -> Result<&Editor, EditError> {
         let editor = self
             .editor
@@ -388,7 +405,8 @@ impl Document {
             })
             .as_ref()
             .map_err(|e| *e)?;
-        if self.source.xref().is_repaired() || editor.pdf.xref().is_repaired() {
+        let pdfs: [&Pdf; 3] = [&self.source, &self.pdf, &editor.pdf];
+        if pdfs.iter().any(|pdf| pdf.xref().is_repaired()) {
             return Err(EditError::Damaged);
         }
         Ok(editor)

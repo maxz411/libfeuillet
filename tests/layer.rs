@@ -656,7 +656,9 @@ fn a_file_repaired_to_display_it_takes_no_more_edits() {
         page: 0,
         annotation: note(100., 100.),
     }];
-    assert_eq!(doc.set_layer(&add), Ok(()));
+    // `check` already refuses a file that refers to an entry leading nowhere;
+    // either way, once drawing has repaired it, nothing edits it.
+    let _ = doc.set_layer(&add);
     pixels(&doc, 1);
     assert_eq!(doc.edit_error(), Some(EditError::Damaged));
     assert_eq!(doc.set_layer(&add), Err(EditError::Damaged));
@@ -739,4 +741,62 @@ fn a_layer_that_does_not_verify_changes_nothing() {
     assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
     // Only that layer was refused.
     assert_eq!(doc.edit_error(), None);
+}
+
+/// `pages` 200 × 200 pages, the first listing note 5, whose table entry
+/// misses it. Its appearance is object 11, which only the body has: reading
+/// the note has hayro rebuild the table and find both.
+fn missed_note(pages: usize) -> Vec<u8> {
+    let kids: Vec<String> = (0..pages).map(|i| format!("{} 0 R", [3, 4][i])).collect();
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        format!(
+            "<< /Type /Pages /Kids [{}] /Count {pages} >>",
+            kids.join(" ")
+        ),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        file_note(20, 150, 11),
+        "<< >>".into(),
+        "<< >>".into(),
+        "<< >>".into(),
+        "<< >>".into(),
+        "<< >>".into(),
+    ];
+    let mut bytes = build(&objects, |i| (i == 5).then_some("0000000003 00000 n \n"));
+    bytes.extend_from_slice(format!("11 0 obj\n{}\nendobj\n", form()).as_bytes());
+    bytes
+}
+
+#[test]
+fn a_layer_that_reads_back_only_by_repair_is_refused() {
+    // Nothing displayed yet: drawing or hit-testing page 0 would have hayro
+    // repair the opened file before any edit.
+    let mut doc = Document::new(missed_note(1)).unwrap();
+    let add = [Edit::Add {
+        page: 0,
+        annotation: note(100., 100.),
+    }];
+    assert_eq!(doc.set_layer(&add), Err(EditError::Damaged));
+    assert_eq!(doc.save(&add, 0), Err(EditError::Damaged));
+    let fresh = Document::new(missed_note(1)).unwrap();
+    assert_eq!(pixels(&doc, 0), pixels(&fresh, 0));
+    assert_eq!(
+        hits(&doc, 0, (30., 40.), 0.),
+        hits(&fresh, 0, (30., 40.), 0.)
+    );
+}
+
+#[test]
+fn a_layer_repaired_to_draw_it_takes_no_more_edits() {
+    let mut doc = Document::new(missed_note(2)).unwrap();
+    let add = [Edit::Add {
+        page: 1,
+        annotation: note(100., 100.),
+    }];
+    // Refused outright, or shown until drawing page 0 needs a repair.
+    let _ = doc.set_layer(&add);
+    pixels(&doc, 0);
+    assert_eq!(doc.edit_error(), Some(EditError::Damaged));
+    assert_eq!(doc.save(&add, 0), Err(EditError::Damaged));
 }
