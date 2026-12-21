@@ -508,35 +508,38 @@ fn a_tall_row_with_leading_locates_each_page_on_itself() {
 #[test]
 fn a_tall_row_is_cut_at_the_lowest_place_no_item_crosses() {
     use feuillet_flow::tree::LineHeight;
-    // A picture most of a page tall (300pt) in a padded middle-aligned cell
-    // beside long text: it fits a page, so it is never cut.
-    let picture = element(
-        Display::TableCell {
-            columns: 1,
-            rows: 1,
-        },
-        style(|s| s.padding[0] = Length::Px(8.)),
-        vec![image("tall.png", "", Display::Block, 0)],
-    );
-    let mut with_picture = book(vec![vec![table(vec![row(vec![
-        picture,
-        cell(1, 1, vec![text(&words(1500, 7), 100)]),
-    ])])]]);
-    with_picture
-        .resources
-        .insert("tall.png".into(), png(100, 400).into());
-    let source = lay_out(with_picture, &options());
-    let drawn: Vec<usize> = (0..source.page_count())
-        .filter(|&page| !pictures(&*source, page).is_empty())
-        .collect();
-    assert_eq!(drawn.len(), 1, "the picture is drawn once: {drawn:?}");
-    let rect = pictures(&*source, drawn[0])[0];
-    assert!(rect.y0 >= 19.5 && rect.y1 <= 380.5, "{rect:?}");
-    let full = |page: usize| {
-        let layer = source.text(page);
-        layer.lines.last().map_or(0., |line| line.bounds.y1)
-    };
-    assert!(full(0) > 300., "the first page is filled: {}", full(0));
+    // A picture 300pt tall, then one scaled to the page's height, in a
+    // padded middle-aligned cell beside long text: each fits a page, so it
+    // is never cut.
+    for picture_height in [400, 2000] {
+        let picture = element(
+            Display::TableCell {
+                columns: 1,
+                rows: 1,
+            },
+            style(|s| s.padding[0] = Length::Px(8.)),
+            vec![image("tall.png", "", Display::Block, 0)],
+        );
+        let mut with_picture = book(vec![vec![table(vec![row(vec![
+            picture,
+            cell(1, 1, vec![text(&words(1500, 7), 100)]),
+        ])])]]);
+        with_picture
+            .resources
+            .insert("tall.png".into(), png(100, picture_height).into());
+        let source = lay_out(with_picture, &options());
+        let drawn: Vec<usize> = (0..source.page_count())
+            .filter(|&page| !pictures(&*source, page).is_empty())
+            .collect();
+        assert_eq!(drawn.len(), 1, "the picture is drawn once: {drawn:?}");
+        let rect = pictures(&*source, drawn[0])[0];
+        assert!(rect.y0 >= 19.5 && rect.y1 <= 380.5, "{rect:?}");
+        let full = |page: usize| {
+            let layer = source.text(page);
+            layer.lines.last().map_or(0., |line| line.bounds.y1)
+        };
+        assert!(full(0) > 300., "the first page is filled: {}", full(0));
+    }
 
     // Two cells whose lines rarely line up: where no place is free of lines
     // the cut goes through them, and each line's text is on one page, so

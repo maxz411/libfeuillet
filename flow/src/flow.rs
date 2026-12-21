@@ -275,7 +275,34 @@ impl Flow {
                     .collect();
                 places.push(limit);
                 places.sort_by(|a, b| b.total_cmp(a));
-                let cut = places.into_iter().find(|&at| !crossed(at)).unwrap_or(limit);
+                // With no free place, the tallest thing that fits a page but
+                // not what is left of this one (a page-tall picture) moves
+                // whole to the next, even through a line beside it, unless
+                // that would cut something taller that fits here.
+                let extent = |item: &Item| item.bottom - item.top;
+                let cut = places
+                    .into_iter()
+                    .find(|&at| !crossed(at))
+                    .or_else(|| {
+                        let moved = items
+                            .iter()
+                            .filter(|item| {
+                                extent(item) <= height + EPSILON
+                                    && item.top > start + EPSILON
+                                    && item.top < limit - EPSILON
+                                    && item.bottom > limit + EPSILON
+                            })
+                            .max_by(|a, b| extent(a).total_cmp(&extent(b)))?;
+                        let at = moved.top;
+                        let cuts_taller = items.iter().any(|item| {
+                            extent(item) > extent(moved)
+                                && item.top < at - EPSILON
+                                && item.bottom > at + EPSILON
+                                && item.bottom <= limit + EPSILON
+                        });
+                        (!cuts_taller).then_some(at)
+                    })
+                    .unwrap_or(limit);
                 pages.push(PageRange {
                     start,
                     end: cut,

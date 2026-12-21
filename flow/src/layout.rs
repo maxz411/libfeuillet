@@ -558,6 +558,8 @@ impl Builder {
     fn draw_markers(&mut self, cx: &mut Context, item: &mut Item, baseline: f64) {
         for pending in std::mem::take(&mut self.markers) {
             draw_marker(cx, &pending, baseline, &mut item.ops);
+            // A marker is drawn on the line, even one with nothing else.
+            item.drawn_bottom = item.bottom;
         }
     }
 
