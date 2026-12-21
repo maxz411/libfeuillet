@@ -3,12 +3,15 @@ use std::sync::{Arc, OnceLock};
 use hayro_edit::{Annotation, Edit, Found, Layer};
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, page::Page};
 use hayro_interpret::util::TransformExt;
-use hayro_interpret::{Context, Device, InterpreterCache, InterpreterSettings, interpret_page};
+use hayro_interpret::{
+    Context, Device, InterpreterCache, InterpreterSettings, RenderContent, interpret_page,
+};
 use vello::Scene;
 use vello::kurbo::{Affine, Rect, Size};
 
 use crate::EditError;
 use crate::arena::AppendArena;
+use crate::cache::{SnapshotCache, SourceCachePool};
 use crate::device::{Cache, SceneDevice};
 use crate::hits::HitTester;
 
@@ -19,17 +22,21 @@ pub struct Document {
     arena: AppendArena,
     /// The PDF as opened, over the arena's base. It never holds an update, so
     /// it doesn't keep the arena from reusing its tail.
-    source: Arc<Pdf>,
+    pub(crate) source: Arc<Pdf>,
     /// The PDF with the displayed layer: what every page is drawn and read from.
     pub(crate) pdf: Arc<Pdf>,
     /// The displayed edits, in PDF user space.
-    layer: Arc<Layer>,
+    pub(crate) layer: Arc<Layer>,
     /// Each page's annotations in the opened file, in user space, read once.
     found: Vec<OnceLock<Arc<[Found]>>>,
     /// Each page's transform from user space to displayed points from its top
     /// left, and how much it scales lengths.
     spaces: Arc<[(Affine, f64)]>,
     cache: Cache,
+    /// Persistent interpreter/render/hinting caches bound to `source`.
+    pub(crate) source_caches: SourceCachePool,
+    /// Cached `RenderContent::PAGE` base snapshots, invariant across `set_layer`.
+    pub(crate) snapshots: SnapshotCache,
 }
 
 impl Document {
@@ -49,6 +56,8 @@ impl Document {
             source: pdf.clone(),
             found: (0..pages.len()).map(|_| OnceLock::new()).collect(),
             spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
+            source_caches: SourceCachePool::new(pdf.clone()),
+            snapshots: SnapshotCache::default(),
             pdf,
             layer: Arc::default(),
             cache: Cache::default(),
@@ -84,8 +93,53 @@ impl Document {
         let bounds = self.page_size(page).to_rect();
         let mut scene = Scene::new();
         self.cache.prepare(scale);
-        let mut device = SceneDevice::new(&mut scene, &mut self.cache, scale, bounds);
-        interpret(&self.pdf.pages()[page], bounds, &mut device);
+        let mut source_cache = self.source_caches.checkout();
+        if self.layer.edits.is_empty() {
+            source_cache.with_interpreter(page, |p, icache, hinting| {
+                let mut device =
+                    SceneDevice::new(&mut scene, &mut self.cache, scale, bounds, hinting);
+                let mut context = Context::new(
+                    p.initial_transform(true).to_kurbo(),
+                    bounds,
+                    icache,
+                    p.xref(),
+                    InterpreterSettings::default(),
+                );
+                interpret_page(p, &mut context, &mut device);
+            });
+        } else {
+            source_cache.with_interpreter(page, |p, icache, hinting| {
+                let mut device =
+                    SceneDevice::new(&mut scene, &mut self.cache, scale, bounds, hinting);
+                let mut context = Context::new(
+                    p.initial_transform(true).to_kurbo(),
+                    bounds,
+                    icache,
+                    p.xref(),
+                    InterpreterSettings {
+                        render_content: RenderContent::PAGE,
+                        ..Default::default()
+                    },
+                );
+                interpret_page(p, &mut context, &mut device);
+            });
+            let annot_icache = InterpreterCache::new();
+            let annot_hinting = hayro_interpret::font::HintingCache::new();
+            let p = &self.pdf.pages()[page];
+            let mut device =
+                SceneDevice::new(&mut scene, &mut self.cache, scale, bounds, &annot_hinting);
+            let mut context = Context::new(
+                p.initial_transform(true).to_kurbo(),
+                bounds,
+                &annot_icache,
+                p.xref(),
+                InterpreterSettings {
+                    render_content: RenderContent::ANNOTATIONS,
+                    ..Default::default()
+                },
+            );
+            interpret_page(p, &mut context, &mut device);
+        }
         scene
     }
 
@@ -145,8 +199,6 @@ impl Document {
         // Drop the PDF shown, and everything read from it, first: its view of
         // the arena would keep the arena from reusing the tail it holds.
         self.pdf = self.source.clone();
-        // Cached outlines and images are keyed by objects the layer can rewrite.
-        self.cache = Cache::default();
         if self.layer.edits.is_empty() {
             return Ok(());
         }

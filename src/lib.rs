@@ -19,6 +19,7 @@
 
 mod arena;
 mod build;
+mod cache;
 mod coverage;
 mod cpu;
 mod device;

@@ -21,12 +21,14 @@ hayro = { git = "https://github.com/maxz411/hayro", rev = "f1b23203a4d1d60e3228c
 hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "f1b23203a4d1d60e3228c111b3ba2ffce069c7cd" }
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
+rustc-hash = "2"
 thiserror = "2"
 # The host app picks the wgpu backends; vello only asks for what it needs.
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
 rayon = "1.12"
+vello_cpu = { version = "0.4.0", default-features = false, features = ["multithreading"] }
 
 [target.'cfg(target_arch = "wasm32")'.dependencies]
 wasm-bindgen = "=0.2.130"
