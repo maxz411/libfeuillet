@@ -36,9 +36,9 @@ feuillet-markdown = { path = "markdown", optional = true }
 feuillet-epub = { path = "epub", optional = true }
 feuillet-djvu = { path = "djvu", optional = true }
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
-hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "894bc92b1ceb1d89c8f35b8272f45f4e3eda207a" }
-hayro = { git = "https://github.com/maxz411/hayro", rev = "894bc92b1ceb1d89c8f35b8272f45f4e3eda207a" }
-hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "894bc92b1ceb1d89c8f35b8272f45f4e3eda207a" }
+hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "31b7d4c33ba62a831633705a8164a6dc466dc2e4" }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "31b7d4c33ba62a831633705a8164a6dc466dc2e4" }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "31b7d4c33ba62a831633705a8164a6dc466dc2e4" }
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 rustc-hash = "2"
