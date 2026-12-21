@@ -29,7 +29,7 @@ pub struct Viewport<T> {
 impl<T> Viewport<T> {
     pub(crate) fn with_backend(document: Document, backend: T) -> Self {
         let (pages, extent) = column(&document);
-        let drawings = Pages::new(document.pdf.clone());
+        let drawings = Pages::new(document.pdf.clone(), document.settings.clone());
         Self {
             backend,
             coverage: Coverage::default(),
@@ -50,7 +50,7 @@ impl<T> Viewport<T> {
     /// Shows another document from its first page, at the same zoom.
     pub(crate) fn replace(&mut self, document: Document) {
         (self.pages, self.extent) = column(&document);
-        self.drawings = Pages::new(document.pdf.clone());
+        self.drawings = Pages::new(document.pdf.clone(), document.settings.clone());
         self.document = document;
         self.shown = None;
         self.scroll = Vec2::ZERO;

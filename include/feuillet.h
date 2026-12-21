@@ -18,6 +18,12 @@ void feuillet_close(FeuilletDocument *document);
 // read-only until feuillet_close. Do not modify or free this buffer.
 typedef struct { const uint8_t *bytes; size_t length; } FeuilletSource;
 FeuilletSource feuillet_source(const FeuilletDocument *document);
+// Leaves the annotations with these object numbers and generations out of what the
+// document draws, for a host that draws them itself. Replaces the earlier set; pass
+// NULL with count 0 to draw them all again. The array is borrowed for this call.
+typedef struct { uint32_t number; uint16_t generation; } FeuilletObject;
+void feuillet_hide_annotations(FeuilletDocument *document, const FeuilletObject *objects,
+    size_t count);
 size_t feuillet_count(const FeuilletDocument *document);
 // Displayed size in PDF points after rotation. Invalid page or handle returns {0,0}.
 typedef struct { double width, height; } FeuilletSize;

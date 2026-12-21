@@ -73,7 +73,7 @@ impl CpuViewer {
                     hayro::render_into(
                         page,
                         &cache,
-                        &Default::default(),
+                        &self.document.settings,
                         // Hayro fits fills only. On pages with stroked text use
                         // the original contours for both passes, without cache snapping.
                         &hayro::RenderSettings {
@@ -256,7 +256,7 @@ impl Document {
         hayro::render_into(
             page,
             &hayro::RenderCache::new(),
-            &Default::default(),
+            &self.settings,
             // Snapshots bypass scene analysis. Keep fills and outlines aligned
             // even when the page contains stroked text.
             &hayro::RenderSettings {

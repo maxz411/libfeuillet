@@ -49,7 +49,7 @@ impl Document {
             bounds,
             ..Default::default()
         };
-        interpret(&self.pdf.pages()[page], bounds, &mut device);
+        interpret(&self.pdf.pages()[page], bounds, &self.settings, &mut device);
         TextLayer {
             lines: device.lines,
             image_fraction: device.image_fraction,

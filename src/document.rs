@@ -1,4 +1,4 @@
-use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, page::Page};
+use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, object::ObjectIdentifier, page::Page};
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{Context, Device, InterpreterCache, InterpreterSettings, interpret_page};
 use vello::Scene;
@@ -9,6 +9,7 @@ use crate::device::{Cache, SceneDevice};
 /// A PDF file whose pages can be turned into vello scenes.
 pub struct Document {
     pub(crate) pdf: std::sync::Arc<Pdf>,
+    pub(crate) settings: InterpreterSettings,
     cache: Cache,
 }
 
@@ -23,8 +24,22 @@ impl Document {
     pub fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
         Ok(Self {
             pdf: std::sync::Arc::new(Pdf::new_with_password(data, password)?),
+            settings: InterpreterSettings::default(),
             cache: Cache::default(),
         })
+    }
+
+    /// Leaves out the annotations with these object numbers and generations, for a
+    /// host that draws them itself. Replaces the earlier set. A viewer keeps the set
+    /// its document had when it took it.
+    pub fn hide_annotations(&mut self, objects: impl IntoIterator<Item = (u32, i32)>) {
+        let hidden: std::collections::HashSet<_> = objects
+            .into_iter()
+            .map(|(number, generation)| ObjectIdentifier::new(number, generation))
+            .collect();
+        self.settings.annotation_filter = std::sync::Arc::new(move |annotation| {
+            annotation.obj_id().is_none_or(|id| !hidden.contains(&id))
+        });
     }
 
     pub fn page_count(&self) -> usize {
@@ -49,18 +64,23 @@ impl Document {
         let mut scene = Scene::new();
         self.cache.prepare(scale);
         let mut device = SceneDevice::new(&mut scene, &mut self.cache, scale, bounds);
-        interpret(&self.pdf.pages()[page], bounds, &mut device);
+        interpret(&self.pdf.pages()[page], bounds, &self.settings, &mut device);
         scene
     }
 }
 
-pub(crate) fn interpret<'a>(page: &Page<'a>, bounds: Rect, device: &mut impl Device<'a>) {
+pub(crate) fn interpret<'a>(
+    page: &Page<'a>,
+    bounds: Rect,
+    settings: &InterpreterSettings,
+    device: &mut impl Device<'a>,
+) {
     let mut context = Context::new(
         page.initial_transform(true).to_kurbo(),
         bounds,
         &InterpreterCache::new(),
         page.xref(),
-        InterpreterSettings::default(),
+        settings.clone(),
     );
     interpret_page(page, &mut context, device);
 }

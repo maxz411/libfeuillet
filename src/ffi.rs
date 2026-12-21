@@ -89,6 +89,35 @@ extern "C" fn feuillet_source(doc: Option<&Document>) -> FeuilletSource {
     }
 }
 
+#[repr(C)]
+struct FeuilletObject {
+    number: u32,
+    generation: u16,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_hide_annotations(
+    doc: Option<&mut Document>,
+    objects: *const FeuilletObject,
+    count: usize,
+) {
+    let Some(doc) = doc else { return };
+    let objects = if count == 0 {
+        &[]
+    } else {
+        if objects.is_null() || count > isize::MAX as usize / size_of::<FeuilletObject>() {
+            return;
+        }
+        // SAFETY: the caller supplies `count` readable objects for the duration of this call.
+        unsafe { std::slice::from_raw_parts(objects, count) }
+    };
+    doc.hide_annotations(
+        objects
+            .iter()
+            .map(|object| (object.number, i32::from(object.generation))),
+    );
+}
+
 #[unsafe(no_mangle)]
 extern "C" fn feuillet_count(doc: Option<&Document>) -> usize {
     doc.map_or(0, Document::page_count)

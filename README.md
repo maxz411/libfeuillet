@@ -8,6 +8,8 @@ Use `Document::new_with_password(bytes, password)` in Rust or `feuillet_open_wit
 
 Native hosts can read the original PDF from `feuillet_source` without keeping another copy or reopening a changing file. The read-only bytes belong to the document and remain valid until `feuillet_close`.
 
+A host that draws some annotations itself, such as an annotation editor, passes their object numbers to `Document::hide_annotations` or `feuillet_hide_annotations`, and the document leaves them out.
+
 ## JavaScript and TypeScript
 
 [Build and use the web module](web/README.md) for WebGPU, Canvas 2D and workers. The generated ES module, Wasm file and type declarations live together in `web/pkg`.

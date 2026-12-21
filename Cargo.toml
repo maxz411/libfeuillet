@@ -32,6 +32,10 @@ wasm-bindgen-futures = "0.4.80"
 web-sys = { version = "0.3.107", features = ["HtmlCanvasElement", "OffscreenCanvas", "ImageData", "CanvasRenderingContext2d", "OffscreenCanvasRenderingContext2d"] }
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"] }
 
+# Until upstream takes InterpreterSettings::annotation_filter.
+[patch.crates-io]
+hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "ea81763e610524b7bfd6b2b732a7188ac0ebe37f" }
+
 [dev-dependencies]
 pollster = "1.0.3"
 png = "0.18.1"

@@ -490,3 +490,51 @@ fn unmapped_glyph_does_not_split_a_line() {
         ["left right"]
     );
 }
+
+#[test]
+fn hidden_annotations_are_left_out() {
+    use feuillet::kurbo::Rect;
+    let square = |color: &str| {
+        let content = format!("{color} rg 0 0 10 10 re f");
+        format!(
+            "<< /Type /XObject /Subtype /Form /BBox [0 0 10 10] /Length {} >>\nstream\n{content}\nendstream",
+            content.len()
+        )
+    };
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 100] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /Annots [4 0 R 6 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Square /Rect [0 50 50 100] /AP << /N 5 0 R >> >>".into(),
+        square("1 0 0"),
+        "<< /Type /Annot /Subtype /Square /Rect [100 50 150 100] /AP << /N 7 0 R >> >>".into(),
+        square("0 0 1"),
+    ];
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        objects.len() + 1,
+        pdf.len()
+    ));
+    let mut doc = Document::new(pdf.into_bytes()).unwrap();
+    let pixel = |doc: &Document, x: usize| {
+        let image = doc.snapshot(0, Rect::new(0., 0., 200., 100.), 200).unwrap();
+        image.pixels[(10 * 200 + x) * 4..][..4].to_vec()
+    };
+    assert_eq!(
+        (pixel(&doc, 25), pixel(&doc, 125)),
+        (vec![255, 0, 0, 255], vec![0, 0, 255, 255])
+    );
+    doc.hide_annotations([(4, 0)]);
+    assert_eq!(
+        (pixel(&doc, 25), pixel(&doc, 125)),
+        (vec![255; 4], vec![0, 0, 255, 255])
+    );
+    doc.hide_annotations([]);
+    assert_eq!(pixel(&doc, 25), vec![255, 0, 0, 255]);
+}

@@ -49,7 +49,12 @@ pub(crate) struct Page {
 }
 
 impl Page {
-    fn read<'a>(pdf: &'a Pdf, index: usize, cache: &InterpreterCache<'a>) -> Drawing {
+    fn read<'a>(
+        pdf: &'a Pdf,
+        index: usize,
+        cache: &InterpreterCache<'a>,
+        settings: &InterpreterSettings,
+    ) -> Drawing {
         let page = &pdf.pages()[index];
         let (w, h) = page.render_dimensions();
         let mut list = Self::default();
@@ -59,7 +64,7 @@ impl Page {
             Rect::new(0., 0., w.into(), h.into()),
             cache,
             page.xref(),
-            InterpreterSettings::default(),
+            settings.clone(),
         );
         interpret_page(page, &mut ctx, &mut list);
         list.ids = HashMap::new();
@@ -174,16 +179,22 @@ enum Drawing {
     Full { stroked_text: bool },
 }
 
-#[derive(Default)]
 struct Cache {
     pages: HashMap<usize, Drawing>,
+    settings: InterpreterSettings,
 }
 
 impl Cache {
+    fn new(settings: InterpreterSettings) -> Self {
+        Self {
+            pages: HashMap::new(),
+            settings,
+        }
+    }
     fn page<'a>(&mut self, pdf: &'a Pdf, cache: &InterpreterCache<'a>, i: usize) -> &mut Drawing {
         self.pages
             .entry(i)
-            .or_insert_with(|| Page::read(pdf, i, cache))
+            .or_insert_with(|| Page::read(pdf, i, cache, &self.settings))
     }
     fn prepare<'a>(
         &mut self,
@@ -214,11 +225,11 @@ pub(crate) struct Pages {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Pages {
-    pub fn new(pdf: Arc<Pdf>) -> Self {
+    pub fn new(pdf: Arc<Pdf>, settings: InterpreterSettings) -> Self {
         let (jobs, todo) = std::sync::mpsc::sync_channel::<(Request, Coverage)>(1);
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
-            let mut cache = Cache::default();
+            let mut cache = Cache::new(settings);
             let interpreter = InterpreterCache::new();
             let mut next = todo.recv();
             'jobs: while let Ok((request, coverage)) = next {
@@ -270,8 +281,8 @@ pub(crate) struct Pages(Cache);
 
 #[cfg(target_arch = "wasm32")]
 impl Pages {
-    pub fn new(_: Arc<Pdf>) -> Self {
-        Self(Cache::default())
+    pub fn new(_: Arc<Pdf>, settings: InterpreterSettings) -> Self {
+        Self(Cache::new(settings))
     }
     pub fn prepare(
         &mut self,
