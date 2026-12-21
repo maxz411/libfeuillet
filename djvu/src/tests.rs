@@ -577,11 +577,14 @@ fn error_paths_and_limits() {
             ],
         ));
         let doc = Document::open(f.as_slice()).unwrap();
+        let page = doc.page(0).unwrap();
+        let layer = match bad_id {
+            b"Smmr" => page.decode_mask().map(|_| ()),
+            b"BGjp" => page.decode_background().map(|_| ()),
+            _ => page.decode_foreground().map(|_| ()),
+        };
         assert!(
-            matches!(
-                doc.page(0).unwrap().decode_layers(),
-                Err(Error::UnsupportedFormat(_))
-            ),
+            matches!(layer, Err(Error::UnsupportedFormat(_))),
             "expected UnsupportedFormat for {:?}",
             String::from_utf8_lossy(bad_id)
         );
@@ -692,6 +695,7 @@ fn exercise_hostile_bytes(bytes: &[u8]) {
         max_incl_depth: 8,
         max_outline_entries: 256,
         max_text_zones: 1024,
+        max_layer_bytes: 1 << 20,
     };
     let Ok(doc) = Document::open_with_limits(bytes, limits) else {
         return;
@@ -839,4 +843,345 @@ fn fuzz_hostile_inputs_never_panic() {
 
     // Check TextZoneKind variants exported cleanly
     assert_ne!(TextZoneKind::Page, TextZoneKind::Word);
+}
+
+// ============================================================================
+// File-supplied sizes, counts, offsets and coordinates
+// ============================================================================
+
+/// A shared component `id` holding `chunks`, for [`build_bundled_djvm`].
+fn shared(id: &str, chunks: &[Vec<u8>]) -> (String, Vec<u8>) {
+    (id.to_string(), form(b"DJVI", chunks))
+}
+
+fn bundle(components: Vec<(String, bool, Vec<u8>)>) -> Vec<u8> {
+    let parts: Vec<(&str, bool, Vec<u8>)> = components
+        .iter()
+        .map(|(id, page, f)| (id.as_str(), *page, f.clone()))
+        .collect();
+    build_bundled_djvm(&parts, None)
+}
+
+/// A 32x32 page that includes `incl` and draws glyph `glyph` of a `dict_len`-glyph
+/// shared dictionary at (4, 4).
+fn page_drawing_shared(incl: &str, dict_len: usize, glyph: usize) -> Vec<u8> {
+    form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            chunk(b"INCL", incl.as_bytes()),
+            build_sjbz(
+                32,
+                32,
+                dict_len,
+                &[SyntheticBlit::MatchedCopy {
+                    match_idx: glyph,
+                    x: 4,
+                    y_bot: 24,
+                }],
+            ),
+        ],
+    )
+}
+
+#[test]
+fn a_component_included_twice_at_every_level_is_read_once() {
+    // s0 includes s1 twice, s1 includes s2 twice, ...: 2^15 paths to the last one.
+    let levels = 15;
+    let mut components = Vec::new();
+    for k in 0..levels {
+        let (id, f) = if k + 1 < levels {
+            let next = format!("s{}", k + 1);
+            shared(
+                &format!("s{k}"),
+                &[
+                    chunk(b"INCL", next.as_bytes()),
+                    chunk(b"INCL", next.as_bytes()),
+                ],
+            )
+        } else {
+            shared(
+                &format!("s{k}"),
+                &[
+                    build_djbz(&[(4, 4, vec![1; 16])]),
+                    chunk(b"ANTa", br##"(maparea "#1" "" (rect 0 0 4 4))"##),
+                ],
+            )
+        };
+        components.push((id, false, f));
+    }
+    components.push(("p".into(), true, page_drawing_shared("s0", 1, 0)));
+    let doc = Document::open(bundle(components)).unwrap();
+    let page = doc.page(0).unwrap();
+    assert_eq!(page.links().unwrap().len(), 1);
+    assert!(page.decode_mask().unwrap().is_some());
+}
+
+#[test]
+fn include_depth_errors_do_not_depend_on_render_order() {
+    // s0 -> s1 -> ... -> s16 is one component deeper than the limit; s5 onwards is not.
+    let depth = Limits::default().max_incl_depth + 1;
+    let components = || {
+        let mut components = Vec::new();
+        for k in 0..depth {
+            let chunks = if k + 1 < depth {
+                vec![chunk(b"INCL", format!("s{}", k + 1).as_bytes())]
+            } else {
+                vec![build_djbz(&[(4, 4, vec![1; 16])])]
+            };
+            let (id, f) = shared(&format!("s{k}"), &chunks);
+            components.push((id, false, f));
+        }
+        components.push(("deep".into(), true, page_drawing_shared("s0", 1, 0)));
+        components.push(("shallow".into(), true, page_drawing_shared("s5", 1, 0)));
+        bundle(components)
+    };
+    for order in [[0, 1], [1, 0]] {
+        let doc = Document::open(components()).unwrap();
+        for index in order {
+            let mask = doc.page(index).unwrap().decode_mask();
+            if index == 0 {
+                assert!(
+                    matches!(mask, Err(Error::LimitExceeded(_))),
+                    "{order:?}: {mask:?}"
+                );
+            } else {
+                assert!(mask.unwrap().is_some(), "{order:?}");
+            }
+        }
+    }
+}
+
+#[test]
+fn overlapping_directory_components_are_rejected() {
+    let page = || form(b"DJVU", &[info_chunk(8, 8, 300, 22, Rotation::Rot0)]);
+    let mut file = build_bundled_djvm(&[("a", true, page()), ("b", true, page())], None);
+    // Offsets follow "AT&T", the FORM header, "DJVM", the DIRM header, its flags
+    // and its count: point the second component at the first.
+    let at = 4 + 8 + 4 + 8 + 1 + 2;
+    let first: [u8; 4] = file[at..at + 4].try_into().unwrap();
+    file[at + 4..at + 8].copy_from_slice(&first);
+    assert!(matches!(
+        Document::open(file),
+        Err(Error::InvalidDirectory(_))
+    ));
+}
+
+/// A zone record: kind, dx, dy, w, h, text offset, text length, children.
+type ZoneRecord = (u8, i32, i32, i32, i32, i32, u32, u32);
+
+/// A `TXTa` of `text` whose zones are `zones`, in file order.
+fn txta(text: &str, zones: &[ZoneRecord]) -> Vec<u8> {
+    let three = |v: u32| [(v >> 16) as u8, (v >> 8) as u8, v as u8];
+    let mut raw = three(text.len() as u32).to_vec();
+    raw.extend_from_slice(text.as_bytes());
+    raw.push(1);
+    for &(kind, dx, dy, w, h, off, len, children) in zones {
+        raw.push(kind);
+        for v in [dx, dy, w, h, off] {
+            raw.extend_from_slice(&((v + 0x8000) as u16).to_be_bytes());
+        }
+        raw.extend_from_slice(&three(len));
+        raw.extend_from_slice(&three(children));
+    }
+    chunk(b"TXTa", &raw)
+}
+
+fn page_with_text(rotation: Rotation, txt: Vec<u8>) -> Vec<u8> {
+    att_djvu(&form(
+        b"DJVU",
+        &[info_chunk(100, 100, 300, 22, rotation), txt],
+    ))
+}
+
+#[test]
+fn text_zones_cannot_point_back_into_earlier_text() {
+    let text = "a".repeat(1000);
+    let words = 2000;
+    let mut zones = vec![
+        (1, 0, 0, 100, 100, 0, 1000, 1),
+        (5, 0, 0, 100, 10, 0, 1000, words),
+    ];
+    // Every word claims the whole text again, from 1000 bytes back.
+    zones.extend((0..words).map(|_| (6u8, 0, 0, 1, 1, -1000, 1000, 0)));
+    let doc = Document::open(page_with_text(Rotation::Rot0, txta(&text, &zones))).unwrap();
+    let page_text = doc.page(0).unwrap().text().unwrap().unwrap();
+    let line = &page_text.root.as_ref().unwrap().children[0];
+    let mut end = line.text_range.start;
+    for word in &line.children {
+        assert!(word.text_range.start >= end && word.text_range.end <= line.text_range.end);
+        end = word.text_range.end;
+    }
+}
+
+#[test]
+fn text_coordinates_that_saturate_do_not_overflow() {
+    // Each word moves 32767 right and 32768 down from the last: the boxes run off
+    // both ends of `i32`.
+    let words = 70_000;
+    let mut zones = vec![
+        (1, 0, 0, 100, 100, 0, 1, 1),
+        (5, 0, 0, 100, 10, 0, 1, words),
+    ];
+    zones.extend((0..words).map(|_| (6u8, 32767, -32768, 32767, 32767, 0, 0, 0)));
+    for rotation in [
+        Rotation::Rot0,
+        Rotation::Rot90Cw,
+        Rotation::Rot180,
+        Rotation::Rot90Ccw,
+    ] {
+        let doc = Document::open(page_with_text(rotation, txta("a", &zones))).unwrap();
+        assert!(doc.page(0).unwrap().text().unwrap().is_some());
+    }
+}
+
+#[test]
+fn jb2_blits_are_bounded_by_the_pixels_they_cover() {
+    let glyph = SyntheticBlit::DirectLibImg {
+        w: 64,
+        h: 64,
+        px: vec![1; 64 * 64],
+        x: 0,
+        y_bot: 0,
+    };
+    let copies = |n| {
+        std::iter::once(glyph_clone(&glyph))
+            .chain((0..n).map(|_| SyntheticBlit::MatchedCopy {
+                match_idx: 0,
+                x: 0,
+                y_bot: 0,
+            }))
+            .collect::<Vec<_>>()
+    };
+    let page = |n| {
+        att_djvu(&form(
+            b"DJVU",
+            &[
+                info_chunk(64, 64, 300, 22, Rotation::Rot0),
+                build_sjbz(64, 64, 0, &copies(n)),
+            ],
+        ))
+    };
+    // A page of 4096 pixels may cover up to 2^23 in all: 2048 full-page blits.
+    let doc = Document::open(page(2000)).unwrap();
+    assert!(doc.page(0).unwrap().decode_mask().is_ok());
+    let doc = Document::open(page(2100)).unwrap();
+    assert!(matches!(
+        doc.page(0).unwrap().decode_mask(),
+        Err(Error::LimitExceeded(_))
+    ));
+}
+
+fn glyph_clone(blit: &SyntheticBlit) -> SyntheticBlit {
+    match blit {
+        SyntheticBlit::DirectLibImg { w, h, px, x, y_bot } => SyntheticBlit::DirectLibImg {
+            w: *w,
+            h: *h,
+            px: px.clone(),
+            x: *x,
+            y_bot: *y_bot,
+        },
+        _ => unreachable!(),
+    }
+}
+
+#[test]
+fn jb2_positions_walking_past_i32_stay_in_range() {
+    // Each new line starts 262000 rows below the last, past `i32::MIN` after 8200.
+    let mut blits = vec![SyntheticBlit::DirectLibImg {
+        w: 4,
+        h: 4,
+        px: vec![1; 16],
+        x: 0,
+        y_bot: 0,
+    }];
+    blits.extend((1..9000).map(|k: i32| SyntheticBlit::MatchedCopy {
+        match_idx: 0,
+        x: 0,
+        y_bot: k.wrapping_mul(-262_000),
+    }));
+    let doc = Document::open(att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            build_sjbz(32, 32, 0, &blits),
+        ],
+    )))
+    .unwrap();
+    let page = doc.page(0).unwrap();
+    assert!(page.decode_mask().unwrap().is_some());
+    page.render(1).unwrap();
+}
+
+#[test]
+fn a_child_dictionary_inherits_only_the_prefix_it_declares() {
+    let solid = |n: usize| vec![1u8; n * n];
+    // The parent has a 4x4 and a 2x2 glyph; the child keeps the first and adds a 1x1.
+    let parent = shared(
+        "parent",
+        &[build_djbz(&[(4, 4, solid(4)), (2, 2, solid(2))])],
+    );
+    let child = shared(
+        "child",
+        &[
+            chunk(b"INCL", b"parent"),
+            build_child_djbz(1, &[(1, 1, solid(1))]),
+        ],
+    );
+    let file = bundle(vec![
+        (parent.0, false, parent.1),
+        (child.0, false, child.1),
+        ("p".into(), true, page_drawing_shared("child", 2, 1)),
+    ]);
+    let img = Document::open(file)
+        .unwrap()
+        .page(0)
+        .unwrap()
+        .render(1)
+        .unwrap();
+    let ink = |x: usize, y: usize| img.data[(y * 32 + x) * 4] == 0;
+    // Glyph 1 is the child's own 1x1, not the parent's 2x2, with its top left at (4, 4).
+    assert!(ink(4, 4));
+    assert!(!ink(5, 4) && !ink(4, 5) && !ink(5, 5));
+}
+
+#[test]
+fn image_layers_share_one_memory_budget() {
+    let page = |mask: bool| {
+        let mut chunks = vec![info_chunk(64, 64, 300, 22, Rotation::Rot0)];
+        if mask {
+            chunks.push(build_sjbz(64, 64, 0, &[]));
+        }
+        chunks.extend(build_dc_iw44_chunks(
+            b"BG44", 64, 64, false, None, None, None, None,
+        ));
+        chunks.extend(build_dc_iw44_chunks(
+            b"FG44", 64, 64, false, None, None, None, None,
+        ));
+        att_djvu(&form(b"DJVU", &chunks))
+    };
+    // Each layer may take 64 * 64 * 3 * 2.25 = 27648 bytes.
+    let limits = Limits {
+        max_layer_bytes: 40_000,
+        ..Limits::default()
+    };
+    let doc = Document::open_with_limits(page(true), limits).unwrap();
+    assert!(matches!(
+        doc.page(0).unwrap().decode_layers(),
+        Err(Error::LimitExceeded(_))
+    ));
+    // Without a mask the foreground never shows, so it isn't decoded or counted.
+    let doc = Document::open_with_limits(page(false), limits).unwrap();
+    let layers = doc.page(0).unwrap().decode_layers().unwrap();
+    assert!(matches!(layers.foreground, FgLayer::SolidBlack));
+}
+
+#[test]
+fn bookmarks_to_unknown_pages_resolve_to_nothing() {
+    let page = || form(b"DJVU", &[info_chunk(8, 8, 300, 22, Rotation::Rot0)]);
+    let navm = build_navm(&[(0, "Gone", "#missing.djvu"), (0, "Here", "#b")]);
+    let file = build_bundled_djvm(&[("a", true, page()), ("b", true, page())], Some(navm));
+    let outline = Document::open(file).unwrap().outline().unwrap().unwrap();
+    assert_eq!(outline[0].page_index, None);
+    assert_eq!(outline[1].page_index, Some(1));
 }

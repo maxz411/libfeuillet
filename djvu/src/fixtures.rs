@@ -257,9 +257,21 @@ fn encode_refinement_bitmap(
 
 /// Builds a `Djbz` shared dictionary chunk containing `glyphs` (each `(w, h, pixels_01)`).
 pub fn build_djbz(glyphs: &[(usize, usize, Vec<u8>)]) -> Vec<u8> {
+    build_child_djbz(0, glyphs)
+}
+
+/// Builds a `Djbz` that inherits the first `inherited` glyphs of the dictionary of the
+/// component it includes, then adds `glyphs`.
+pub fn build_child_djbz(inherited: usize, glyphs: &[(usize, usize, Vec<u8>)]) -> Vec<u8> {
     let mut zp = ExactZpEncoder::new();
     let mut num = TestJb2NumEncoder::new();
     let mut direct_ctx = [0u8; 1024];
+
+    if inherited > 0 {
+        // Record 9: REQUIRED_DICT_SIZE
+        num.encode_exact(&mut zp, 0, 0, 11, 9);
+        num.encode_exact(&mut zp, 14, 0, 262_142, inherited as i32);
+    }
 
     // Record 0: START_OF_DATA (0x0 for Djbz + 1-bit eventual_refinement = 0)
     num.encode_exact(&mut zp, 0, 0, 11, 0);
@@ -362,12 +374,13 @@ pub fn build_sjbz(
                       h: i32| {
         // Always emit as NEW_LINE (flag = 1):
         // left = first_left + dx, top = first_bottom + dy, bottom = top - h + 1.
-        let left = x + 1;
-        let bottom = y_bot + 1;
-        let top = bottom + h - 1;
+        // Wrapping, so a run of positions may walk past `i32` in small steps.
+        let left = x.wrapping_add(1);
+        let bottom = y_bot.wrapping_add(1);
+        let top = bottom.wrapping_add(h - 1);
         zp.encode(1, offset_type_ctx);
-        let dx = left - *first_left;
-        let dy = top - *first_bottom;
+        let dx = left.wrapping_sub(*first_left);
+        let dy = top.wrapping_sub(*first_bottom);
         num.encode_exact(zp, 11, -262_143, 262_142, dx);
         num.encode_exact(zp, 12, -262_143, 262_142, dy);
         *first_left = left;

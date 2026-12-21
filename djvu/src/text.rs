@@ -146,17 +146,16 @@ struct RawBox {
 }
 
 impl RawBox {
-    /// Converts unrotated bottom-left DjVu coordinates to rotated top-left display `Rect`.
+    /// Converts unrotated bottom-left DjVu coordinates to rotated top-left display `Rect`,
+    /// in `i64` and clamped back into `i32`, so no box overflows.
     fn to_display_rect(self, info: PageInfo) -> Rect {
-        let w = info.width as i32;
-        let h = info.height as i32;
-        // First convert unrotated bottom-left -> unrotated top-left:
-        // x_tl in [xmin, xmax], y_tl in [h - ymax, h - ymin]
-        let x0 = self.xmin;
-        let x1 = self.xmax;
-        let y0 = h - self.ymax;
-        let y1 = h - self.ymin;
-
+        let w = i64::from(info.width);
+        let h = i64::from(info.height);
+        // Unrotated top-left: x in [xmin, xmax], y in [h - ymax, h - ymin].
+        let x0 = i64::from(self.xmin);
+        let x1 = i64::from(self.xmax);
+        let y0 = h - i64::from(self.ymax);
+        let y1 = h - i64::from(self.ymin);
         let (dx0, dy0, dx1, dy1) = match info.rotation {
             Rotation::Rot0 => (x0, y0, x1, y1),
             // 90° CW: (x, y) -> (h - y, x)
@@ -166,11 +165,13 @@ impl RawBox {
             // 90° CCW: (x, y) -> (y, w - x)
             Rotation::Rot90Ccw => (y0, w - x1, y1, w - x0),
         };
+        let clamp = |v: i64| v.clamp(i64::from(i32::MIN), i64::from(i32::MAX));
+        let (dx0, dy0) = (clamp(dx0), clamp(dy0));
         Rect {
-            x: dx0,
-            y: dy0,
-            width: (dx1 - dx0).max(0) as u32,
-            height: (dy1 - dy0).max(0) as u32,
+            x: dx0 as i32,
+            y: dy0 as i32,
+            width: (clamp(dx1) - dx0).max(0) as u32,
+            height: (clamp(dy1) - dy0).max(0) as u32,
         }
     }
 }
@@ -248,7 +249,7 @@ fn parse_zone_recursive(
     parent_box: Option<RawBox>,
     prev_box: Option<RawBox>,
     base_text_start: usize,
-    text_len_total: usize,
+    parent_text_end: usize,
     full_text: &str,
     info: PageInfo,
     max_zones: usize,
@@ -318,12 +319,16 @@ fn parse_zone_recursive(
         }
     };
 
-    let start_raw = (base_text_start as isize + text_off as isize).max(0) as usize;
-    let start = clamp_char_boundary(full_text, start_raw.min(text_len_total));
+    // A zone's text follows its previous sibling's (or starts its parent's) and stays
+    // inside its parent's, so sibling ranges never overlap and every byte of text belongs
+    // to at most one zone on each level, whatever offsets the file gives.
+    let start_raw = base_text_start.saturating_add(text_off.max(0) as usize);
+    let start = clamp_char_boundary(full_text, start_raw.min(parent_text_end));
     let end = clamp_char_boundary(
         full_text,
-        start.saturating_add(len_text).min(text_len_total),
-    );
+        start.saturating_add(len_text).min(parent_text_end),
+    )
+    .max(start);
 
     let mut children = Vec::with_capacity(n_children.min(1024));
     let mut child_prev: Option<RawBox> = None;
@@ -336,7 +341,7 @@ fn parse_zone_recursive(
             Some(rbox),
             child_prev,
             child_text_pos,
-            text_len_total,
+            end,
             full_text,
             info,
             max_zones,

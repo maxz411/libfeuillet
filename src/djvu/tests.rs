@@ -313,12 +313,14 @@ fn regions_match_the_decoders_full_page_at_every_reduction() {
 /// display space whatever the rotation.
 #[test]
 fn reductions_average_the_full_resolution_page() {
-    for (layers, (pw, ph), rotation) in ALL_LAYERS
+    for (layers, (pw, ph), rotation, gamma) in ALL_LAYERS
         .into_iter()
         .flat_map(|l| SIZES.into_iter().map(move |s| (l, s)))
         .flat_map(|(l, s)| ROTATIONS.into_iter().map(move |r| (l, s, r)))
+        // A page whose gamma isn't the display's has its colours corrected.
+        .flat_map(|(l, s, r)| [22, 10].into_iter().map(move |g| (l, s, r, g)))
     {
-        let source = open_bytes(synthetic_page(layers, pw, ph, rotation));
+        let source = open_bytes(with_gamma(synthetic_page(layers, pw, ph, rotation), gamma));
         let raster = raster(&source, 0);
         let (w, h, full) = render(&*raster, whole(&*raster), 1);
         for r in [2, 4, 8] {
@@ -343,10 +345,17 @@ fn reductions_average_the_full_resolution_page() {
             }
             assert!(
                 worst <= 1,
-                "{layers:?} {pw}x{ph} {rotation:?} at 1/{r}: off by {worst}"
+                "{layers:?} {pw}x{ph} {rotation:?} gamma {gamma} at 1/{r}: off by {worst}"
             );
         }
     }
+}
+
+/// `file` with its page's gamma, in tenths, set to `gamma`.
+fn with_gamma(mut file: Vec<u8>, gamma: u8) -> Vec<u8> {
+    let info = file.windows(4).position(|w| w == b"INFO").unwrap();
+    file[info + 8 + 8] = gamma;
+    file
 }
 
 #[test]
@@ -832,4 +841,53 @@ fn real_files() {
         }
         println!("  {text_lines} lines, {glyphs} glyphs, {inked} over ink, {links} links");
     }
+}
+
+/// A page whose text chunk holds `text` and no zones.
+fn zoneless_text_page(text: &[u8]) -> Vec<u8> {
+    let len = text.len() as u32;
+    let mut raw = vec![(len >> 16) as u8, (len >> 8) as u8, len as u8];
+    raw.extend_from_slice(text);
+    att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(300, 150, 300, 22, Rotation::Rot0),
+            chunk(b"TXTa", &raw),
+        ],
+    ))
+}
+
+#[test]
+fn text_without_zones_is_kept_for_search_and_copy() {
+    let source = open_bytes(zoneless_text_page(b"First line\nsecond\x1f\x1fline\n\n"));
+    let text = source.text(0);
+    let page = Rect::from_origin_size((0., 0.), source.page_size(0));
+    let lines: Vec<_> = text.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(lines, ["First line", "second", "line"]);
+    for line in &text.lines {
+        assert_eq!(line.bounds, page);
+        assert_eq!(line.glyphs.len(), 1);
+        assert_eq!(line.glyphs[0].bytes, 0..line.text.len());
+    }
+}
+
+#[test]
+fn a_pages_text_stops_at_its_limit() {
+    let line = [b'x'; 1023];
+    let mut text = Vec::new();
+    while text.len() < MAX_PAGE_TEXT + (1 << 20) {
+        text.extend_from_slice(&line);
+        text.push(b'\n');
+    }
+    let source = open_bytes(zoneless_text_page(&text));
+    let total: usize = source
+        .text(0)
+        .lines
+        .iter()
+        .map(|line| line.text.len())
+        .sum();
+    assert!(
+        total <= MAX_PAGE_TEXT && total > MAX_PAGE_TEXT - 1024,
+        "{total}"
+    );
 }

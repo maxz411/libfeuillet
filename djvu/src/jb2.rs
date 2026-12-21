@@ -8,6 +8,8 @@ use crate::error::{Error, Result};
 use crate::zp::ZpDecoder;
 
 const MAX_NUM_VALUE: i32 = 262_142;
+/// How far from the image a symbol may be placed: 2^24 pixels, past any page.
+const POSITION_LIMIT: i64 = 1 << 24;
 const MIN_NUM_VALUE: i32 = -262_143;
 const MAX_NUMCODER_NODES: usize = 2_000_000;
 
@@ -197,6 +199,22 @@ impl Jb2Mask {
             + self.non_lib.bits.len()
             + self.non_lib.glyphs.len() * std::mem::size_of::<GlyphEntry>()
             + self.blits.len() * std::mem::size_of::<Jb2Blit>()
+    }
+
+    /// The pixels the blits cover within the image, summed over blits.
+    fn covered_pixels(&self) -> u64 {
+        let (w, h) = (i64::from(self.width), i64::from(self.height));
+        self.blits
+            .iter()
+            .filter_map(|&blit| {
+                let (_, g) = self.resolve_glyph(blit)?;
+                let x0 = i64::from(blit.x).clamp(0, w);
+                let y0 = i64::from(blit.y).clamp(0, h);
+                let x1 = (i64::from(blit.x) + i64::from(g.width)).clamp(0, w);
+                let y1 = (i64::from(blit.y) + i64::from(g.height)).clamp(0, h);
+                Some(((x1 - x0) * (y1 - y0)) as u64)
+            })
+            .sum()
     }
 
     #[inline]
@@ -556,9 +574,23 @@ pub(crate) fn decode_djbz(
     limits: Jb2Limits,
 ) -> Result<Jb2Dictionary> {
     let mask = decode_jb2_inner(data, parent_dict, true, limits)?;
-    // Merge shared + local into one flat dictionary if nested, otherwise just move local.
+    // Merge the inherited symbols and the local ones into one flat dictionary. The stream
+    // inherits only the first `shared_count` symbols of its parent and numbers its own
+    // from there, so only that prefix comes along.
     if let Some(shared) = mask.shared {
-        let mut merged = shared.arena.clone();
+        let mut merged = GlyphArena {
+            glyphs: shared.arena.glyphs[..mask.shared_count].to_vec(),
+            bits: Vec::new(),
+        };
+        let kept_bits = merged
+            .glyphs
+            .iter()
+            .map(|g| g.offset + g.stride as usize * g.height as usize)
+            .max()
+            .unwrap_or(0);
+        merged
+            .bits
+            .extend_from_slice(&shared.arena.bits[..kept_bits]);
         let base_off = merged.bits.len();
         merged.bits.extend_from_slice(&mask.local_lib.bits);
         for mut g in mask.local_lib.glyphs {
@@ -815,17 +847,22 @@ fn decode_jb2_inner(
     let mut baseline_slot: usize = 0;
     let mut line_sym_count: usize = 0;
 
+    // Positions are worked out in `i64` and kept within `POSITION_LIMIT` of the image, far
+    // outside any page, so the arithmetic on them and on the glyph rectangles they
+    // anchor can't overflow `i32` however the deltas add up.
+    let place = |v: i64| v.clamp(-POSITION_LIMIT, POSITION_LIMIT) as i32;
     let mut decode_relative_pos =
         |zp: &mut ZpDecoder<'_>, num: &mut NumCoder, w: i32, h: i32| -> Result<(i32, i32)> {
             let offset_type = zp.decode(&mut offset_type_ctx);
+            let (w, h) = (i64::from(w), i64::from(h));
             let (left, top, bottom, right) = if offset_type != 0 {
                 // FIRST (new line): relative to (first_left, first_bottom).
                 let dx = num.decode(zp, CTX_NEW_LINE_COL, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
                 let dy = num.decode(zp, CTX_NEW_LINE_ROW, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
-                let left = first_left.saturating_add(dx);
-                let top = first_bottom.saturating_add(dy);
-                let bottom = top.saturating_sub(h).saturating_add(1);
-                let right = left.saturating_add(w).saturating_sub(1);
+                let left = place(i64::from(first_left) + i64::from(dx));
+                let top = place(i64::from(first_bottom) + i64::from(dy));
+                let bottom = place(i64::from(top) - h + 1);
+                let right = place(i64::from(left) + w - 1);
                 first_left = left;
                 first_bottom = bottom;
                 last_right = right;
@@ -842,10 +879,10 @@ fn decode_jb2_inner(
                 } else {
                     median3(baseline[0], baseline[1], baseline[2])
                 };
-                let left = last_right.saturating_add(dx);
-                let bottom = base_y.saturating_add(dy);
-                let top = bottom.saturating_add(h).saturating_sub(1);
-                let right = left.saturating_add(w).saturating_sub(1);
+                let left = place(i64::from(last_right) + i64::from(dx));
+                let bottom = place(i64::from(base_y) + i64::from(dy));
+                let top = place(i64::from(bottom) + h - 1);
+                let right = place(i64::from(left) + w - 1);
                 last_right = right;
                 baseline[baseline_slot] = bottom;
                 baseline_slot = (baseline_slot + 1) % 3;
@@ -1115,7 +1152,7 @@ fn decode_jb2_inner(
         }
     }
 
-    Ok(Jb2Mask {
+    let mask = Jb2Mask {
         width: img_w,
         height: img_h,
         shared: used_shared,
@@ -1123,8 +1160,18 @@ fn decode_jb2_inner(
         local_lib,
         non_lib,
         blits,
-    })
+    };
+    // Drawing the mask visits every pixel each blit covers on the page, copies of one
+    // symbol included: hold that to a few times the page's area.
+    let page = u64::from(img_w) * u64::from(img_h);
+    if mask.covered_pixels() > page.max(1 << 20).saturating_mul(MAX_COVERAGE) {
+        return Err(Error::LimitExceeded("JB2 blit coverage"));
+    }
+    Ok(mask)
 }
+
+/// How many times over a page's area its blits may cover it.
+const MAX_COVERAGE: u64 = 8;
 
 /// Trims empty edge rows/columns and returns `(dx, dy, glyph_index)` where `(dx, dy)`
 /// is the top-left offset of the trimmed bitmap inside the original `(width, height)` box.

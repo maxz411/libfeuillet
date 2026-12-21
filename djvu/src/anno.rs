@@ -3,7 +3,7 @@
 //! Implemented from the LizardTech DjVu v3 Reference (§8.3.4).
 
 use crate::bzz::decode_bzz;
-use crate::error::Result;
+use crate::error::{Error, Result};
 use crate::text::Rect;
 
 /// Shape of a hyperlink / maparea annotation in top-left display pixel coordinates.
@@ -181,7 +181,7 @@ fn as_i32(expr: &SExpr) -> Option<i32> {
 
 fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
     let hex = s.strip_prefix('#')?;
-    if hex.len() != 6 {
+    if hex.len() != 6 || !hex.bytes().all(|b| b.is_ascii_hexdigit()) {
         return None;
     }
     let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
@@ -203,19 +203,27 @@ pub(crate) fn parse_annotations<F>(
 where
     F: Fn(&str) -> Option<usize>,
 {
+    // All of a page's annotations together are held to one BZZ stream's limit.
     let mut combined = String::new();
     for &(data, compressed) in chunks {
+        let budget = max_bzz_output.saturating_sub(combined.len());
         if compressed {
-            let dec = decode_bzz(data, max_bzz_output)?;
+            let dec = decode_bzz(data, budget)?;
             combined.push_str(&String::from_utf8_lossy(&dec));
         } else {
+            if data.len() > budget {
+                return Err(Error::LimitExceeded("annotation bytes"));
+            }
             combined.push_str(&String::from_utf8_lossy(data));
         }
         combined.push('\n');
+        if combined.len() > max_bzz_output {
+            return Err(Error::LimitExceeded("annotation bytes"));
+        }
     }
 
     let mut out = PageAnnotations::default();
-    let dh = display_height as i32;
+    let dh = i64::from(display_height);
 
     for expr in parse_sexprs(&combined) {
         let SExpr::List(items) = expr else { continue };
@@ -284,50 +292,37 @@ where
     Ok(out)
 }
 
-fn parse_area(expr: &SExpr, display_height: i32) -> Option<LinkArea> {
+/// The area's shape in top-left display pixels, or `None` if it is malformed or a
+/// coordinate falls outside `i32` once flipped. Coordinates are flipped in `i64`.
+fn parse_area(expr: &SExpr, display_height: i64) -> Option<LinkArea> {
     let SExpr::List(items) = expr else {
         return None;
     };
     let kind = items.first().and_then(as_str)?;
-    let flip_rect = |xmin: i32, ymin: i32, w: i32, h: i32| -> Rect {
-        let w_u = w.max(0) as u32;
-        let h_u = h.max(0) as u32;
-        let y_tl = display_height - (ymin + h.max(0));
-        Rect::new(xmin, y_tl, w_u, h_u)
+    let num = |i: usize| items.get(i).and_then(as_i32).map(i64::from);
+    let int = |v: i64| i32::try_from(v).ok();
+    let flip_y = |y: i64| int(display_height - y);
+    let rect = || -> Option<Rect> {
+        let (x, y, w, h) = (num(1)?, num(2)?, num(3)?.max(0), num(4)?.max(0));
+        // Both edges must be `i32`, so code adding the size to the corner can't overflow.
+        int(x + w)?;
+        Some(Rect::new(int(x)?, flip_y(y + h)?, w as u32, h as u32))
     };
     match kind {
-        "rect" if items.len() >= 5 => Some(LinkArea::Rect(flip_rect(
-            as_i32(&items[1])?,
-            as_i32(&items[2])?,
-            as_i32(&items[3])?,
-            as_i32(&items[4])?,
-        ))),
-        "oval" if items.len() >= 5 => Some(LinkArea::Oval(flip_rect(
-            as_i32(&items[1])?,
-            as_i32(&items[2])?,
-            as_i32(&items[3])?,
-            as_i32(&items[4])?,
-        ))),
-        "text" if items.len() >= 5 => Some(LinkArea::Text(flip_rect(
-            as_i32(&items[1])?,
-            as_i32(&items[2])?,
-            as_i32(&items[3])?,
-            as_i32(&items[4])?,
-        ))),
-        "line" if items.len() >= 5 => {
-            let x0 = as_i32(&items[1])?;
-            let y0 = display_height - as_i32(&items[2])?;
-            let x1 = as_i32(&items[3])?;
-            let y1 = display_height - as_i32(&items[4])?;
-            Some(LinkArea::Line { x0, y0, x1, y1 })
-        }
+        "rect" if items.len() >= 5 => Some(LinkArea::Rect(rect()?)),
+        "oval" if items.len() >= 5 => Some(LinkArea::Oval(rect()?)),
+        "text" if items.len() >= 5 => Some(LinkArea::Text(rect()?)),
+        "line" if items.len() >= 5 => Some(LinkArea::Line {
+            x0: int(num(1)?)?,
+            y0: flip_y(num(2)?)?,
+            x1: int(num(3)?)?,
+            y1: flip_y(num(4)?)?,
+        }),
         "poly" if items.len() >= 5 => {
             let mut pts = Vec::new();
             let mut i = 1;
             while i + 1 < items.len() {
-                let x = as_i32(&items[i])?;
-                let y = display_height - as_i32(&items[i + 1])?;
-                pts.push((x, y));
+                pts.push((int(num(i)?)?, flip_y(num(i + 1)?)?));
                 i += 2;
             }
             Some(LinkArea::Poly(pts))
@@ -365,5 +360,38 @@ mod tests {
         assert_eq!(annos.links[0].hilite_color, Some([255, 255, 0]));
         assert_eq!(annos.links[1].page_index, Some(2));
         assert_eq!(annos.links[1].target.as_deref(), Some("_self"));
+    }
+
+    #[test]
+    fn hostile_colours_and_coordinates_are_dropped_not_panics() {
+        // Six bytes after `#`, but not six hex digits.
+        let src = "(background #aéaaa) \
+            (maparea \"#1\" \"\" (rect 0 0 5 5) (hilite #ééé)) \
+            (maparea \"#1\" \"\" (rect 2147483000 0 2000000 10)) \
+            (maparea \"#1\" \"\" (rect 0 -2147483648 10 10)) \
+            (maparea \"#1\" \"\" (oval 2147483647 2147483647 2147483647 2147483647)) \
+            (maparea \"#1\" \"\" (text -2147483648 -2147483648 2147483647 2147483647)) \
+            (maparea \"#1\" \"\" (line 0 -2147483648 2147483647 2147483647)) \
+            (maparea \"#1\" \"\" (poly 0 0 2147483647 -2147483648 5 5))";
+        let annos =
+            parse_annotations(&[(src.as_bytes(), false)], 1000, 65536, |_| Some(0)).unwrap();
+        assert_eq!(annos.background, None);
+        // Only the plain rectangle and the text box, whose edges all fit, are left.
+        assert_eq!(annos.links.len(), 2, "{:?}", annos.links);
+        assert_eq!(annos.links[0].hilite_color, None);
+        assert_eq!(annos.links[0].area, LinkArea::Rect(Rect::new(0, 995, 5, 5)));
+        assert!(matches!(annos.links[1].area, LinkArea::Text(_)));
+    }
+
+    #[test]
+    fn a_pages_annotations_share_one_byte_budget() {
+        let chunk = vec![b' '; 40_000];
+        let one = [(chunk.as_slice(), false)];
+        assert!(parse_annotations(&one, 1000, 65536, |_| None).is_ok());
+        let two = [(chunk.as_slice(), false), (chunk.as_slice(), false)];
+        assert!(matches!(
+            parse_annotations(&two, 1000, 65536, |_| None),
+            Err(Error::LimitExceeded(_))
+        ));
     }
 }

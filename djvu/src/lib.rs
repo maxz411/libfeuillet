@@ -66,6 +66,10 @@ pub struct Limits {
     pub max_outline_entries: usize,
     /// Maximum number of zones in a `TXTa`/`TXTz` tree.
     pub max_text_zones: usize,
+    /// Maximum bytes the wavelet coefficients of one page's background and foreground
+    /// images may take together, counted from their headers before decoding as the most
+    /// they can grow to (2.25 bytes per pixel and colour plane).
+    pub max_layer_bytes: u64,
 }
 
 impl Default for Limits {
@@ -78,13 +82,18 @@ impl Default for Limits {
             max_incl_depth: 16,
             max_outline_entries: 65_535,
             max_text_zones: 1_000_000,
+            // A 32-bit address space (wasm32) holds far less than a 64-bit one.
+            max_layer_bytes: if cfg!(target_pointer_width = "32") {
+                512 << 20
+            } else {
+                2 << 30
+            },
         }
     }
 }
 
 struct PageEntry {
     id: Option<String>,
-    name: Option<String>,
     title: Option<String>,
     info: PageInfo,
     /// Where the payload of this page's `FORM:DJVU` (after the 4-byte `DJVU` form ID) is in
@@ -92,10 +101,25 @@ struct PageEntry {
     form_data: Range<usize>,
 }
 
+/// A component's resolved dictionary, and how many levels of includes it spans counting
+/// itself: what it is doesn't depend on which page asked first.
+type SharedDict = (Option<Arc<Jb2Dictionary>>, usize);
+
+/// Why resolving an include stopped.
+enum Unresolved {
+    /// The component's own answer, cached with it.
+    Failed(Error),
+    /// The include path from where resolving started is longer than the limit. Says
+    /// nothing about the components on that path, so it isn't cached except for the
+    /// component resolving started from.
+    TooDeep,
+}
+
 struct SharedComponent {
     form_data: Range<usize>,
-    /// Lazily decoded shared `Djbz` dictionary (resolved at most once per document).
-    dict_cache: OnceLock<Result<Option<Arc<Jb2Dictionary>>>>,
+    /// Lazily decoded shared `Djbz` dictionary with the component's include height
+    /// (resolved at most once per document).
+    dict_cache: OnceLock<Result<SharedDict>>,
 }
 
 /// An opened DjVu document, holding its bytes.
@@ -147,7 +171,6 @@ impl Document {
                     limits,
                     pages: vec![PageEntry {
                         id: None,
-                        name: None,
                         title: None,
                         info,
                         form_data: form_data.clone(),
@@ -168,7 +191,6 @@ impl Document {
                     limits,
                     pages: vec![PageEntry {
                         id: None,
-                        name: None,
                         title: None,
                         info,
                         form_data: form_data.clone(),
@@ -220,9 +242,11 @@ impl Document {
         let mut shared_by_id = HashMap::new();
         let mut page_by_id = HashMap::new();
         let mut shared_anno_indices = Vec::new();
+        let mut component_ranges = Vec::with_capacity(dir_entries.len());
 
         for entry in dir_entries {
             let (comp_type, comp_body) = parse_form_at(file, entry.offset)?;
+            component_ranges.push((entry.offset, range_in(file, comp_body).end));
             match entry.kind {
                 ComponentKind::Page => {
                     if &comp_type != b"DJVU" && &comp_type != b"PM44" && &comp_type != b"BM44" {
@@ -247,7 +271,6 @@ impl Document {
                     }
                     pages.push(PageEntry {
                         id: Some(entry.id),
-                        name: entry.name,
                         title: entry.title,
                         info,
                         form_data: range_in(file, comp_body),
@@ -271,6 +294,16 @@ impl Document {
                     // Embedded thumbnails are ignored; pages can be rendered directly at reduction 1..=12.
                 }
             }
+        }
+
+        // Components are separate stretches of the file: two entries naming the same or
+        // overlapping bytes would let a small file stand for a large one.
+        component_ranges.sort_unstable();
+        if component_ranges
+            .windows(2)
+            .any(|pair| pair[1].0 < pair[0].1)
+        {
+            return Err(Error::InvalidDirectory("DIRM components overlap".into()));
         }
 
         Ok(Self {
@@ -356,111 +389,148 @@ impl Document {
         {
             return Some(one_based - 1);
         }
-        if let Some(&idx) = self.page_by_id.get(target) {
-            return Some(idx);
-        }
-        // Fallback: match against page titles/ids if not indexed.
-        self.pages.iter().position(|p| {
-            p.id.as_deref() == Some(target)
-                || p.name.as_deref() == Some(target)
-                || p.title.as_deref() == Some(target)
-        })
+        // Every page's id, name and title are indexed at open.
+        self.page_by_id.get(target).copied()
     }
 
-    /// Resolves and caches a shared JB2 dictionary (`Djbz`) inside `FORM:DJVI` component `sidx`.
-    ///
-    /// Resolves child `INCL` references *before* initializing `comp.dict_cache` so that
-    /// multi-node cycles (`A -> B -> A`) return `Error::InvalidInclude` instead of deadlocking
-    /// `OnceLock`, and concurrent threads can never trigger lock-order inversions.
-    fn resolve_shared_dict(
-        &self,
-        sidx: usize,
-        depth: usize,
-        visited: &mut Vec<usize>,
-    ) -> Result<Option<Arc<Jb2Dictionary>>> {
-        if depth > self.limits.max_incl_depth {
-            return Err(Error::LimitExceeded("INCL recursion depth"));
-        }
-        if visited.contains(&sidx) {
-            return Err(Error::InvalidInclude(format!(
-                "cyclic INCL reference involving shared component {sidx}"
-            )));
-        }
+    /// The shared JB2 dictionary (`Djbz`) of `FORM:DJVI` component `sidx` and the
+    /// components it includes, decoded once per document.
+    fn shared_dict(&self, sidx: usize) -> Result<Option<Arc<Jb2Dictionary>>> {
         let comp = self
             .shared
             .get(sidx)
             .ok_or_else(|| Error::InvalidInclude(format!("missing shared component {sidx}")))?;
+        match self.resolve_shared_dict(sidx, &mut Vec::new()) {
+            Ok((dict, _)) => Ok(dict),
+            Err(Unresolved::Failed(error)) => Err(error),
+            // Too deep from here is too deep for this component whoever asks.
+            Err(Unresolved::TooDeep) => {
+                let too_deep = Err(Error::LimitExceeded("INCL recursion depth"));
+                comp.dict_cache
+                    .get_or_init(|| too_deep)
+                    .clone()
+                    .map(|(dict, _)| dict)
+            }
+        }
+    }
 
-        // Fast lock-free path if already decoded and cached.
+    /// Resolves component `sidx` below the components on `path`. A component's cached
+    /// answer depends only on it and what it includes: its include height is checked
+    /// against the limit, not the depth it was reached at. Child `INCL`s are resolved
+    /// before `dict_cache` is set, so cycles (`A -> B -> A`) fail instead of deadlocking
+    /// the `OnceLock`.
+    fn resolve_shared_dict(
+        &self,
+        sidx: usize,
+        path: &mut Vec<usize>,
+    ) -> std::result::Result<SharedDict, Unresolved> {
+        if path.contains(&sidx) {
+            // `sidx` reaches itself: every component on the cycle fails, whichever is
+            // resolved first.
+            return Err(Unresolved::Failed(Error::InvalidInclude(format!(
+                "cyclic INCL reference involving shared component {sidx}"
+            ))));
+        }
+        let Some(comp) = self.shared.get(sidx) else {
+            return Err(Unresolved::Failed(Error::InvalidInclude(format!(
+                "missing shared component {sidx}"
+            ))));
+        };
         if let Some(cached) = comp.dict_cache.get() {
-            return cached.clone();
+            return cached.clone().map_err(Unresolved::Failed);
+        }
+        if path.len() >= self.limits.max_incl_depth {
+            return Err(Unresolved::TooDeep);
         }
 
-        visited.push(sidx);
-        let computed = (|| -> Result<Option<Arc<Jb2Dictionary>>> {
+        path.push(sidx);
+        let computed = (|| {
             let mut parent_dict: Option<Arc<Jb2Dictionary>> = None;
             let mut djbz_data: Option<&[u8]> = None;
-
+            let mut below = 0;
             for chunk_res in ChunkIter::new(self.form(&comp.form_data)) {
-                let chunk = chunk_res?;
+                let chunk = chunk_res.map_err(Unresolved::Failed)?;
                 match &chunk.id {
                     b"INCL" => {
                         let inc_id = parse_incl_id(chunk.data);
-                        if let Some(&child_sidx) = self.shared_by_id.get(inc_id)
-                            && let Some(d) =
-                                self.resolve_shared_dict(child_sidx, depth + 1, visited)?
-                        {
-                            parent_dict = Some(d);
+                        if let Some(&child) = self.shared_by_id.get(inc_id) {
+                            let (dict, height) = self.resolve_shared_dict(child, path)?;
+                            below = below.max(height);
+                            if dict.is_some() {
+                                parent_dict = dict;
+                            }
                         }
                     }
-                    b"Djbz" => {
-                        djbz_data = Some(chunk.data);
-                    }
+                    b"Djbz" => djbz_data = Some(chunk.data),
                     _ => {}
                 }
             }
-
-            if let Some(raw) = djbz_data {
-                let dict = jb2::decode_djbz(raw, parent_dict, self.jb2_limits())?;
-                Ok(Some(Arc::new(dict)))
-            } else {
-                Ok(parent_dict)
+            let height = below + 1;
+            if height > self.limits.max_incl_depth {
+                return Err(Unresolved::Failed(Error::LimitExceeded(
+                    "INCL recursion depth",
+                )));
             }
+            let dict = match djbz_data {
+                Some(raw) => Some(Arc::new(
+                    jb2::decode_djbz(raw, parent_dict, self.jb2_limits())
+                        .map_err(Unresolved::Failed)?,
+                )),
+                None => parent_dict,
+            };
+            Ok((dict, height))
         })();
-        visited.pop();
+        path.pop();
 
-        // Store into OnceLock (if another thread raced and succeeded first, reuse its Arc).
-        let cached = comp.dict_cache.get_or_init(|| computed);
-        cached.clone()
+        match computed {
+            Err(Unresolved::TooDeep) => Err(Unresolved::TooDeep),
+            Err(Unresolved::Failed(error)) => comp
+                .dict_cache
+                .get_or_init(|| Err(error))
+                .clone()
+                .map_err(Unresolved::Failed),
+            // If another thread raced and finished first, use its answer.
+            Ok(done) => comp
+                .dict_cache
+                .get_or_init(|| Ok(done))
+                .clone()
+                .map_err(Unresolved::Failed),
+        }
     }
 
+    /// Appends the annotation chunks of shared component `sidx` and those it includes to
+    /// `out`, each component once per page however often it is included (`done`), so a
+    /// chain of repeated includes costs one visit per component.
     fn collect_shared_annotations<'b>(
         &'b self,
         sidx: usize,
-        depth: usize,
-        visited: &mut Vec<usize>,
+        path: &mut Vec<usize>,
+        done: &mut [bool],
         out: &mut Vec<(&'b [u8], bool)>,
     ) -> Result<()> {
-        if depth > self.limits.max_incl_depth {
-            return Err(Error::LimitExceeded("INCL recursion depth"));
-        }
-        if visited.contains(&sidx) {
+        if path.contains(&sidx) {
             return Err(Error::InvalidInclude(format!(
                 "cyclic INCL reference involving shared component {sidx}"
             )));
         }
+        if path.len() >= self.limits.max_incl_depth {
+            return Err(Error::LimitExceeded("INCL recursion depth"));
+        }
         let Some(comp) = self.shared.get(sidx) else {
             return Ok(());
         };
-        visited.push(sidx);
+        if std::mem::replace(&mut done[sidx], true) {
+            return Ok(());
+        }
+        path.push(sidx);
         let res = (|| -> Result<()> {
             for chunk_res in ChunkIter::new(self.form(&comp.form_data)) {
                 let chunk = chunk_res?;
                 match &chunk.id {
                     b"INCL" => {
                         let inc_id = parse_incl_id(chunk.data);
-                        if let Some(&child_sidx) = self.shared_by_id.get(inc_id) {
-                            self.collect_shared_annotations(child_sidx, depth + 1, visited, out)?;
+                        if let Some(&child) = self.shared_by_id.get(inc_id) {
+                            self.collect_shared_annotations(child, path, done, out)?;
                         }
                     }
                     b"ANTa" => out.push((chunk.data, false)),
@@ -470,7 +540,7 @@ impl Document {
             }
             Ok(())
         })();
-        visited.pop();
+        path.pop();
         res
     }
 
@@ -550,8 +620,7 @@ impl<'doc> Page<'doc> {
                     let &sidx = self.doc.shared_by_id.get(inc_id).ok_or_else(|| {
                         Error::InvalidInclude(format!("missing INCL target {inc_id:?}"))
                     })?;
-                    let mut visited = Vec::new();
-                    if let Some(d) = self.doc.resolve_shared_dict(sidx, 1, &mut visited)? {
+                    if let Some(d) = self.doc.shared_dict(sidx)? {
                         dict = Some(d);
                     }
                 }
@@ -632,11 +701,41 @@ impl<'doc> Page<'doc> {
         Ok(FgLayer::SolidBlack)
     }
 
-    /// Decodes all visual layers of this page into a cacheable [`PageLayers`] bundle.
+    /// Checks, from their headers alone, that the page's wavelet images fit
+    /// [`Limits::max_layer_bytes`] together: the background, and the foreground if
+    /// `foreground` (a foreground is only drawn through a mask).
+    pub fn check_layer_memory(&self, foreground: bool) -> Result<()> {
+        let mut total: u64 = 0;
+        let mut seen_bg = false;
+        let mut seen_fg = false;
+        for chunk_res in ChunkIter::new(self.form_data()) {
+            let chunk = chunk_res?;
+            let first = match &chunk.id {
+                b"BG44" | b"PM44" | b"BM44" => !std::mem::replace(&mut seen_bg, true),
+                b"FG44" if foreground => !std::mem::replace(&mut seen_fg, true),
+                _ => false,
+            };
+            if first {
+                total = total.saturating_add(iw44::worst_case_bytes(chunk.data)?);
+            }
+        }
+        if total > self.doc.limits.max_layer_bytes {
+            return Err(Error::LimitExceeded("page image layer bytes"));
+        }
+        Ok(())
+    }
+
+    /// Decodes all visual layers of this page into a cacheable [`PageLayers`] bundle. A
+    /// foreground image is decoded only for a page with a mask, the only place it shows.
     pub fn decode_layers(&self) -> Result<PageLayers> {
         let mask = self.decode_mask()?;
+        self.check_layer_memory(mask.is_some())?;
         let background = self.decode_background()?;
-        let foreground = self.decode_foreground()?;
+        let foreground = if mask.is_some() {
+            self.decode_foreground()?
+        } else {
+            FgLayer::SolidBlack
+        };
         Ok(PageLayers {
             info: self.entry.info,
             mask,
@@ -694,11 +793,11 @@ impl<'doc> Page<'doc> {
     /// Parses all annotations (`ANTa`/`ANTz`, including `INCL` shared annotations) for this page.
     pub fn annotations(&self) -> Result<PageAnnotations> {
         let mut chunks: Vec<(&[u8], bool)> = Vec::new();
+        let mut done = vec![false; self.doc.shared.len()];
 
         for &sidx in &self.doc.shared_anno_indices {
-            let mut visited = Vec::new();
             self.doc
-                .collect_shared_annotations(sidx, 1, &mut visited, &mut chunks)?;
+                .collect_shared_annotations(sidx, &mut Vec::new(), &mut done, &mut chunks)?;
         }
 
         for chunk_res in ChunkIter::new(self.form_data()) {
@@ -707,9 +806,12 @@ impl<'doc> Page<'doc> {
                 b"INCL" => {
                     let inc_id = parse_incl_id(chunk.data);
                     if let Some(&sidx) = self.doc.shared_by_id.get(inc_id) {
-                        let mut visited = Vec::new();
-                        self.doc
-                            .collect_shared_annotations(sidx, 1, &mut visited, &mut chunks)?;
+                        self.doc.collect_shared_annotations(
+                            sidx,
+                            &mut Vec::new(),
+                            &mut done,
+                            &mut chunks,
+                        )?;
                     }
                 }
                 b"ANTa" => chunks.push((chunk.data, false)),

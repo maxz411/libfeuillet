@@ -19,11 +19,18 @@ impl FgPalette {
     /// Returns the RGB color for a given JB2 blit index.
     #[inline]
     pub fn color_for_blit(&self, blit_index: usize) -> [u8; 3] {
-        let palette_idx = match &self.blit_color_indices {
+        self.colors
+            .get(self.blit_color_index(blit_index))
+            .copied()
+            .unwrap_or([0, 0, 0])
+    }
+
+    /// The palette index of the colour of blit `blit_index`.
+    pub(crate) fn blit_color_index(&self, blit_index: usize) -> usize {
+        match &self.blit_color_indices {
             Some(indices) => indices.get(blit_index).copied().unwrap_or(0) as usize,
             None => 0,
-        };
-        self.colors.get(palette_idx).copied().unwrap_or([0, 0, 0])
+        }
     }
 }
 

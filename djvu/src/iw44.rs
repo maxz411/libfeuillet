@@ -153,6 +153,11 @@ impl PlaneDecoderState {
             let mut c_potential = [[false; 16]; 16];
 
             for block_idx in 0..num_blocks {
+                // Past the end of its data a ZP stream only repeats padding: a short chunk
+                // claiming many slices must not decode the whole plane over and over.
+                if zp.is_exhausted() {
+                    return;
+                }
                 // Preliminary flag computation (§10.5.1).
                 let mut bb_active = false;
                 let mut bb_potential = false;
@@ -473,6 +478,21 @@ impl Iw44Image {
     }
 }
 
+/// The most memory the coefficients of an IW44 layer can take, from its first chunk's
+/// header: 2.25 bytes per pixel and colour plane (a bucket index per 16 coefficients, and
+/// every coefficient stored).
+pub(crate) fn worst_case_bytes(first: &[u8]) -> Result<u64> {
+    if first.len() < 9 || first[0] != 0 {
+        return Err(Error::InvalidIw44(
+            "initial IW44 chunk header missing".into(),
+        ));
+    }
+    let planes: u64 = if first[2] & 0x80 != 0 { 1 } else { 3 };
+    let width = u64::from(u16::from_be_bytes([first[4], first[5]]));
+    let height = u64::from(u16::from_be_bytes([first[6], first[7]]));
+    Ok(width.div_ceil(32) * 32 * height.div_ceil(32) * 32 * planes * 9 / 4)
+}
+
 /// Decodes one or more progressive IW44 chunks (`BG44`, `FG44`, `TH44`, `PM44`, `BM44`)
 /// belonging to a single layer into an `Iw44Image`.
 pub(crate) fn decode_iw44_chunks(chunks: &[&[u8]], max_pixels: u64) -> Result<Iw44Image> {
@@ -549,6 +569,9 @@ pub(crate) fn decode_iw44_chunks(chunks: &[&[u8]], max_pixels: u64) -> Result<Iw
 
         let mut zp = ZpDecoder::new(payload);
         for _ in 0..slices {
+            if zp.is_exhausted() {
+                break;
+            }
             y_state.decode_band(&mut zp, &mut y_plane);
             if !is_grayscale {
                 if chroma_delay == 0 {

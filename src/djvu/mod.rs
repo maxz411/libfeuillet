@@ -2,11 +2,11 @@
 //!
 //! What this module does with the decoder:
 //!
-//! - **Open** reads the document directory, each page's `INFO` chunk and its
-//!   chunk headers, and nothing else. A page is `width * 72 / dpi` by
-//!   `height * 72 / dpi` points, turned by the chunk's rotation. An indirect
-//!   (multi-file) document is [`OpenError::Unsupported`]; a file with no
-//!   pages is [`OpenError::Damaged`].
+//! - **Open** reads the document directory and each page's `INFO` chunk, and
+//!   nothing else. A page is `width * 72 / dpi` by `height * 72 / dpi`
+//!   points, turned by the chunk's rotation. An indirect (multi-file)
+//!   document is [`OpenError::Unsupported`]; a file with no pages is
+//!   [`OpenError::Damaged`].
 //! - **Drawing** a page is one [`ImageOp`] covering it, whose [`Raster`] is
 //!   the page composited from its layers (background, then foreground
 //!   through the mask) at the page's pixel size, with `max_reduction` 8.
@@ -25,9 +25,11 @@
 //! - **Text** comes from the page's text chunk: one [`TextLine`] per line
 //!   zone in the file's order, with a [`TextGlyph`] for each character zone,
 //!   or each word zone where the file has no characters, and a space between
-//!   words. Zone rectangles are scaled to points. `image_fraction` is one for
-//!   a page with a background or foreground image and zero for a page with
-//!   only a mask.
+//!   words. Zone rectangles are scaled to points. Text with no zones (kept
+//!   only for search) is one line per line of the text, each one glyph
+//!   covering the page. A page's text stops at 4 MiB. `image_fraction` is one
+//!   for a page with a background or foreground image and zero for a page
+//!   with only a mask.
 //! - **Links** are the annotation chunk's map areas, by their bounding
 //!   rectangles: a `#name` or `#number` URL is a jump to that page, anything
 //!   else opens outside.
@@ -51,6 +53,10 @@ const CACHE_BUDGET: usize = 256 << 20;
 #[cfg(target_arch = "wasm32")]
 const CACHE_BUDGET: usize = 64 << 20;
 
+/// The most text a page gives, in bytes: a file's zones may be nested deep,
+/// and what they cover is copied out per line.
+const MAX_PAGE_TEXT: usize = 4 << 20;
+
 /// Opens a DjVu file.
 pub(crate) fn open(bytes: Arc<[u8]>) -> Result<Arc<dyn Source>, OpenError> {
     Ok(Arc::new(Djvu::open(bytes)?))
@@ -73,7 +79,9 @@ struct PageMeta {
     /// Display size in pixels.
     pixels: (u32, u32),
     size: Size,
-    has_image: bool,
+    /// Whether the page has an image layer, read from its chunks the first
+    /// time its text is asked for.
+    has_image: OnceLock<bool>,
 }
 
 impl Djvu {
@@ -85,15 +93,6 @@ impl Djvu {
         let pages = (0..doc.page_count())
             .map(|index| {
                 let page = doc.page(index).map_err(open_error)?;
-                let mut has_image = false;
-                for id in page.chunk_ids().map_err(open_error)? {
-                    match &id {
-                        b"BG44" | b"FG44" | b"PM44" | b"BM44" | b"BGjp" | b"FGjp" => {
-                            has_image = true;
-                        }
-                        _ => {}
-                    }
-                }
                 let info = page.info();
                 let pixels = info.display_size();
                 let scale = points_per_pixel(info);
@@ -101,7 +100,7 @@ impl Djvu {
                     info,
                     pixels,
                     size: Size::new(f64::from(pixels.0) * scale, f64::from(pixels.1) * scale),
-                    has_image,
+                    has_image: OnceLock::new(),
                 })
             })
             .collect::<Result<Vec<_>, _>>()?;
@@ -118,6 +117,23 @@ impl Djvu {
 
     fn scale(&self, page: usize) -> f64 {
         points_per_pixel(self.inner.pages[page].info)
+    }
+
+    fn has_image(&self, page: usize) -> bool {
+        *self.inner.pages[page].has_image.get_or_init(|| {
+            self.inner
+                .doc
+                .page(page)
+                .and_then(|page| page.chunk_ids())
+                .is_ok_and(|ids| {
+                    ids.iter().any(|id| {
+                        matches!(
+                            id,
+                            b"BG44" | b"FG44" | b"PM44" | b"BM44" | b"BGjp" | b"FGjp"
+                        )
+                    })
+                })
+        })
     }
 
     fn rect(&self, page: usize, rect: djvu::Rect) -> Rect {
@@ -150,11 +166,20 @@ fn decode_layers(page: &djvu::Page<'_>) -> Result<djvu::PageLayers, djvu::Error>
             layer => layer,
         }
     }
+    let mask = unless_unsupported(page.decode_mask(), None)?;
+    page.check_layer_memory(mask.is_some())?;
+    let background = unless_unsupported(page.decode_background(), None)?;
+    // Foreground colours only show through the mask.
+    let foreground = if mask.is_some() {
+        unless_unsupported(page.decode_foreground(), djvu::FgLayer::SolidBlack)?
+    } else {
+        djvu::FgLayer::SolidBlack
+    };
     Ok(djvu::PageLayers {
         info: page.info(),
-        mask: unless_unsupported(page.decode_mask(), None)?,
-        background: unless_unsupported(page.decode_background(), None)?,
-        foreground: unless_unsupported(page.decode_foreground(), djvu::FgLayer::SolidBlack)?,
+        mask,
+        background,
+        foreground,
     })
 }
 
@@ -194,11 +219,7 @@ impl Source for Djvu {
     }
 
     fn text(&self, page: usize) -> TextLayer {
-        let image_fraction = if self.inner.pages[page].has_image {
-            1.
-        } else {
-            0.
-        };
+        let image_fraction = if self.has_image(page) { 1. } else { 0. };
         let text = self
             .inner
             .doc
@@ -207,14 +228,49 @@ impl Source for Djvu {
             .ok()
             .flatten();
         let mut lines = Vec::new();
-        if let Some(text) = &text
-            && let Some(root) = &text.root
-        {
-            collect_lines(&text.text, root, &mut |words| {
-                if let Some(line) = text_line(words, |rect| self.rect(page, rect)) {
-                    lines.push(line);
+        // Text left before the page's limit; zero once a line overran it.
+        let budget = std::cell::Cell::new(MAX_PAGE_TEXT);
+        let mut push = |line: TextLine| match budget.get().checked_sub(line.text.len()) {
+            Some(left) => {
+                budget.set(left);
+                lines.push(line);
+            }
+            None => budget.set(0),
+        };
+        match &text {
+            Some(djvu::PageText {
+                text,
+                root: Some(root),
+                ..
+            }) => collect_lines(text, root, &mut |words| {
+                if budget.get() > 0
+                    && let Some(line) = text_line(words, |rect| self.rect(page, rect))
+                {
+                    push(line);
                 }
-            });
+            }),
+            // Hidden text with no zones: findable and copyable, placed on
+            // the whole page.
+            Some(djvu::PageText {
+                text, root: None, ..
+            }) => {
+                let bounds = Rect::from_origin_size((0., 0.), self.page_size(page));
+                for line in text.split(['\n', '\x0b', '\x1d', '\x1f']) {
+                    let line = normalize(line);
+                    if line.is_empty() || budget.get() == 0 {
+                        continue;
+                    }
+                    push(TextLine {
+                        glyphs: vec![TextGlyph {
+                            bytes: 0..line.len(),
+                            bounds,
+                        }],
+                        text: line,
+                        bounds,
+                    });
+                }
+            }
+            None => {}
         }
         TextLayer {
             lines,
@@ -495,11 +551,15 @@ impl Inner {
                 .and_then(Option::as_ref)
                 .map_or(0, |layers| layers.approx_memory_bytes())
         };
-        let mut total: usize = cache.entries.iter().map(|(_, slot)| bytes(slot)).sum();
-        while total > budget && cache.entries.len() > 1 {
-            let (_, slot) = cache.entries.remove(0);
-            total -= bytes(&slot);
+        // A page decoding meanwhile counts as it was when measured.
+        let sizes: Vec<usize> = cache.entries.iter().map(|(_, slot)| bytes(slot)).collect();
+        let mut total: usize = sizes.iter().sum();
+        let mut evict = 0;
+        while total > budget && evict + 1 < sizes.len() {
+            total -= sizes[evict];
+            evict += 1;
         }
+        cache.entries.drain(..evict);
     }
 }
 
