@@ -1,7 +1,9 @@
 //! Turns the drawing instructions of a PDF page into a vello scene.
 
-use std::collections::HashMap;
+use std::collections::VecDeque;
 use std::sync::Arc;
+
+use rustc_hash::FxHashMap;
 
 use hayro_interpret::encode::EncodedShadingType;
 use hayro_interpret::font::{Glyph, GlyphRun, HintingCache, OutlineGlyph};
@@ -34,19 +36,29 @@ pub(crate) const HINTED_SIZES: std::ops::RangeInclusive<f64> = 4.0..=128.0;
 /// The units per em of the glyph outlines hayro hands out.
 pub(crate) const UNITS_PER_EM: f64 = 1000.0;
 
+type CachedOutline = (Arc<BezPath>, Rect);
+
 /// What outlives one page's scene: glyph outlines, and the pixels of images that some scene
 /// still shows.
 #[derive(Default)]
 pub(crate) struct Cache {
-    outlines: HashMap<u128, Arc<BezPath>>,
-    /// Outlines fitted to the pixel grid at `hinted_scale`, by glyph and size in pixels per em.
+    outlines: FxHashMap<u128, CachedOutline>,
+    /// Outlines fitted to the pixel grid, by glyph and size in pixels per em.
     /// `None` is a glyph whose font cannot be fitted.
-    hinted: HashMap<(u128, u32), Option<Arc<BezPath>>>,
+    hinted: FxHashMap<(u128, u32), Option<CachedOutline>>,
     hinted_scale: f64,
     /// Hayro's key only identifies the stream. The draw's color space and transfer
     /// function affect the pixels, so always verify those before reusing an atlas slot.
-    images: HashMap<(u128, u32, u32), WeakBlob<u8>>,
+    images: FxHashMap<(u128, u32, u32), WeakBlob<u8>>,
+    /// Strong LRU keeping recent decoded image blobs alive across zoom steps so
+    /// Vello's GPU image atlas reuses the same `Blob::id()`.
+    recent_images: VecDeque<Blob<u8>>,
+    recent_image_bytes: usize,
+    scratch_rgba: Vec<u8>,
 }
+
+const MAX_RECENT_IMAGE_BYTES: usize = 32 * 1024 * 1024;
+const MAX_HINTED_ENTRIES: usize = 8192;
 
 /// A decoded image and the scale that makes it cover the frame the PDF gives it.
 struct Picture {
@@ -55,13 +67,59 @@ struct Picture {
 }
 
 impl Cache {
-    /// Drops what no scene drawn at `scale` will use: the pixels of images no scene shows
-    /// any more, and outlines fitted to another scale's pixels.
+    /// Drops stale weak image entries and bounds hinted outline memory.
     pub(crate) fn prepare(&mut self, scale: f64) {
         self.images.retain(|_, image| image.upgrade().is_some());
         if self.hinted_scale != scale {
-            self.hinted.clear();
+            if self.hinted.len() > MAX_HINTED_ENTRIES {
+                self.hinted.clear();
+            }
             self.hinted_scale = scale;
+        }
+    }
+
+    fn finish_picture_slice(
+        &mut self,
+        stream: u128,
+        (w, h): (u32, u32),
+        (width, height): (u32, u32),
+        interpolate: bool,
+        scale: (f32, f32),
+    ) -> Picture {
+        let key = (stream, width, height);
+        let pixels = self
+            .images
+            .get(&key)
+            .and_then(WeakBlob::upgrade)
+            .filter(|cached| cached.data() == self.scratch_rgba.as_slice())
+            .unwrap_or_else(|| {
+                let data = self.scratch_rgba.clone();
+                let len = data.len();
+                let pixels = Blob::new(Arc::new(data));
+                self.images.insert(key, pixels.downgrade());
+                if len <= MAX_RECENT_IMAGE_BYTES {
+                    while self.recent_image_bytes + len > MAX_RECENT_IMAGE_BYTES
+                        && let Some(old) = self.recent_images.pop_front()
+                    {
+                        self.recent_image_bytes =
+                            self.recent_image_bytes.saturating_sub(old.data().len());
+                    }
+                    self.recent_image_bytes += len;
+                    self.recent_images.push_back(pixels.clone());
+                }
+                pixels
+            });
+        let quality = if interpolate {
+            ImageQuality::Medium
+        } else {
+            ImageQuality::Low
+        };
+        Picture {
+            image: brush(pixels, width, height, quality),
+            scale: Affine::scale_non_uniform(
+                f64::from(scale.0) * f64::from(w) / f64::from(width),
+                f64::from(scale.1) * f64::from(h) / f64::from(height),
+            ),
         }
     }
 
@@ -77,44 +135,84 @@ impl Cache {
         // preserving the original mapping even when only one axis has to shrink.
         let width = w.min(MAX_TEXTURE as u32);
         let height = h.min(MAX_TEXTURE as u32);
-        let mut data = Vec::with_capacity((width * height * 4) as usize);
+        self.scratch_rgba.clear();
+        self.scratch_rgba.reserve((width * height * 4) as usize);
         if (width, height) == (w, h) {
             for y in 0..height {
                 for x in 0..width {
-                    data.extend(sample(x, y));
+                    self.scratch_rgba.extend_from_slice(&sample(x, y));
                 }
             }
         } else {
             for y in 0..height {
                 for x in 0..width {
-                    data.extend(box_sample(&sample, (w, h), (width, height), (x, y)));
+                    self.scratch_rgba.extend_from_slice(&box_sample(
+                        &sample,
+                        (w, h),
+                        (width, height),
+                        (x, y),
+                    ));
                 }
             }
         }
+        self.finish_picture_slice(stream, (w, h), (width, height), interpolate, scale)
+    }
 
-        let key = (stream, width, height);
-        let pixels = self
-            .images
-            .get(&key)
-            .and_then(WeakBlob::upgrade)
-            .filter(|cached| cached.data() == data)
-            .unwrap_or_else(|| {
-                let pixels = Blob::new(Arc::new(data));
-                self.images.insert(key, pixels.downgrade());
-                pixels
-            });
-        let quality = if interpolate {
-            ImageQuality::Medium
-        } else {
-            ImageQuality::Low
-        };
-        Picture {
-            image: brush(pixels, width, height, quality),
-            scale: Affine::scale_non_uniform(
-                f64::from(scale.0) * f64::from(w) / f64::from(width),
-                f64::from(scale.1) * f64::from(h) / f64::from(height),
-            ),
+    fn raster_picture(
+        &mut self,
+        stream: u128,
+        image: &ImageData,
+        alpha: Option<&LumaData>,
+    ) -> Picture {
+        let (w, h) = (image.width(), image.height());
+        let width = w.min(MAX_TEXTURE as u32);
+        let height = h.min(MAX_TEXTURE as u32);
+        if (width, height) == (w, h) {
+            let count = (w as usize) * (h as usize);
+            let same_alpha = alpha.filter(|a| a.width == w && a.height == h);
+            if alpha.is_none() || same_alpha.is_some() {
+                self.scratch_rgba.resize(count * 4, 255);
+                let dst = self.scratch_rgba.as_chunks_mut::<4>().0;
+                match (image, same_alpha) {
+                    (ImageData::Rgb(rgb), None) => {
+                        for (out, src) in dst.iter_mut().zip(rgb.data.as_chunks::<3>().0) {
+                            *out = [src[0], src[1], src[2], 255];
+                        }
+                    }
+                    (ImageData::Rgb(rgb), Some(a)) => {
+                        for ((out, src), &al) in
+                            dst.iter_mut().zip(rgb.data.as_chunks::<3>().0).zip(&a.data)
+                        {
+                            *out = [src[0], src[1], src[2], al];
+                        }
+                    }
+                    (ImageData::Luma(luma), None) => {
+                        for (out, &g) in dst.iter_mut().zip(&luma.data) {
+                            *out = [g, g, g, 255];
+                        }
+                    }
+                    (ImageData::Luma(luma), Some(a)) => {
+                        for ((out, &g), &al) in dst.iter_mut().zip(&luma.data).zip(&a.data) {
+                            *out = [g, g, g, al];
+                        }
+                    }
+                }
+                return self.finish_picture_slice(
+                    stream,
+                    (w, h),
+                    (width, height),
+                    image.interpolate(),
+                    image.scale_factors(),
+                );
+            }
         }
+        self.picture(
+            stream,
+            (w, h),
+            image.interpolate(),
+            image.scale_factors(),
+            |x, y| rgba(image, alpha, x, y),
+        )
     }
 }
 
@@ -181,7 +279,7 @@ pub(crate) struct SceneDevice<'s, 'a> {
     cache: &'s mut Cache,
     /// Pixels per unit of the scene's space, for whatever depends on resolution.
     scale: f64,
-    hinting: HintingCache,
+    hinting: &'s HintingCache,
     /// Everything drawn lies inside this rectangle of the scene's space.
     bounds: Rect,
     clips: Vec<Clip>,
@@ -197,12 +295,13 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
         cache: &'s mut Cache,
         scale: f64,
         bounds: Rect,
+        hinting: &'s HintingCache,
     ) -> Self {
         Self {
             scene,
             cache,
             scale,
-            hinting: HintingCache::new(),
+            hinting,
             bounds,
             clips: Vec::new(),
             clip_start: 0,
@@ -252,8 +351,16 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
         self.scene.pop_layer();
     }
 
-    fn draw(&mut self, path: &BezPath, transform: Affine, props: &DrawProps<'a>, style: &Style) {
-        let mut area = transform.transform_rect_bbox(path.bounding_box());
+    fn draw(
+        &mut self,
+        path: &BezPath,
+        bbox: Option<Rect>,
+        transform: Affine,
+        props: &DrawProps<'a>,
+        style: &Style,
+    ) {
+        let raw_bbox = bbox.unwrap_or_else(|| path.bounding_box());
+        let mut area = transform.transform_rect_bbox(raw_bbox);
         if let Style::Stroke(stroke) = style {
             let (x, y) = x_y_advances(&transform);
             let reach =
@@ -456,6 +563,7 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
             self.cache,
             self.scale,
             tiling.matrix.transform_rect_bbox(tiling.bbox),
+            self.hinting,
         );
         tiling.interpret(&mut device, tiling.matrix);
 
@@ -472,11 +580,15 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
         self.scene.pop_layer();
     }
 
-    fn outline(&mut self, glyph: &OutlineGlyph) -> Arc<BezPath> {
+    fn outline(&mut self, glyph: &OutlineGlyph) -> (Arc<BezPath>, Rect) {
         self.cache
             .outlines
             .entry(glyph.identifier().glyph_key())
-            .or_insert_with(|| Arc::new(glyph.outline()))
+            .or_insert_with(|| {
+                let path = glyph.outline();
+                let bbox = path.bounding_box();
+                (Arc::new(path), bbox)
+            })
             .clone()
     }
 
@@ -484,7 +596,7 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
     /// pixel grid: its outline is hinted for its size in pixels and its baseline moved onto a
     /// pixel row, which keeps horizontal strokes crisp and x-heights even. Only heights are
     /// fitted, so glyphs keep the widths and positions the PDF gives them.
-    fn fitted(&mut self, glyph: &OutlineGlyph, transform: Affine) -> (Arc<BezPath>, Affine) {
+    fn fitted(&mut self, glyph: &OutlineGlyph, transform: Affine) -> (Arc<BezPath>, Rect, Affine) {
         let [a, b, c, d, e, f] = transform.as_coeffs();
         let size = d.abs() * UNITS_PER_EM * self.scale;
         if b == 0.0 && HINTED_SIZES.contains(&size) {
@@ -493,26 +605,27 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
                 .cache
                 .hinted
                 .entry((glyph.identifier().glyph_key(), size.to_bits()))
-                .or_insert_with(|| glyph.hinted_outline(size, &self.hinting).map(Arc::new));
-            if let Some(hinted) = hinted {
+                .or_insert_with(|| {
+                    glyph.hinted_outline(size, self.hinting).map(|path| {
+                        let bbox = path.bounding_box();
+                        (Arc::new(path), bbox)
+                    })
+                });
+            if let Some((path, bbox)) = hinted {
                 let baseline = (f * self.scale).round() / self.scale;
-                return (hinted.clone(), Affine::new([a, b, c, d, e, baseline]));
+                return (path.clone(), *bbox, Affine::new([a, b, c, d, e, baseline]));
             }
         }
-        (self.outline(glyph), transform)
+        let (path, bbox) = self.outline(glyph);
+        (path, bbox, transform)
     }
 
     fn raster(&mut self, raster: &RasterImage<'_>, target: (u32, u32)) -> Option<Picture> {
         let mut picture = None;
+        let key = raster.cache_key();
         raster.with_rgba(
             |image, alpha| {
-                picture = Some(self.cache.picture(
-                    raster.cache_key(),
-                    (image.width(), image.height()),
-                    image.interpolate(),
-                    image.scale_factors(),
-                    |x, y| rgba(&image, alpha.as_ref(), x, y),
-                ));
+                picture = Some(self.cache.raster_picture(key, &image, alpha.as_ref()));
             },
             Some(target),
         );
@@ -521,9 +634,35 @@ impl<'s, 'a> SceneDevice<'s, 'a> {
 
     /// A stencil as an image of one color, opaque where the stencil paints.
     fn stencil(&mut self, stream: u128, stencil: &LumaData, [r, g, b, a]: [u8; 4]) -> Picture {
+        let (w, h) = (stencil.width, stencil.height);
+        let width = w.min(MAX_TEXTURE as u32);
+        let height = h.min(MAX_TEXTURE as u32);
+        if (width, height) == (w, h) {
+            self.cache
+                .scratch_rgba
+                .resize((w as usize) * (h as usize) * 4, 0);
+            let a16 = u16::from(a);
+            for (out, &cover) in self
+                .cache
+                .scratch_rgba
+                .as_chunks_mut::<4>()
+                .0
+                .iter_mut()
+                .zip(&stencil.data)
+            {
+                *out = [r, g, b, (u16::from(cover) * a16 / 255) as u8];
+            }
+            return self.cache.finish_picture_slice(
+                stream,
+                (w, h),
+                (width, height),
+                stencil.interpolate,
+                stencil.scale_factors,
+            );
+        }
         self.cache.picture(
             stream,
-            (stencil.width, stencil.height),
+            (w, h),
             stencil.interpolate,
             stencil.scale_factors,
             |x, y| {
@@ -560,6 +699,7 @@ impl<'a> Device<'a> for SceneDevice<'_, 'a> {
         if let Some(rule) = fill {
             self.draw(
                 path,
+                None,
                 props.transform,
                 &props,
                 &Style::Fill(fill_rule(*rule)),
@@ -567,7 +707,7 @@ impl<'a> Device<'a> for SceneDevice<'_, 'a> {
         }
         if let Some(stroke_props) = stroke_props {
             let stroke = stroke(stroke_props, props.transform, MIN_PATH_STROKE, self.scale);
-            self.draw(path, props.transform, &props, &Style::Stroke(stroke));
+            self.draw(path, None, props.transform, &props, &Style::Stroke(stroke));
         }
     }
 
@@ -675,17 +815,113 @@ impl<'a> Device<'a> for SceneDevice<'_, 'a> {
         // Hayro may deliver the fill and the stroke in separate callbacks. Fit both
         // to the same outline and baseline, independent of which paint was requested.
         let fit = glyph_run.writing_mode() == WritingMode::Horizontal;
+        // Fast path: solid-color filled outline run with normal blend and no soft mask.
+        if fill
+            && stroke_props.is_none()
+            && props.soft_mask.is_none()
+            && props.blend_mode == BlendMode::Normal
+            && let Paint::Color(paint) = &props.paint
+            && glyph_run
+                .glyphs()
+                .iter()
+                .all(|g| matches!(&**g, Glyph::Outline(_)))
+        {
+            let brush_color = color(&paint.to_rgba());
+            let inside = self.clips.last().map_or(self.bounds, |clip| clip.bounds);
+            let inflate = 1.0 / self.scale;
+            let scale = self.scale;
+            let mut drew_any = false;
+            for glyph in glyph_run.glyphs() {
+                let Glyph::Outline(outline) = &**glyph else {
+                    continue;
+                };
+                let original = props.transform * glyph.transform();
+                let gkey = outline.identifier().glyph_key();
+                let (path_ref, bbox, transform): (&BezPath, Rect, Affine) = if fit {
+                    let [a, b, c, d, e, f] = original.as_coeffs();
+                    let size = d.abs() * UNITS_PER_EM * scale;
+                    if b == 0.0 && HINTED_SIZES.contains(&size) {
+                        let size = size as f32;
+                        let entry = self
+                            .cache
+                            .hinted
+                            .entry((gkey, size.to_bits()))
+                            .or_insert_with(|| {
+                                outline.hinted_outline(size, self.hinting).map(|path| {
+                                    let bbox = path.bounding_box();
+                                    (Arc::new(path), bbox)
+                                })
+                            });
+                        if let Some((path, bbox)) = entry {
+                            let baseline = (f * scale).round() / scale;
+                            (path, *bbox, Affine::new([a, b, c, d, e, baseline]))
+                        } else {
+                            let (path, bbox) =
+                                self.cache.outlines.entry(gkey).or_insert_with(|| {
+                                    let path = outline.outline();
+                                    let bbox = path.bounding_box();
+                                    (Arc::new(path), bbox)
+                                });
+                            (path, *bbox, original)
+                        }
+                    } else {
+                        let (path, bbox) = self.cache.outlines.entry(gkey).or_insert_with(|| {
+                            let path = outline.outline();
+                            let bbox = path.bounding_box();
+                            (Arc::new(path), bbox)
+                        });
+                        (path, *bbox, original)
+                    }
+                } else {
+                    let (path, bbox) = self.cache.outlines.entry(gkey).or_insert_with(|| {
+                        let path = outline.outline();
+                        let bbox = path.bounding_box();
+                        (Arc::new(path), bbox)
+                    });
+                    (path, *bbox, original)
+                };
+                let area = transform.transform_rect_bbox(bbox);
+                let visible = area.intersect(inside);
+                if visible.is_zero_area() {
+                    continue;
+                }
+                drew_any = true;
+                if visible != area {
+                    let layer = visible.inflate(inflate, inflate).intersect(inside);
+                    self.scene
+                        .push_clip_layer(Fill::NonZero, Affine::IDENTITY, &layer);
+                    self.scene
+                        .fill(Fill::NonZero, transform, brush_color, None, path_ref);
+                    self.scene.pop_layer();
+                } else {
+                    self.scene
+                        .fill(Fill::NonZero, transform, brush_color, None, path_ref);
+                }
+            }
+            if drew_any {
+                self.record_blend(BlendMode::Normal);
+            }
+            return;
+        }
+
         for glyph in glyph_run.glyphs() {
             match &**glyph {
                 Glyph::Outline(outline) => {
                     let original = props.transform * glyph.transform();
-                    let (outline, transform) = if fit {
+                    let (outline, bbox, transform) = if fit {
                         self.fitted(outline, original)
                     } else {
-                        (self.outline(outline), original)
+                        let (path, bbox) = self.outline(outline);
+                        (path, bbox, original)
                     };
                     if fill {
-                        self.draw(&outline, transform, &props, &Style::Fill(Fill::NonZero));
+                        self.draw(
+                            &outline,
+                            Some(bbox),
+                            transform,
+                            &props,
+                            &Style::Fill(Fill::NonZero),
+                        );
                     }
                     if let Some(stroke_props) = stroke_props {
                         // The line width is measured in text space, not in the glyph's.
@@ -694,6 +930,7 @@ impl<'a> Device<'a> for SceneDevice<'_, 'a> {
                         let offset = transform.translation() - original.translation();
                         self.draw(
                             &(glyph.transform() * (*outline).clone()),
+                            None,
                             Affine::translate(offset) * props.transform,
                             &props,
                             &Style::Stroke(stroke),
@@ -764,6 +1001,7 @@ impl<'a> Device<'a> for SceneDevice<'_, 'a> {
                             self.clip_start = self.clips.len();
                             self.draw(
                                 &frame.to_path(0.1),
+                                Some(frame),
                                 props.transform,
                                 &pattern,
                                 &Style::Fill(Fill::NonZero),

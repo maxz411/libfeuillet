@@ -1,11 +1,23 @@
 //! Software rendering without a wgpu adapter.
+use std::sync::Arc;
+
 use crate::{
     Document, Viewport,
+    cache::{BaseSnapshot, ContextGuard, SnapshotKey},
     coverage::{Band, Coverage, ROWS, SOLID},
 };
-use hayro::vello_cpu::{PixmapMut, RasterizerSettings, RenderContext, Resources, TargetInit};
-use hayro_interpret::util::TransformExt;
-use vello::kurbo::Affine;
+use hayro::vello_cpu::{
+    Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, TargetInit,
+    peniko::{self, ImageAlphaType, ImageQuality, ImageSampler},
+};
+use hayro_interpret::hayro_syntax::object::dict::keys::{
+    ANNOTS, AP, AS, EXT_G_STATE, F, N, PATTERN, RECT, RESOURCES, XOBJECT,
+};
+use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Rect as PdfRect, Stream};
+use hayro_interpret::hayro_syntax::page::Page;
+use hayro_interpret::util::{RectExt, TransformExt};
+use hayro_interpret::{InterpreterSettings, RenderContent};
+use vello::kurbo::{Affine, Rect};
 use vello::peniko::Color;
 
 /// A viewer that draws directly to an RGBA pixel buffer on the CPU.
@@ -34,92 +46,168 @@ impl CpuViewer {
     /// Returns tightly packed, opaque RGBA8 rows, from the top left.
     pub fn render(&mut self) -> Result<&[u8], crate::RenderError> {
         if !self.is_final() {
-            #[cfg(target_arch = "wasm32")]
-            let previous = (self.coverage.complex.is_empty(), self.coverage.white);
+            let shift = self.row_shift();
             self.prepare()?;
             let (width, height) = self.size;
-            self.backend
-                .pixels
-                .resize(width as usize * height as usize, [0; 4]);
-            let clear = self.coverage.complex.is_empty();
-            #[cfg(not(target_arch = "wasm32"))]
-            let dirty = 0..height as usize;
-            #[cfg(target_arch = "wasm32")]
-            let mut dirty = 0..height as usize;
-            #[cfg(target_arch = "wasm32")]
-            if clear
-                && previous == (true, self.coverage.white)
-                && let Some(shift) = self.row_shift()
-            {
-                // Move only complete, pixel-aligned rows. The retained bands are
-                // anchored to the document, so drawing them again is identical.
+            let w = width as usize;
+            let h = height as usize;
+            let resized = self.backend.pixels.len() != w * h;
+            if resized {
+                self.backend.pixels.resize(w * h, [0; 4]);
+            }
+            let mut dirty = 0..h;
+            if !resized && let Some(shift) = shift {
+                // Move only complete, pixel-aligned rows. Retained bands and
+                // complex pages are anchored to integer pixels, so shifting
+                // already-rendered rows is identical to redrawing them.
                 let rows = shift.unsigned_abs() as usize;
-                let offset = rows * width as usize;
+                let offset = rows * w;
                 let end = self.backend.pixels.len();
                 if shift > 0 {
                     self.backend.pixels.copy_within(..end - offset, offset);
                     dirty.end = rows;
                 } else {
                     self.backend.pixels.copy_within(offset.., 0);
-                    dirty.start = height as usize - rows;
+                    dirty.start = h - rows;
                 }
             }
+
+            let mut clear = self.coverage.complex.is_empty();
             if !clear {
-                let mut ctx = RenderContext::new(width as u16, height as u16);
-                let cache = hayro::RenderCache::new();
-                for &(i, paper, stroked_text) in &self.coverage.complex {
-                    let page = &self.document.pdf.pages()[i];
-                    ctx.take_current_state();
-                    ctx.reset_mask();
-                    ctx.set_paint(Color::WHITE);
-                    ctx.fill_rect(&paper);
-                    let transform = Affine::translate(paper.origin().to_vec2())
-                        * Affine::scale(self.zoom())
-                        * page.initial_transform(true).to_kurbo();
-                    hayro::render_into(
-                        page,
-                        &cache,
-                        &Default::default(),
+                // Align the dirty band vertically to 4px strip rows for vello_cpu.
+                let dirty_start = dirty.start & !3;
+                let dirty_end = dirty.end.next_multiple_of(4).min(h);
+                dirty = dirty_start..dirty_end;
+                let dy0 = dirty_start as f64;
+                let dy1 = dirty_end as f64;
+
+                let mut cx0 = w;
+                let mut cx1 = 0usize;
+                for &(_, paper, _) in &self.coverage.complex {
+                    if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                        continue;
+                    }
+                    let px0 = (paper.x0.floor().max(0.0) as usize).min(w) & !3;
+                    let px1 = ((paper.x1.ceil().max(0.0) as usize).min(w))
+                        .next_multiple_of(4)
+                        .min(w);
+                    cx0 = cx0.min(px0);
+                    cx1 = cx1.max(px1);
+                }
+
+                if cx1 > cx0 && dirty_end > dirty_start {
+                    let dirty_h = (dirty_end - dirty_start) as u16;
+                    let cw = cx1 - cx0;
+                    let dx0 = cx0 as f64;
+                    let mut guard = ContextGuard::checkout(cw as u16, dirty_h);
+                    let (ctx, resources) = guard.parts();
+                    let has_edits = !self.document.layer.edits.is_empty();
+                    let mut source_cache = self.document.source_caches.checkout();
+                    let annot_cache = has_edits.then(hayro::RenderCache::new);
+                    let page_settings = InterpreterSettings {
+                        render_content: RenderContent::PAGE,
+                        ..Default::default()
+                    };
+                    let annot_settings = InterpreterSettings {
+                        render_content: RenderContent::ANNOTATIONS,
+                        ..Default::default()
+                    };
+                    let zoom = self.zoom();
+
+                    for &(i, paper, stroked_text) in &self.coverage.complex {
+                        if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                            continue;
+                        }
+                        let shifted_paper = Rect::new(
+                            paper.x0 - dx0,
+                            paper.y0 - dy0,
+                            paper.x1 - dx0,
+                            paper.y1 - dy0,
+                        );
+                        ctx.take_current_state();
+                        ctx.reset_mask();
+                        ctx.set_paint(Color::WHITE);
+                        ctx.fill_rect(&shifted_paper);
                         // Hayro fits fills only. On pages with stroked text use
                         // the original contours for both passes, without cache snapping.
-                        &hayro::RenderSettings {
+                        let render_settings = hayro::RenderSettings {
                             hinting: !stroked_text,
                             glyph_caching: !stroked_text,
                             ..Default::default()
+                        };
+                        if !has_edits {
+                            source_cache.with_render(i, |page, cache| {
+                                let transform = Affine::translate(shifted_paper.origin().to_vec2())
+                                    * Affine::scale(zoom)
+                                    * page.initial_transform(true).to_kurbo();
+                                hayro::render_into(
+                                    page,
+                                    cache,
+                                    &Default::default(),
+                                    &render_settings,
+                                    ctx,
+                                    transform,
+                                );
+                            });
+                        } else {
+                            source_cache.with_render(i, |page, cache| {
+                                let transform = Affine::translate(shifted_paper.origin().to_vec2())
+                                    * Affine::scale(zoom)
+                                    * page.initial_transform(true).to_kurbo();
+                                hayro::render_into(
+                                    page,
+                                    cache,
+                                    &page_settings,
+                                    &render_settings,
+                                    ctx,
+                                    transform,
+                                );
+                            });
+                            let page = &self.document.pdf.pages()[i];
+                            let transform = Affine::translate(shifted_paper.origin().to_vec2())
+                                * Affine::scale(zoom)
+                                * page.initial_transform(true).to_kurbo();
+                            hayro::render_into(
+                                page,
+                                annot_cache.as_ref().unwrap(),
+                                &annot_settings,
+                                &render_settings,
+                                ctx,
+                                transform,
+                            );
+                        }
+                    }
+                    ctx.flush();
+                    let bg = Color::from_rgb8(82, 82, 82);
+                    let dst = &mut self.backend.pixels[dirty_start * w..dirty_end * w];
+                    ctx.render_with(
+                        PixmapMut::new(width as u16, dirty_h, bytemuck::cast_slice_mut(dst))
+                            .unwrap(),
+                        resources,
+                        RasterizerSettings {
+                            target_init: TargetInit::Clear(bg),
+                            offset: (cx0 as i32, 0),
+                            ..Default::default()
                         },
-                        &mut ctx,
-                        transform,
                     );
+                } else {
+                    clear = true;
                 }
-                ctx.flush();
-                ctx.render_with(
-                    PixmapMut::new(
-                        width as u16,
-                        height as u16,
-                        bytemuck::cast_slice_mut(&mut self.backend.pixels),
-                    )
-                    .unwrap(),
-                    &mut Resources::new(),
-                    RasterizerSettings {
-                        target_init: TargetInit::Clear(Color::from_rgb8(82, 82, 82)),
-                        ..Default::default()
-                    },
-                );
             }
             #[cfg(not(target_arch = "wasm32"))]
             use rayon::prelude::*;
             let bands = &self.coverage.bands;
+            let white = self.coverage.white;
             let paint = |(i, pixels): (usize, &mut [[u8; 4]])| {
                 let first = i * ROWS;
                 let start = first.max(dirty.start);
-                let end = (first + pixels.len() / width as usize).min(dirty.end);
+                let end = (first + pixels.len() / w).min(dirty.end);
                 if end <= start {
                     return;
                 }
-                let pixels =
-                    &mut pixels[(start - first) * width as usize..(end - first) * width as usize];
+                let pixels = &mut pixels[(start - first) * w..(end - first) * w];
                 if clear {
-                    if self.coverage.white {
+                    if white {
                         bytemuck::cast_slice_mut::<_, u8>(pixels).fill(255);
                     } else {
                         pixels.fill([82, 82, 82, 255]);
@@ -130,22 +218,31 @@ impl CpuViewer {
                     compose(band, pixels, y);
                 }
             };
-            let stride = width as usize * ROWS;
+            let stride = w * ROWS;
             #[cfg(not(target_arch = "wasm32"))]
-            if let Some(pool) = crate::coverage::POOL.as_ref() {
-                pool.install(|| {
-                    self.backend
-                        .pixels
-                        .par_chunks_mut(stride)
+            {
+                let dirty_rows = dirty.end.saturating_sub(dirty.start);
+                if dirty_rows > ROWS
+                    && let Some(pool) = crate::coverage::POOL.as_ref()
+                {
+                    pool.install(|| {
+                        self.backend
+                            .pixels
+                            .par_chunks_mut(stride)
+                            .enumerate()
+                            .for_each(paint)
+                    });
+                } else if dirty_rows > 0 {
+                    let first_chunk = dirty.start / ROWS;
+                    let last_chunk = (dirty.end - 1) / ROWS;
+                    for (offset, pixels) in self.backend.pixels[first_chunk * stride..]
+                        .chunks_mut(stride)
                         .enumerate()
-                        .for_each(paint)
-                });
-            } else {
-                self.backend
-                    .pixels
-                    .chunks_mut(stride)
-                    .enumerate()
-                    .for_each(paint);
+                        .take(last_chunk - first_chunk + 1)
+                    {
+                        paint((first_chunk + offset, pixels));
+                    }
+                }
             }
             #[cfg(target_arch = "wasm32")]
             self.backend
@@ -159,7 +256,7 @@ impl CpuViewer {
     }
 }
 
-#[inline]
+#[inline(always)]
 fn blend(pixel: &mut [u8; 4], color: [u8; 4], alpha: u8) {
     if alpha == 0 {
         return;
@@ -169,14 +266,16 @@ fn blend(pixel: &mut [u8; 4], color: [u8; 4], alpha: u8) {
         return;
     }
     let a = u16::from(alpha);
-    for i in 0..3 {
-        pixel[i] = ((u16::from(pixel[i]) * (255 - a) + u16::from(color[i]) * a + 127) / 255) as u8;
-    }
+    let inv = 255 - a;
+    pixel[0] = ((u16::from(pixel[0]) * inv + u16::from(color[0]) * a + 127) / 255) as u8;
+    pixel[1] = ((u16::from(pixel[1]) * inv + u16::from(color[1]) * a + 127) / 255) as u8;
+    pixel[2] = ((u16::from(pixel[2]) * inv + u16::from(color[2]) * a + 127) / 255) as u8;
 }
 
 fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
     let w = data.size.0 as usize;
     let h = (pixels.len() / w) as i32;
+    let alphas = &data.storage.alphas;
     for &[pos, width, offset, rgba] in &data.runs {
         let x = (pos & 65535) as usize;
         let y = (pos >> 16) as i32 + data.top - top;
@@ -185,11 +284,13 @@ fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
         }
         let color = rgba.to_le_bytes();
         let width = (width as usize).min(w - x);
-        for row in (-y).max(0)..4.min(h - y) {
-            let start = (y + row) as usize * w + x;
-            let row = row as usize;
-            let dst = &mut pixels[start..start + width];
-            if offset == SOLID {
+        let row_start = (-y).max(0);
+        let row_end = 4.min(h - y);
+
+        if offset == SOLID {
+            for row in row_start..row_end {
+                let start = (y + row) as usize * w + x;
+                let dst = &mut pixels[start..start + width];
                 if color[3] == 255 {
                     dst.fill(color);
                 } else {
@@ -197,25 +298,49 @@ fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
                         blend(pixel, color, color[3]);
                     }
                 }
-            } else {
-                let start = offset as usize * 4;
-                let samples = &data.storage.alphas[start..start + width * 4];
-                let it = dst.iter_mut().zip(samples.as_chunks::<4>().0);
-                // Black text on unmarked paper needs no per-channel multiplication.
-                // For overprinting and colored backgrounds use the general blend.
-                if color == [0, 0, 0, 255] {
-                    for (pixel, sample) in it {
-                        let a = sample[row];
-                        if *pixel == [255; 4] {
-                            *pixel = [255 - a, 255 - a, 255 - a, 255];
-                        } else {
-                            blend(pixel, color, a);
-                        }
+            }
+            continue;
+        }
+
+        let sample_start = offset as usize * 4;
+        let samples = &alphas[sample_start..sample_start + width * 4];
+        let cols = samples.as_chunks::<4>().0;
+
+        if color == [0, 0, 0, 255] {
+            for row in row_start..row_end {
+                let start = (y + row) as usize * w + x;
+                let r = row as usize;
+                let dst = &mut pixels[start..start + width];
+                for (pixel, sample) in dst.iter_mut().zip(cols) {
+                    let a = sample[r];
+                    if a == 0 {
+                        continue;
                     }
-                    continue;
+                    if *pixel == [255; 4] {
+                        let v = 255 - a;
+                        *pixel = [v, v, v, 255];
+                    } else {
+                        blend(pixel, color, a);
+                    }
                 }
-                for (pixel, sample) in it {
-                    let alpha = ((u16::from(sample[row]) * u16::from(color[3]) + 127) / 255) as u8;
+            }
+        } else if color[3] == 255 {
+            for row in row_start..row_end {
+                let start = (y + row) as usize * w + x;
+                let r = row as usize;
+                let dst = &mut pixels[start..start + width];
+                for (pixel, sample) in dst.iter_mut().zip(cols) {
+                    blend(pixel, color, sample[r]);
+                }
+            }
+        } else {
+            let ca = u16::from(color[3]);
+            for row in row_start..row_end {
+                let start = (y + row) as usize * w + x;
+                let r = row as usize;
+                let dst = &mut pixels[start..start + width];
+                for (pixel, sample) in dst.iter_mut().zip(cols) {
+                    let alpha = ((u16::from(sample[r]) * ca + 127) / 255) as u8;
                     blend(pixel, color, alpha);
                 }
             }
@@ -228,6 +353,78 @@ pub struct Snapshot {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u8>,
+}
+
+const ANNOT_HIDDEN: u32 = 1 << 1;
+const ANNOT_NO_VIEW: u32 = 1 << 5;
+
+fn appearance_stream<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
+    match annot.get::<Dict<'_>>(AP)?.get::<Object<'_>>(N)? {
+        Object::Stream(stream) => Some(stream),
+        Object::Dict(states) => annot
+            .get::<Name<'_>>(AS)
+            .and_then(|state| states.get::<Stream<'_>>(state))
+            .or_else(|| states.get::<Stream<'_>>(b"Off")),
+        _ => None,
+    }
+}
+
+/// Compute the pixel bounding box of all visible annotations with an appearance
+/// stream on `page`, and whether any of them may read the page backdrop
+/// (e.g. Multiply highlights, transparency groups, XObjects, or patterns).
+fn annotation_dirty_bounds(
+    page: &Page<'_>,
+    transform: Affine,
+    width: u16,
+    height: u16,
+) -> Option<(u16, u16, u16, u16, bool)> {
+    let annot_arr = page.raw().get::<Array<'_>>(ANNOTS)?;
+    let viewport = Rect::new(0.0, 0.0, f64::from(width), f64::from(height));
+    let mut dirty: Option<Rect> = None;
+    let mut needs_backdrop = false;
+
+    for annot in annot_arr.filter_iter::<Dict<'_>>() {
+        let flags = annot.get::<u32>(F).unwrap_or(0);
+        if flags & (ANNOT_HIDDEN | ANNOT_NO_VIEW) != 0 {
+            continue;
+        }
+        let Some(stream) = appearance_stream(&annot) else {
+            continue;
+        };
+        let Some(rect) = annot.get::<PdfRect>(RECT) else {
+            continue;
+        };
+        let clipped = transform
+            .transform_rect_bbox(rect.to_kurbo())
+            .inflate(2.0, 2.0)
+            .intersect(viewport);
+        if clipped.is_zero_area() {
+            continue;
+        }
+        dirty = Some(match dirty {
+            Some(acc) => acc.union(clipped),
+            None => clipped,
+        });
+        if !needs_backdrop
+            && let Some(res) = stream.dict().get::<Dict<'_>>(RESOURCES)
+            && (res.get::<Dict<'_>>(EXT_G_STATE).is_some()
+                || res.get::<Dict<'_>>(XOBJECT).is_some()
+                || res.get::<Dict<'_>>(PATTERN).is_some())
+        {
+            needs_backdrop = true;
+        }
+    }
+
+    let dirty = dirty?;
+    let x0 = (dirty.x0.floor().max(0.0) as u16).min(width);
+    let y0 = (dirty.y0.floor().max(0.0) as u16).min(height);
+    let x1 = (dirty.x1.ceil().max(0.0) as u16).min(width);
+    let y1 = (dirty.y1.ceil().max(0.0) as u16).min(height);
+    (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1, needs_backdrop))
+}
+
+fn clone_pixels(src: &[u8]) -> Vec<u8> {
+    src.to_vec()
 }
 
 impl Document {
@@ -255,38 +452,324 @@ impl Document {
         }
         let width = (region.width() * scale).round().max(1.) as u16;
         let height = (region.height() * scale).round().max(1.) as u16;
-        let mut ctx = RenderContext::new(width, height);
         let transform = Affine::scale(scale)
             * Affine::translate(-region.origin().to_vec2())
             * page.initial_transform(true).to_kurbo();
+
+        let key = SnapshotKey {
+            page: index,
+            region: [
+                region.x0.to_bits(),
+                region.y0.to_bits(),
+                region.x1.to_bits(),
+                region.y1.to_bits(),
+            ],
+            edge,
+        };
+
+        let annot_render_settings = hayro::RenderSettings {
+            hinting: false,
+            glyph_caching: false,
+            ..Default::default()
+        };
+
+        let base = if let Some(cached) = self.snapshots.get(key) {
+            cached
+        } else {
+            let mut source_cache = self.source_caches.checkout();
+            let pixels = match source_cache.snapshot_drawing(index) {
+                Ok((built_page, rasterizer, glyphs, coverage)) => {
+                    coverage.reset_snapshot(u32::from(width), u32::from(height));
+                    let paper = Rect::from_origin_size(
+                        (-region.x0 * scale, -region.y0 * scale),
+                        bounds.size() * scale,
+                    );
+                    rasterizer.page_with_hinting(coverage, built_page, glyphs, paper, scale, false);
+                    let w = usize::from(width);
+                    let h = usize::from(height);
+                    let mut out = self.snapshots.take_buffer(w * h * 4);
+                    let bands = &coverage.bands;
+                    let stride = w * ROWS;
+                    #[cfg(not(target_arch = "wasm32"))]
+                    {
+                        use rayon::prelude::*;
+                        if bands.len() > 1
+                            && let Some(pool) = crate::coverage::POOL.as_ref()
+                        {
+                            pool.install(|| {
+                                bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
+                                    .par_chunks_mut(stride)
+                                    .enumerate()
+                                    .for_each(|(i, chunk)| {
+                                        bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+                                        compose(&bands[i], chunk, (i * ROWS) as i32);
+                                    });
+                            });
+                        } else {
+                            out.fill(255);
+                            for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
+                                .chunks_mut(stride)
+                                .enumerate()
+                            {
+                                compose(&bands[i], chunk, (i * ROWS) as i32);
+                            }
+                        }
+                    }
+                    #[cfg(target_arch = "wasm32")]
+                    {
+                        out.fill(255);
+                        for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
+                            .chunks_mut(stride)
+                            .enumerate()
+                        {
+                            compose(&bands[i], chunk, (i * ROWS) as i32);
+                        }
+                    }
+                    out
+                }
+                Err(stroked_text) => {
+                    let mut guard = ContextGuard::checkout(width, height);
+                    let (ctx, resources) = guard.parts();
+                    let page_settings = InterpreterSettings {
+                        render_content: RenderContent::PAGE,
+                        ..Default::default()
+                    };
+                    let page_render_settings = hayro::RenderSettings {
+                        hinting: false,
+                        glyph_caching: !stroked_text,
+                        ..Default::default()
+                    };
+                    source_cache.with_render(index, |src_page, cache| {
+                        hayro::render_into(
+                            src_page,
+                            cache,
+                            &page_settings,
+                            &page_render_settings,
+                            ctx,
+                            transform,
+                        );
+                    });
+                    ctx.flush();
+                    let mut out = self
+                        .snapshots
+                        .take_buffer(usize::from(width) * usize::from(height) * 4);
+                    ctx.render_with(
+                        PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut out))?,
+                        resources,
+                        RasterizerSettings {
+                            target_init: TargetInit::Clear(Color::WHITE),
+                            ..Default::default()
+                        },
+                    );
+                    out
+                }
+            };
+            let base = Arc::new(BaseSnapshot {
+                width,
+                height,
+                pixels,
+            });
+            self.snapshots.insert(key, Arc::clone(&base));
+            base
+        };
+
+        let Some((x0, y0, x1, y1, needs_backdrop)) =
+            annotation_dirty_bounds(page, transform, width, height)
+        else {
+            return Some(Snapshot {
+                width: base.width,
+                height: base.height,
+                pixels: clone_pixels(&base.pixels),
+            });
+        };
+
+        let mut pixels = clone_pixels(&base.pixels);
+        let bw = x1 - x0;
+        let bh = y1 - y0;
+        let row_bytes = usize::from(width) * 4;
+        let sub_row_bytes = usize::from(bw) * 4;
+        let mut sub_pixels = vec![0u8; sub_row_bytes * usize::from(bh)];
+        for row in 0..usize::from(bh) {
+            let src_off = (usize::from(y0) + row) * row_bytes + usize::from(x0) * 4;
+            let dst_off = row * sub_row_bytes;
+            sub_pixels[dst_off..dst_off + sub_row_bytes]
+                .copy_from_slice(&pixels[src_off..src_off + sub_row_bytes]);
+        }
+
+        let sub_transform = Affine::translate((-f64::from(x0), -f64::from(y0))) * transform;
+        let mut guard = ContextGuard::checkout(bw, bh);
+        let (ctx, resources) = guard.parts();
+
+        if needs_backdrop {
+            let bg_pixmap = Pixmap::from_parts(
+                sub_pixels.clone(),
+                bw,
+                bh,
+                PixelMetadata {
+                    may_have_transparency: false,
+                    alpha_type: ImageAlphaType::AlphaPremultiplied,
+                },
+            );
+            ctx.set_transform(Affine::IDENTITY);
+            ctx.set_paint_transform(Affine::IDENTITY);
+            ctx.set_paint(Image {
+                image: ImageSource::Pixmap(Arc::new(bg_pixmap)),
+                sampler: ImageSampler {
+                    x_extend: peniko::Extend::Pad,
+                    y_extend: peniko::Extend::Pad,
+                    quality: ImageQuality::Low,
+                    alpha: 1.0,
+                },
+            });
+            ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(bw), f64::from(bh)));
+        }
+
+        let annot_settings = InterpreterSettings {
+            render_content: RenderContent::ANNOTATIONS,
+            ..Default::default()
+        };
+        hayro::render_into(
+            page,
+            &hayro::RenderCache::new(),
+            &annot_settings,
+            &annot_render_settings,
+            ctx,
+            sub_transform,
+        );
+        ctx.flush();
+
+        let target_init = if needs_backdrop {
+            TargetInit::Clear(Color::WHITE)
+        } else {
+            TargetInit::SrcOver
+        };
+        ctx.render_with(
+            PixmapMut::new(bw, bh, bytemuck::cast_slice_mut(&mut sub_pixels))?,
+            resources,
+            RasterizerSettings {
+                target_init,
+                ..Default::default()
+            },
+        );
+
+        for row in 0..usize::from(bh) {
+            let dst_off = (usize::from(y0) + row) * row_bytes + usize::from(x0) * 4;
+            let src_off = row * sub_row_bytes;
+            pixels[dst_off..dst_off + sub_row_bytes]
+                .copy_from_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
+        }
+
+        Some(Snapshot {
+            width,
+            height,
+            pixels,
+        })
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::{Annotation, Edit, Kind};
+    use vello::kurbo::Point;
+
+    #[test]
+    fn cached_snapshot_with_annotations_matches_direct_render() {
+        let content = "BT /F 12 Tf 40 700 Td (Hello highlighted antialiased world!) Tj ET\n\
+                       q /GA gs 0.2 0.5 0.9 rg 30 680 200 40 re f Q\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 300 800] /Resources << /Font << /F 4 0 R >> /ExtGState << /GA << /ca 0.35 >> >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
+        ];
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut xref = "xref\n0 6\n0000000000 65535 f \n".to_string();
+        for (i, object) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        pdf.push_str(&format!(
+            "{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            pdf.len()
+        ));
+        let mut doc = Document::new(pdf.into_bytes()).unwrap();
+        let full = doc.page_size(0).to_rect();
+        // Warm base cache
+        let _ = doc.snapshot(0, full, 800).unwrap();
+        // Add highlight + ink
+        doc.set_layer(&[
+            Edit::Add {
+                page: 0,
+                annotation: Annotation {
+                    quads: vec![[
+                        Point::new(35., 85.),
+                        Point::new(250., 85.),
+                        Point::new(35., 115.),
+                        Point::new(250., 115.),
+                    ]],
+                    ..Annotation::new(Kind::Highlight, [1.0, 0.9, 0.1])
+                },
+            },
+            Edit::Add {
+                page: 0,
+                annotation: Annotation {
+                    ink: vec![vec![Point::new(40., 90.), Point::new(220., 110.)]],
+                    width: 3.0,
+                    ..Annotation::new(Kind::Ink, [0.9, 0.1, 0.1])
+                },
+            },
+        ])
+        .unwrap();
+        let cached = doc.snapshot(0, full, 800).unwrap();
+
+        // Direct reference render using hayro::render_into
+        let page = &doc.pdf.pages()[0];
+        let scale = 800.0 / full.width().max(full.height());
+        let mut ctx = hayro::vello_cpu::RenderContext::new(cached.width, cached.height);
+        let transform = Affine::scale(scale) * page.initial_transform(true).to_kurbo();
         hayro::render_into(
             page,
             &hayro::RenderCache::new(),
             &Default::default(),
-            // Snapshots bypass scene analysis. Keep fills and outlines aligned
-            // even when the page contains stroked text.
             &hayro::RenderSettings {
                 hinting: false,
-                glyph_caching: false,
+                glyph_caching: true,
                 ..Default::default()
             },
             &mut ctx,
             transform,
         );
         ctx.flush();
-        let mut pixels = vec![0; usize::from(width) * usize::from(height) * 4];
+        let mut direct = vec![0u8; cached.pixels.len()];
         ctx.render_with(
-            PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut pixels))?,
-            &mut Resources::new(),
+            PixmapMut::new(
+                cached.width,
+                cached.height,
+                bytemuck::cast_slice_mut(&mut direct),
+            )
+            .unwrap(),
+            &mut hayro::vello_cpu::Resources::new(),
             RasterizerSettings {
                 target_init: TargetInit::Clear(Color::WHITE),
                 ..Default::default()
             },
         );
-        Some(Snapshot {
-            width,
-            height,
-            pixels,
-        })
+
+        let max_diff = cached
+            .pixels
+            .iter()
+            .zip(&direct)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+    }
+
+    #[test]
+    fn document_stays_send_and_sync() {
+        fn assert_send_sync<T: Send + Sync>() {}
+        assert_send_sync::<Document>();
     }
 }
