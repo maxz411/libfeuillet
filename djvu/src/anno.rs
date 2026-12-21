@@ -1,0 +1,369 @@
+//! Annotation (`ANTa` / `ANTz`) S-expression parser for hyperlinks (`maparea`) and view hints.
+//!
+//! Implemented from the LizardTech DjVu v3 Reference (§8.3.4).
+
+use crate::bzz::decode_bzz;
+use crate::error::Result;
+use crate::text::Rect;
+
+/// Shape of a hyperlink / maparea annotation in top-left display pixel coordinates.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub enum LinkArea {
+    Rect(Rect),
+    Oval(Rect),
+    Text(Rect),
+    Poly(Vec<(i32, i32)>),
+    Line { x0: i32, y0: i32, x1: i32, y1: i32 },
+}
+
+/// A parsed `maparea` annotation / hyperlink from `ANTa`/`ANTz`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Link {
+    /// Destination href (URL, `#page`, `#+1`, `#-1`, `#file_id`, or empty for text/line annotations).
+    pub url: String,
+    /// Optional HTML target frame name from `(url href target)`.
+    pub target: Option<String>,
+    /// Resolved 0-based page index if `url` targets a page in this document.
+    pub page_index: Option<usize>,
+    /// Tooltip/comment text.
+    pub comment: String,
+    /// Bounding geometry in top-left display pixel coordinates.
+    pub area: LinkArea,
+    /// Optional highlight color `(r, g, b)` from `(hilite #RRGGBB)`.
+    pub hilite_color: Option<[u8; 3]>,
+}
+
+/// Parsed annotation metadata for a page (combining shared and page-local `ANTa`/`ANTz` chunks).
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct PageAnnotations {
+    /// Initial viewer background color `(r, g, b)` from `(background #RRGGBB)`.
+    pub background: Option<[u8; 3]>,
+    /// Initial zoom string from `(zoom ...)`.
+    pub zoom: Option<String>,
+    /// Initial display mode string from `(mode ...)`.
+    pub mode: Option<String>,
+    /// All parsed `maparea` annotations (hyperlinks, highlights, text boxes, lines).
+    pub links: Vec<Link>,
+}
+
+#[derive(Debug, Clone)]
+enum SExpr {
+    Symbol(String),
+    Str(String),
+    List(Vec<SExpr>),
+}
+
+const MAX_SEXPR_DEPTH: usize = 64;
+
+fn parse_sexprs(input: &str) -> Vec<SExpr> {
+    let bytes = input.as_bytes();
+    let mut pos = 0usize;
+    let mut out = Vec::new();
+    while pos < bytes.len() {
+        skip_ws(bytes, &mut pos);
+        if pos >= bytes.len() {
+            break;
+        }
+        if let Some(expr) = parse_one(bytes, &mut pos, 0) {
+            out.push(expr);
+        } else {
+            pos += 1;
+        }
+    }
+    out
+}
+
+fn skip_ws(bytes: &[u8], pos: &mut usize) {
+    while *pos < bytes.len() && bytes[*pos].is_ascii_whitespace() {
+        *pos += 1;
+    }
+}
+
+fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<SExpr> {
+    if depth > MAX_SEXPR_DEPTH {
+        return None;
+    }
+    skip_ws(bytes, pos);
+    if *pos >= bytes.len() {
+        return None;
+    }
+    match bytes[*pos] {
+        b'(' => {
+            *pos += 1;
+            let mut items = Vec::new();
+            loop {
+                skip_ws(bytes, pos);
+                if *pos >= bytes.len() {
+                    break;
+                }
+                if bytes[*pos] == b')' {
+                    *pos += 1;
+                    break;
+                }
+                if let Some(item) = parse_one(bytes, pos, depth + 1) {
+                    items.push(item);
+                } else {
+                    *pos += 1;
+                }
+            }
+            Some(SExpr::List(items))
+        }
+        b')' => {
+            *pos += 1;
+            None
+        }
+        b'"' => {
+            *pos += 1;
+            let mut buf = Vec::new();
+            while *pos < bytes.len() {
+                let b = bytes[*pos];
+                if b == b'\\' && *pos + 1 < bytes.len() {
+                    let next = bytes[*pos + 1];
+                    match next {
+                        b'"' | b'\\' => {
+                            buf.push(next);
+                            *pos += 2;
+                        }
+                        b'n' => {
+                            buf.push(b'\n');
+                            *pos += 2;
+                        }
+                        b'r' => {
+                            buf.push(b'\r');
+                            *pos += 2;
+                        }
+                        b't' => {
+                            buf.push(b'\t');
+                            *pos += 2;
+                        }
+                        _ => {
+                            buf.push(b);
+                            *pos += 1;
+                        }
+                    }
+                } else if b == b'"' {
+                    *pos += 1;
+                    break;
+                } else {
+                    buf.push(b);
+                    *pos += 1;
+                }
+            }
+            Some(SExpr::Str(String::from_utf8_lossy(&buf).into_owned()))
+        }
+        _ => {
+            let start = *pos;
+            while *pos < bytes.len()
+                && !bytes[*pos].is_ascii_whitespace()
+                && bytes[*pos] != b'('
+                && bytes[*pos] != b')'
+                && bytes[*pos] != b'"'
+            {
+                *pos += 1;
+            }
+            Some(SExpr::Symbol(
+                String::from_utf8_lossy(&bytes[start..*pos]).into_owned(),
+            ))
+        }
+    }
+}
+
+fn as_str(expr: &SExpr) -> Option<&str> {
+    match expr {
+        SExpr::Symbol(s) | SExpr::Str(s) => Some(s.as_str()),
+        SExpr::List(_) => None,
+    }
+}
+
+fn as_i32(expr: &SExpr) -> Option<i32> {
+    as_str(expr)?.parse::<i32>().ok()
+}
+
+fn parse_hex_color(s: &str) -> Option<[u8; 3]> {
+    let hex = s.strip_prefix('#')?;
+    if hex.len() != 6 {
+        return None;
+    }
+    let r = u8::from_str_radix(&hex[0..2], 16).ok()?;
+    let g = u8::from_str_radix(&hex[2..4], 16).ok()?;
+    let b = u8::from_str_radix(&hex[4..6], 16).ok()?;
+    Some([r, g, b])
+}
+
+/// Decodes and merges a sequence of `(payload, is_compressed)` annotation chunks.
+///
+/// Coordinates in `maparea` are in bottom-left origin of the **rotated** page (§8.3.4.2.3),
+/// so only a vertical flip `y_tl = display_height - y_bl` is needed to convert to top-left display coordinates.
+pub(crate) fn parse_annotations<F>(
+    chunks: &[(&[u8], bool)],
+    display_height: u32,
+    max_bzz_output: usize,
+    resolve_url: F,
+) -> Result<PageAnnotations>
+where
+    F: Fn(&str) -> Option<usize>,
+{
+    let mut combined = String::new();
+    for &(data, compressed) in chunks {
+        if compressed {
+            let dec = decode_bzz(data, max_bzz_output)?;
+            combined.push_str(&String::from_utf8_lossy(&dec));
+        } else {
+            combined.push_str(&String::from_utf8_lossy(data));
+        }
+        combined.push('\n');
+    }
+
+    let mut out = PageAnnotations::default();
+    let dh = display_height as i32;
+
+    for expr in parse_sexprs(&combined) {
+        let SExpr::List(items) = expr else { continue };
+        let Some(head) = items.first().and_then(as_str) else {
+            continue;
+        };
+        match head {
+            "background" => {
+                if let Some(c) = items.get(1).and_then(as_str).and_then(parse_hex_color) {
+                    out.background = Some(c);
+                }
+            }
+            "zoom" => {
+                if let Some(z) = items.get(1).and_then(as_str) {
+                    out.zoom = Some(z.to_string());
+                }
+            }
+            "mode" => {
+                if let Some(m) = items.get(1).and_then(as_str) {
+                    out.mode = Some(m.to_string());
+                }
+            }
+            "maparea" => {
+                if items.len() < 4 {
+                    continue;
+                }
+                let (url, target) = match &items[1] {
+                    SExpr::Str(u) | SExpr::Symbol(u) => (u.clone(), None),
+                    SExpr::List(u_list)
+                        if u_list.first().and_then(as_str) == Some("url") && u_list.len() >= 2 =>
+                    {
+                        let href = u_list.get(1).and_then(as_str).unwrap_or("").to_string();
+                        let tgt = u_list.get(2).and_then(as_str).map(ToString::to_string);
+                        (href, tgt)
+                    }
+                    _ => continue,
+                };
+                let comment = as_str(&items[2]).unwrap_or("").to_string();
+                let Some(area) = parse_area(&items[3], dh) else {
+                    continue;
+                };
+                let mut hilite_color = None;
+                for opt in &items[4..] {
+                    if let SExpr::List(ol) = opt
+                        && ol.first().and_then(as_str) == Some("hilite")
+                    {
+                        hilite_color = ol.get(1).and_then(as_str).and_then(parse_hex_color);
+                    }
+                }
+                let page_index = resolve_url(&url);
+                out.links.push(Link {
+                    url,
+                    target,
+                    page_index,
+                    comment,
+                    area,
+                    hilite_color,
+                });
+            }
+            _ => {
+                // Spec §8.3.4.2: unrecognized constructs are silently ignored.
+            }
+        }
+    }
+
+    Ok(out)
+}
+
+fn parse_area(expr: &SExpr, display_height: i32) -> Option<LinkArea> {
+    let SExpr::List(items) = expr else {
+        return None;
+    };
+    let kind = items.first().and_then(as_str)?;
+    let flip_rect = |xmin: i32, ymin: i32, w: i32, h: i32| -> Rect {
+        let w_u = w.max(0) as u32;
+        let h_u = h.max(0) as u32;
+        let y_tl = display_height - (ymin + h.max(0));
+        Rect::new(xmin, y_tl, w_u, h_u)
+    };
+    match kind {
+        "rect" if items.len() >= 5 => Some(LinkArea::Rect(flip_rect(
+            as_i32(&items[1])?,
+            as_i32(&items[2])?,
+            as_i32(&items[3])?,
+            as_i32(&items[4])?,
+        ))),
+        "oval" if items.len() >= 5 => Some(LinkArea::Oval(flip_rect(
+            as_i32(&items[1])?,
+            as_i32(&items[2])?,
+            as_i32(&items[3])?,
+            as_i32(&items[4])?,
+        ))),
+        "text" if items.len() >= 5 => Some(LinkArea::Text(flip_rect(
+            as_i32(&items[1])?,
+            as_i32(&items[2])?,
+            as_i32(&items[3])?,
+            as_i32(&items[4])?,
+        ))),
+        "line" if items.len() >= 5 => {
+            let x0 = as_i32(&items[1])?;
+            let y0 = display_height - as_i32(&items[2])?;
+            let x1 = as_i32(&items[3])?;
+            let y1 = display_height - as_i32(&items[4])?;
+            Some(LinkArea::Line { x0, y0, x1, y1 })
+        }
+        "poly" if items.len() >= 5 => {
+            let mut pts = Vec::new();
+            let mut i = 1;
+            while i + 1 < items.len() {
+                let x = as_i32(&items[i])?;
+                let y = display_height - as_i32(&items[i + 1])?;
+                pts.push((x, y));
+                i += 2;
+            }
+            Some(LinkArea::Poly(pts))
+        }
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn parse_maparea_links_and_view_hints() {
+        let src = br##"
+            (background #FFFFFF)
+            (zoom page)
+            (mode color)
+            (maparea "https://example.org" "Visit" (rect 10 20 100 50) (hilite #FFFF00))
+            (maparea (url "#3" "_self") "Chapter 1" (oval 50 100 80 40) (xor))
+        "##;
+        let annos = parse_annotations(&[(src.as_slice(), false)], 1000, 65536, |u| {
+            if u == "#3" { Some(2) } else { None }
+        })
+        .unwrap();
+        assert_eq!(annos.background, Some([255, 255, 255]));
+        assert_eq!(annos.zoom.as_deref(), Some("page"));
+        assert_eq!(annos.mode.as_deref(), Some("color"));
+        assert_eq!(annos.links.len(), 2);
+        assert_eq!(annos.links[0].url, "https://example.org");
+        assert_eq!(
+            annos.links[0].area,
+            LinkArea::Rect(Rect::new(10, 930, 100, 50))
+        );
+        assert_eq!(annos.links[0].hilite_color, Some([255, 255, 0]));
+        assert_eq!(annos.links[1].page_index, Some(2));
+        assert_eq!(annos.links[1].target.as_deref(), Some("_self"));
+    }
+}
