@@ -49,7 +49,6 @@ pub(crate) struct Page {
     pub glyph_keys: Vec<u128>,
     ids: FxHashMap<u128, usize>,
     complex: bool,
-    stroked_text: bool,
 }
 
 impl Page {
@@ -76,9 +75,7 @@ impl Page {
         interpret_page(page, &mut ctx, &mut list);
         list.ids = FxHashMap::default();
         if list.complex {
-            Drawing::Full {
-                stroked_text: list.stroked_text,
-            }
+            Drawing::Full
         } else {
             Drawing::Simple(Box::new((list, Rasterizer::default())))
         }
@@ -135,9 +132,8 @@ impl<'a> Device<'a> for Page {
         if matches!(mode, DrawMode::Invisible) {
             return;
         }
-        if !matches!(mode, DrawMode::Fill(_)) {
+        if !matches!(mode, DrawMode::Fill(_)) || run.is_stroked_or_clipped() {
             self.mark_complex();
-            self.stroked_text = true;
             return;
         }
         if self.complex {
@@ -223,7 +219,7 @@ pub(crate) struct Request {
 
 pub(crate) enum Drawing {
     Simple(Box<(Page, Rasterizer)>),
-    Full { stroked_text: bool },
+    Full,
 }
 
 const MAX_CACHED_PAGES: usize = 24;
@@ -276,7 +272,7 @@ impl Cache {
                     paper,
                     request.zoom,
                 ),
-                Drawing::Full { stroked_text } => coverage.complex.push((i, paper, *stroked_text)),
+                Drawing::Full => coverage.complex.push((i, paper)),
             }
         }
         coverage

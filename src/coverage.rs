@@ -54,7 +54,7 @@ pub(crate) static POOL: std::sync::LazyLock<Option<rayon::ThreadPool>> =
 #[derive(Default)]
 pub(crate) struct Coverage {
     pub size: (u32, u32),
-    pub complex: Vec<(usize, Rect, bool)>,
+    pub complex: Vec<(usize, Rect)>,
     pub bands: Vec<Band>,
     previous: Option<(u32, f64, f64, Option<usize>)>,
     pub white: bool,
