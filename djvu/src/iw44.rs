@@ -353,6 +353,11 @@ impl PlaneDecoderState {
 
 /// The memory a page's wavelet images may take together, charged as their tables are
 /// allocated, so a sparse image costs what it holds and a dense one stops at the limit.
+///
+/// It counts the buckets in use, not what the vectors have reserved, and charges a block
+/// after decoding it: the memory held may pass the limit by the vectors' spare capacity
+/// (at most as much again, as a vector at most doubles when it grows) plus one block's
+/// buckets (64 of 32 bytes per plane).
 #[derive(Debug)]
 pub(crate) struct LayerBudget {
     left: u64,

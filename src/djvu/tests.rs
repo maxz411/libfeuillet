@@ -930,6 +930,15 @@ fn words_are_spaced_only_where_the_text_or_the_page_is() {
                 (10, 80, 70, s),
                 vec![word(10, 80, "ef"), word(24, 80, "gh")],
             ),
+            // Touching words whose own text ends or starts with the space between them.
+            tight_line(
+                (10, 40, 6 * s, s),
+                vec![
+                    word(10, 40, "ij "),
+                    word(10 + 2 * s, 40, "kl"),
+                    word(10 + 4 * s, 40, " mn"),
+                ],
+            ),
         ],
     );
     let source = open_bytes(att_djvu(&form(
@@ -941,7 +950,7 @@ fn words_are_spaced_only_where_the_text_or_the_page_is() {
     )));
     let text = source.text(0);
     let lines: Vec<_> = text.lines.iter().map(|line| line.text.as_str()).collect();
-    assert_eq!(lines, ["日本語の", "ab cd", "ef gh"]);
+    assert_eq!(lines, ["日本語の", "ab cd", "ef gh", "ij kl mn"]);
 }
 
 /// Decodes every page of the files listed in `DJVU_SAMPLES` in order, through

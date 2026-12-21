@@ -126,15 +126,8 @@ impl Djvu {
             self.inner
                 .doc
                 .page(page)
-                .and_then(|page| page.chunk_ids())
-                .is_ok_and(|ids| {
-                    ids.iter().any(|id| {
-                        matches!(
-                            id,
-                            b"BG44" | b"FG44" | b"PM44" | b"BM44" | b"BGjp" | b"FGjp"
-                        )
-                    })
-                })
+                .and_then(|page| page.has_image())
+                .unwrap_or(false)
         })
     }
 
@@ -353,11 +346,16 @@ struct Word {
 }
 
 /// Whether the reader sees a space between zones `a` and `b`: the text
-/// between them has one, or their boxes stand apart by more than a third of
-/// their size. Text in scripts written without spaces has neither.
+/// between them, or at the end of `a`'s or the start of `b`'s own, has one,
+/// or their boxes stand apart by more than a third of their size. Text in
+/// scripts written without spaces has neither.
 fn separated(text: &str, a: &djvu::TextZone, b: &djvu::TextZone) -> bool {
-    let between = text.get(a.text_range.end..b.text_range.start).unwrap_or("");
-    if between.chars().any(|c| c.is_whitespace() || c.is_control()) {
+    let space = |c: char| c.is_whitespace() || c.is_control();
+    let slice = |range: std::ops::Range<usize>| text.get(range).unwrap_or("");
+    if slice(a.text_range.end..b.text_range.start).contains(space)
+        || slice(a.text_range.clone()).ends_with(space)
+        || slice(b.text_range.clone()).starts_with(space)
+    {
         return true;
     }
     let (a, b) = (a.rect, b.rect);

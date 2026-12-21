@@ -696,6 +696,7 @@ fn exercise_hostile_bytes(bytes: &[u8]) {
         max_outline_entries: 256,
         max_text_zones: 1024,
         max_layer_bytes: 1 << 20,
+        max_shared_dict_bytes: 1 << 20,
     };
     let Ok(doc) = Document::open_with_limits(bytes, limits) else {
         return;
@@ -1296,4 +1297,113 @@ fn child_dictionaries_share_what_they_inherit() {
     let mask = doc.page(0).unwrap().decode_mask().unwrap().unwrap();
     let bytes = mask.approx_memory_bytes();
     assert!((8192..2 * 8192).contains(&bytes), "{bytes}");
+}
+
+#[test]
+fn a_page_has_at_most_one_dictionary_of_its_own() {
+    let djbz = || build_djbz(&[(4, 4, vec![1; 16])]);
+    let doc = Document::open(att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            djbz(),
+            djbz(),
+            build_sjbz(32, 32, 1, &[]),
+        ],
+    )))
+    .unwrap();
+    assert!(matches!(
+        doc.page(0).unwrap().decode_mask(),
+        Err(Error::InvalidJb2(_))
+    ));
+}
+
+#[test]
+fn shared_dictionaries_no_page_uses_make_way_for_new_ones() {
+    // Two shared dictionaries of four 256x256 shapes, over 32 KiB each, and room for one.
+    let big = |k: usize| {
+        let px = (0..256 * 256)
+            .map(|i| u8::from((i + k).is_multiple_of(3)))
+            .collect();
+        (256, 256, px)
+    };
+    let file = bundle(vec![
+        (
+            "d0".into(),
+            false,
+            form(b"DJVI", &[build_djbz(&[big(0), big(1), big(2), big(0)])]),
+        ),
+        (
+            "d1".into(),
+            false,
+            form(b"DJVI", &[build_djbz(&[big(1), big(2), big(0), big(1)])]),
+        ),
+        ("a".into(), true, page_drawing_shared("d0", 4, 0)),
+        ("b".into(), true, page_drawing_shared("d1", 4, 0)),
+    ]);
+    let limits = Limits {
+        max_shared_dict_bytes: 40_000,
+        ..Limits::default()
+    };
+    let doc = Document::open_with_limits(file, limits).unwrap();
+    let mask = |page: usize| doc.page(page).unwrap().decode_mask().unwrap().unwrap();
+    drop(mask(0));
+    let one = doc.shared_dict_bytes();
+    assert!(one > 32_768);
+    // Nothing uses the first any more: it goes, and the second takes its place.
+    let held = mask(1);
+    assert_eq!(doc.shared_dict_bytes(), one);
+    // The second is in use, so it stays though both are now past the budget.
+    let again = mask(0);
+    assert_eq!(doc.shared_dict_bytes(), 2 * one);
+    let ink = |m: &crate::Jb2Mask| {
+        m.rasterize_region_bits(0, 0, 32, 32)
+            .1
+            .iter()
+            .any(|&w| w != 0)
+    };
+    assert!(ink(&held) && ink(&again));
+}
+
+#[test]
+fn layers_may_come_from_included_components() {
+    let background = build_dc_iw44_chunks(b"BG44", 32, 32, true, Some(true), None, None, None);
+    let looping = form(b"DJVI", &[chunk(b"INCL", b"loop")]);
+    let file = bundle(vec![
+        ("bg".into(), false, form(b"DJVI", &background)),
+        ("loop".into(), false, looping),
+        (
+            "p".into(),
+            true,
+            form(
+                b"DJVU",
+                &[
+                    info_chunk(32, 32, 300, 22, Rotation::Rot0),
+                    chunk(b"INCL", b"bg"),
+                ],
+            ),
+        ),
+        (
+            "q".into(),
+            true,
+            form(
+                b"DJVU",
+                &[
+                    info_chunk(32, 32, 300, 22, Rotation::Rot0),
+                    chunk(b"INCL", b"loop"),
+                ],
+            ),
+        ),
+    ]);
+    let doc = Document::open(file).unwrap();
+    let page = doc.page(0).unwrap();
+    assert!(page.has_image().unwrap());
+    // The included dark background, not white paper.
+    let img = page.render(1).unwrap();
+    assert!(img.data[0] < 128);
+    // A component including itself is an error, not a hang.
+    assert!(matches!(
+        doc.page(1).unwrap().decode_background(),
+        Err(Error::InvalidInclude(_))
+    ));
 }
