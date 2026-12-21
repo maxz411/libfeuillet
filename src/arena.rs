@@ -1,6 +1,7 @@
-use std::fmt;
+//! One copy of the opened PDF, followed by reusable room for the update that
+//! shows the displayed layer.
+
 use std::mem::ManuallyDrop;
-use std::ops::Deref;
 use std::ptr::{self, NonNull};
 use std::sync::Arc;
 use std::sync::atomic::{AtomicUsize, Ordering};
@@ -16,7 +17,7 @@ struct Slab {
     base_len: usize,
     cap: usize,
     /// Number of live `ArenaView`s whose prefix extends past `base_len`.
-    /// Incremented when creating or cloning a tail view, decremented with
+    /// Incremented when creating a tail view, decremented with
     /// `Ordering::Release` on drop, and checked with `Ordering::Acquire` before
     /// reusing `[base_len, cap)`.
     tail_views: AtomicUsize,
@@ -78,64 +79,22 @@ impl Drop for Slab {
 
 /// An immutable prefix view `[0, len)` into an [`AppendArena`].
 ///
-/// Cheap to clone and pass to `hayro_syntax::Pdf::new` (via `Into<PdfData>`).
-/// Stays valid and unchanged while later updates are appended to the arena,
-/// including across threads.
-pub struct ArenaView {
+/// Passed to `hayro_syntax::Pdf::new` (via `Into<PdfData>`). Stays valid and
+/// unchanged while later updates are appended to the arena, including across
+/// threads.
+pub(crate) struct ArenaView {
     slab: Arc<Slab>,
     len: usize,
 }
 
-impl ArenaView {
-    /// Returns the view's contiguous byte slice `[0, len)`.
-    pub fn as_slice(&self) -> &[u8] {
+impl AsRef<[u8]> for ArenaView {
+    fn as_ref(&self) -> &[u8] {
         // SAFETY: `self.len <= self.slab.cap`, every byte in `[0, self.len)` was
         // initialized before this view was constructed, and no write can touch
         // `[0, self.len)` while this view is alive: `[0, base_len)` is immutable
         // forever, and if `self.len > base_len`, `tail_views >= 1` prevents
         // `AppendArena` from rewinding into `[base_len, self.len)`.
         unsafe { std::slice::from_raw_parts(self.slab.ptr.as_ptr(), self.len) }
-    }
-
-    /// Length of this view in bytes.
-    pub fn len(&self) -> usize {
-        self.len
-    }
-
-    /// Whether this view is empty.
-    pub fn is_empty(&self) -> bool {
-        self.len == 0
-    }
-}
-
-impl AsRef<[u8]> for ArenaView {
-    fn as_ref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl Deref for ArenaView {
-    type Target = [u8];
-
-    fn deref(&self) -> &[u8] {
-        self.as_slice()
-    }
-}
-
-impl Clone for ArenaView {
-    fn clone(&self) -> Self {
-        if self.len > self.slab.base_len {
-            // `Relaxed` is sufficient: `self` already keeps `tail_views >= 1`,
-            // so the writer cannot reclaim the tail concurrently.
-            let prev = self.slab.tail_views.fetch_add(1, Ordering::Relaxed);
-            if prev > isize::MAX as usize {
-                std::process::abort();
-            }
-        }
-        Self {
-            slab: Arc::clone(&self.slab),
-            len: self.len,
-        }
     }
 }
 
@@ -149,12 +108,6 @@ impl Drop for ArenaView {
     }
 }
 
-impl fmt::Debug for ArenaView {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("ArenaView").field("len", &self.len).finish()
-    }
-}
-
 impl From<ArenaView> for PdfData {
     fn from(view: ArenaView) -> Self {
         Self::from(Arc::new(view))
@@ -164,31 +117,30 @@ impl From<ArenaView> for PdfData {
 /// Append-only buffer holding one copy of an immutable base PDF plus a reusable
 /// tail for incremental updates.
 ///
-/// Each append writes after the current end and returns a cheap [`ArenaView`]
-/// over `[0, new_end)` suitable for `hayro_syntax::Pdf::new`. Older views remain
-/// valid and unchanged while later updates are appended. When no views past the
-/// base are still alive, tail space is reused from `base_len` without copying
-/// the base; a fresh buffer with a base copy is allocated only if live views
-/// still pin a full tail (or an update exceeds the tail capacity).
-pub struct AppendArena {
+/// Each append writes after the current end and returns an [`ArenaView`] over
+/// `[0, new_end)` for `hayro_syntax::Pdf::new`. Older views remain valid and
+/// unchanged while later updates are appended. When no views past the base are
+/// still alive, tail space is reused from `base_len` without copying the base;
+/// a fresh buffer with a base copy is allocated only if live views still pin a
+/// full tail (or an update exceeds the tail capacity).
+pub(crate) struct AppendArena {
     slab: Arc<Slab>,
     end: usize,
     tail_capacity: usize,
 }
 
 impl AppendArena {
-    /// Default reserved tail space past the immutable base bytes (4 MiB).
-    pub const DEFAULT_TAIL_CAPACITY: usize = 4 * 1024 * 1024;
+    /// Tail space reserved past the base bytes (4 MiB). A base `Vec` that
+    /// already has this much spare capacity is used without reallocating.
+    pub(crate) const TAIL_CAPACITY: usize = 4 * 1024 * 1024;
 
-    /// Creates an arena from `base` with [`Self::DEFAULT_TAIL_CAPACITY`] bytes
-    /// reserved for updates.
-    pub fn new(base: Vec<u8>) -> Self {
-        Self::with_tail_capacity(base, Self::DEFAULT_TAIL_CAPACITY)
+    /// Creates an arena from `base` with [`Self::TAIL_CAPACITY`] bytes reserved
+    /// for updates.
+    pub(crate) fn new(base: Vec<u8>) -> Self {
+        Self::with_tail_capacity(base, Self::TAIL_CAPACITY)
     }
 
-    /// Creates an arena from `base` with at least `tail_capacity` bytes reserved
-    /// after `base`.
-    pub fn with_tail_capacity(base: Vec<u8>, tail_capacity: usize) -> Self {
+    fn with_tail_capacity(base: Vec<u8>, tail_capacity: usize) -> Self {
         let end = base.len();
         let slab = Arc::new(Slab::from_base(base, tail_capacity));
         Self {
@@ -198,66 +150,27 @@ impl AppendArena {
         }
     }
 
-    /// The immutable base bytes.
-    pub fn base(&self) -> &[u8] {
+    /// The immutable base bytes of the active buffer.
+    #[cfg(test)]
+    pub(crate) fn base(&self) -> &[u8] {
         self.slab.base()
     }
 
-    /// Length of the immutable base prefix in bytes.
-    pub fn base_len(&self) -> usize {
-        self.slab.base_len
+    /// Total capacity of the active buffer in bytes (base + reserved tail).
+    #[cfg(test)]
+    pub(crate) fn capacity(&self) -> usize {
+        self.slab.cap
     }
 
-    /// Returns a cheap view of `[0, base_len)`.
+    /// Returns a view of `[0, base_len)`.
     ///
     /// Base views do not pin the tail, so updates can still reuse tail space
     /// from `base_len` while a base view is alive.
-    pub fn base_view(&self) -> ArenaView {
+    pub(crate) fn base_view(&self) -> ArenaView {
         ArenaView {
             slab: Arc::clone(&self.slab),
             len: self.slab.base_len,
         }
-    }
-
-    /// Current write offset in the active buffer.
-    pub fn end(&self) -> usize {
-        self.end
-    }
-
-    /// Total capacity of the active buffer in bytes (base + reserved tail).
-    pub fn capacity(&self) -> usize {
-        self.slab.cap
-    }
-
-    /// Reclaims tail space back to `base_len` if no views beyond the base are
-    /// still alive, and ensures at least `needed` bytes fit after the returned
-    /// offset.
-    ///
-    /// A fresh buffer with a base copy is allocated only when live tail views
-    /// still pin a full tail or `needed` exceeds the slab's tail capacity. A
-    /// subsequent [`append`](Self::append) of up to `needed` bytes is guaranteed
-    /// to land at the returned offset.
-    pub fn reserve(&mut self, needed: usize) -> usize {
-        self.try_reclaim();
-        if !self.fits(needed) {
-            self.alloc_fresh(needed);
-        }
-        self.end
-    }
-
-    /// Appends `bytes` and returns a view of `[0, new_end)`.
-    ///
-    /// When `bytes` fits at [`end`](Self::end), it is written there without
-    /// moving the offset (so a prior [`reserve`](Self::reserve) or [`end`](Self::end)
-    /// offset stays valid even if an older view drops concurrently). When the
-    /// remaining tail is too small, the arena reuses the buffer from `base_len`
-    /// if no tail views are alive and `bytes` fits, otherwise allocates a fresh
-    /// buffer with a copy of the base and writes `bytes` at `base_len`.
-    pub fn append(&mut self, bytes: &[u8]) -> ArenaView {
-        if !self.fits(bytes.len()) && !(self.try_reclaim() && self.fits(bytes.len())) {
-            self.alloc_fresh(bytes.len());
-        }
-        self.write_in_place(bytes)
     }
 
     /// Reclaims tail space if free, invokes `build(offset)` with the exact byte
@@ -267,7 +180,7 @@ impl AppendArena {
     /// `base_len` (reusing the active buffer if free, otherwise allocating a
     /// fresh buffer with a base copy) and calls `build(base_len)` once more so
     /// offsets inside the update always match its final placement.
-    pub fn append_with(&mut self, mut build: impl FnMut(usize) -> Vec<u8>) -> ArenaView {
+    pub(crate) fn append_with(&mut self, mut build: impl FnMut(usize) -> Vec<u8>) -> ArenaView {
         self.try_reclaim();
         let offset = self.end;
         let bytes = build(offset);
@@ -362,20 +275,14 @@ impl AppendArena {
     }
 }
 
-impl fmt::Debug for AppendArena {
-    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        f.debug_struct("AppendArena")
-            .field("base_len", &self.base_len())
-            .field("end", &self.end)
-            .field("capacity", &self.capacity())
-            .finish()
-    }
-}
-
 #[cfg(test)]
 mod tests {
     use super::*;
     use hayro_interpret::hayro_syntax::Pdf;
+
+    fn bytes(b: &[u8]) -> impl FnMut(usize) -> Vec<u8> + '_ {
+        |_| b.to_vec()
+    }
 
     #[test]
     fn views_stay_intact_across_appends_and_fallback() {
@@ -384,21 +291,19 @@ mod tests {
         let base_view = arena.base_view();
         let base_ptr = arena.base().as_ptr();
 
-        let v1 = arena.append(b"11111111");
-        assert_eq!(arena.end(), base.len() + 8);
+        let v1 = arena.append_with(bytes(b"11111111"));
         assert_eq!(v1.as_ref(), b"BASE-PDF-CONTENT11111111");
         // No base copy on in-place append.
-        assert_eq!(v1.as_ptr(), base_ptr);
+        assert_eq!(v1.as_ref().as_ptr(), base_ptr);
 
-        let v2 = arena.append(b"22222222");
-        assert_eq!(arena.end(), base.len() + 16);
+        let v2 = arena.append_with(bytes(b"22222222"));
         assert_eq!(v1.as_ref(), b"BASE-PDF-CONTENT11111111");
         assert_eq!(v2.as_ref(), b"BASE-PDF-CONTENT1111111122222222");
-        assert_eq!(v2.as_ptr(), base_ptr);
+        assert_eq!(v2.as_ref().as_ptr(), base_ptr);
 
         // Tail is full while v1 and v2 are still alive -> fallback allocates a fresh slab.
-        let v3 = arena.append(b"33333333");
-        assert_ne!(v3.as_ptr(), base_ptr);
+        let v3 = arena.append_with(bytes(b"33333333"));
+        assert_ne!(v3.as_ref().as_ptr(), base_ptr);
         assert_eq!(v3.as_ref(), b"BASE-PDF-CONTENT33333333");
 
         // Earlier views and base view remain intact on the old slab.
@@ -407,7 +312,7 @@ mod tests {
         assert_eq!(v2.as_ref(), b"BASE-PDF-CONTENT1111111122222222");
 
         // Appending a slice borrowed from an older live view on the same slab is safe.
-        let v4 = arena.append(&v3[base.len()..]);
+        let v4 = arena.append_with(bytes(&v3.as_ref()[base.len()..]));
         assert_eq!(v4.as_ref(), b"BASE-PDF-CONTENT3333333333333333");
         assert_eq!(v3.as_ref(), b"BASE-PDF-CONTENT33333333");
     }
@@ -420,14 +325,15 @@ mod tests {
         let base_view = arena.base_view();
         let initial_ptr = arena.base().as_ptr();
 
-        // Repeatedly append via `append_with` while dropping the previous view:
-        // must immediately reuse from `base_len` without ever reallocating.
+        // Repeatedly append while dropping the previous view: must immediately
+        // reuse from `base_len` without ever reallocating.
         for i in 0..20u8 {
             let mut seen_offset = 0;
             let view = arena.append_with(|off| {
                 seen_offset = off;
                 vec![b'a' + (i % 26); 12]
             });
+            let view = view.as_ref();
             assert_eq!(seen_offset, base.len());
             assert_eq!(view.as_ptr(), initial_ptr);
             assert_eq!(view.len(), base.len() + 12);
@@ -435,18 +341,8 @@ mod tests {
             assert_eq!(&view[base.len()..], vec![b'a' + (i % 26); 12].as_slice());
         }
 
-        // Direct `append` also wraps and reuses without reallocation once tail fills
-        // if no tail views are alive.
-        for i in 0..10u8 {
-            let payload = [i; 10];
-            let view = arena.append(&payload);
-            assert_eq!(view.as_ptr(), initial_ptr);
-            assert_eq!(&view[view.len() - 10..], &payload);
-            drop(view);
-        }
-
         assert_eq!(base_view.as_ref(), base.as_slice());
-        assert_eq!(base_view.as_ptr(), initial_ptr);
+        assert_eq!(base_view.as_ref().as_ptr(), initial_ptr);
     }
 
     #[test]
@@ -456,8 +352,7 @@ mod tests {
         let initial_ptr = arena.base().as_ptr();
 
         // Fill 10 of 16 bytes and keep v1 alive.
-        let v1 = arena.append(b"AAAAAAAAAA");
-        assert_eq!(arena.end(), 20);
+        let v1 = arena.append_with(bytes(b"AAAAAAAAAA"));
 
         // Next update needs 10 bytes (> 6 remaining) while v1 is alive:
         // must see 20 first, then allocate fresh slab and rebuild for base_len (10).
@@ -467,7 +362,7 @@ mod tests {
             format!("OFF={off:06}").into_bytes()
         });
         assert_eq!(offsets, vec![20, 10]);
-        assert_ne!(v2.as_ptr(), initial_ptr);
+        assert_ne!(v2.as_ref().as_ptr(), initial_ptr);
         assert_eq!(v2.as_ref(), b"0123456789OFF=000010");
         assert_eq!(v1.as_ref(), b"0123456789AAAAAAAAAA");
 
@@ -479,50 +374,26 @@ mod tests {
             vec![b'X'; 40]
         });
         assert_eq!(big_offsets, vec![10]);
-        assert_eq!(v3.len(), 50);
-        assert_eq!(&v3[..10], b"0123456789");
-        assert_eq!(&v3[10..], &[b'X'; 40]);
-    }
-
-    #[test]
-    fn reserve_preserves_offset_even_if_old_view_drops_before_append() {
-        let base = b"BASE".to_vec();
-        let mut arena = AppendArena::with_tail_capacity(base.clone(), 32);
-
-        let v1 = arena.append(b"11111111");
-        let off = arena.reserve(8);
-        assert_eq!(off, base.len() + 8);
-
-        // Simulate a background thread dropping v1 between `reserve` and `append`.
-        drop(v1);
-
-        let v2 = arena.append(b"22222222");
-        // Must still land at `off`, never silently rewinding to `base_len`.
-        assert_eq!(v2.len(), off + 8);
-        assert_eq!(&v2[off..], b"22222222");
-
-        // Next `reserve` after v2 drops reclaims immediately.
-        drop(v2);
-        assert_eq!(arena.reserve(8), base.len());
+        assert_eq!(v3.as_ref().len(), 50);
+        assert_eq!(&v3.as_ref()[..10], b"0123456789");
+        assert_eq!(&v3.as_ref()[10..], &[b'X'; 40]);
     }
 
     #[test]
     fn empty_base_and_zero_tail_and_empty_append() {
         let mut arena = AppendArena::with_tail_capacity(Vec::new(), 0);
         let bv = arena.base_view();
-        assert!(bv.is_empty());
+        assert!(bv.as_ref().is_empty());
 
-        let v0 = arena.append(b"");
-        assert!(v0.is_empty());
+        let v0 = arena.append_with(bytes(b""));
+        assert!(v0.as_ref().is_empty());
 
-        let v1 = arena.append(b"hello");
+        let v1 = arena.append_with(bytes(b"hello"));
         assert_eq!(v1.as_ref(), b"hello");
 
-        let v1_clone = v1.clone();
-        drop(v1);
-        // `v1_clone` still pins the tail, so a second append allocates a new slab.
-        let v2 = arena.append(b"world");
-        assert_eq!(v1_clone.as_ref(), b"hello");
+        // `v1` still pins the tail, so a second append allocates a new slab.
+        let v2 = arena.append_with(bytes(b"world"));
+        assert_eq!(v1.as_ref(), b"hello");
         assert_eq!(v2.as_ref(), b"world");
     }
 
@@ -534,17 +405,16 @@ mod tests {
 
         let base: Vec<u8> = (0..64u8).collect();
         let mut arena = AppendArena::with_tail_capacity(base.clone(), 48);
-        let base_view = arena.base_view();
 
         let (tx, rx) = mpsc::channel::<(ArenaView, usize, u8)>();
 
         let reader_base = base.clone();
-        let reader_bv = base_view.clone();
+        let reader_bv = arena.base_view();
         let reader = thread::spawn(move || {
             for (view, expected_offset, marker) in rx {
-                assert_eq!(&view[..reader_base.len()], reader_base.as_slice());
+                assert_eq!(&view.as_ref()[..reader_base.len()], reader_base.as_slice());
                 assert_eq!(reader_bv.as_ref(), reader_base.as_slice());
-                let slice = view.as_slice();
+                let slice = view.as_ref();
                 assert_eq!(slice.len(), expected_offset + 16);
                 assert!(slice[expected_offset..].iter().all(|&b| b == marker));
                 // Hold the view briefly while the writer continues appending.
@@ -578,59 +448,11 @@ mod tests {
             reused_offset = off;
             vec![0xAB; 16]
         });
+        let final_view = final_view.as_ref();
         assert_eq!(reused_offset, base.len());
         assert_eq!(final_view.as_ptr(), ptr_before);
         assert_eq!(&final_view[..base.len()], base.as_slice());
         assert_eq!(&final_view[base.len()..], &[0xAB; 16]);
-    }
-
-    #[cfg(not(target_arch = "wasm32"))]
-    #[test]
-    fn concurrent_async_reclaim_across_multiple_readers() {
-        use std::thread;
-
-        let base: Vec<u8> = (0..32u8).collect();
-        let mut arena = AppendArena::with_tail_capacity(base.clone(), 128);
-        let initial_ptr = arena.base().as_ptr();
-
-        // Spawn two reader threads that read and drop clones of tail views
-        // without joining before the writer polls for in-place tail reuse.
-        let v1 = arena.append(b"AAAAAAAAAAAAAAAA");
-        let v2 = arena.append(b"BBBBBBBBBBBBBBBB");
-        let v1_clone = v1.clone();
-
-        let t1 = thread::spawn(move || {
-            assert_eq!(&v1[32..], b"AAAAAAAAAAAAAAAA");
-            thread::yield_now();
-            assert_eq!(&v1[32..], b"AAAAAAAAAAAAAAAA");
-            drop(v1);
-        });
-        let t2 = thread::spawn(move || {
-            assert_eq!(&v1_clone[32..], b"AAAAAAAAAAAAAAAA");
-            assert_eq!(&v2[48..], b"BBBBBBBBBBBBBBBB");
-            thread::yield_now();
-            drop(v1_clone);
-            drop(v2);
-        });
-
-        // Poll until both threads have dropped all tail views and the writer
-        // observes `tail_views == 0` via `Acquire` and reuses from `base_len`.
-        let mut reclaimed = false;
-        for _ in 0..10_000 {
-            if arena.reserve(16) == base.len() {
-                let fresh = arena.append(b"CCCCCCCCCCCCCCCC");
-                assert_eq!(fresh.as_ptr(), initial_ptr);
-                assert_eq!(&fresh[..32], base.as_slice());
-                assert_eq!(&fresh[32..], b"CCCCCCCCCCCCCCCC");
-                reclaimed = true;
-                break;
-            }
-            thread::yield_now();
-        }
-
-        t1.join().unwrap();
-        t2.join().unwrap();
-        assert!(reclaimed, "writer should reclaim tail after readers drop");
     }
 
     #[test]

@@ -1,4 +1,5 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
+use crate::arena::AppendArena;
 use crate::{
     Annotation, DecryptionError, Document, Edit, EditError, Kind, LoadPdfError, ObjectIdentifier,
     Snapshot, TextLine,
@@ -49,7 +50,13 @@ unsafe extern "C" fn feuillet_open_with_password(
         };
         // SAFETY: as above, for the PDF data.
         let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-        match Document::new_with_password(data.to_vec(), password) {
+        // Room for the layer's update up front, so the document keeps this copy.
+        let Some(capacity) = length.checked_add(AppendArena::TAIL_CAPACITY) else {
+            return FeuilletOpenResult::default();
+        };
+        let mut copy = Vec::with_capacity(capacity);
+        copy.extend_from_slice(data);
+        match Document::new_with_password(copy, password) {
             Ok(doc) => FeuilletOpenResult {
                 document: Box::into_raw(Box::new(doc)),
                 password_required: false,
@@ -454,6 +461,30 @@ struct FeuilletRemoval {
     generation: u16,
 }
 
+/// The edits that put each annotation, then remove each listed object.
+///
+/// # Safety
+/// Both arrays, and each annotation's buffers, must satisfy [`borrowed`].
+unsafe fn edits(
+    put: *const FeuilletAnnotation,
+    put_count: usize,
+    remove: *const FeuilletRemoval,
+    remove_count: usize,
+) -> Option<Vec<Edit>> {
+    // SAFETY: the caller's contract.
+    let (put, remove) = unsafe { (borrowed(put, put_count)?, borrowed(remove, remove_count)?) };
+    let mut edits = Vec::with_capacity(put.len() + remove.len());
+    for c in put {
+        // SAFETY: as above, for each annotation's buffers.
+        edits.push(unsafe { from_c(c) }?);
+    }
+    edits.extend(remove.iter().map(|r| Edit::Remove {
+        page: r.page,
+        object: ObjectIdentifier::new(r.object, r.generation.into()),
+    }));
+    Some(edits)
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn feuillet_set_layer(
     doc: Option<&mut Document>,
@@ -465,16 +496,7 @@ unsafe extern "C" fn feuillet_set_layer(
     catch_unwind(AssertUnwindSafe(|| {
         let doc = doc?;
         // SAFETY: the caller supplies readable arrays for the duration of this call.
-        let (put, remove) = unsafe { (borrowed(put, put_count)?, borrowed(remove, remove_count)?) };
-        let mut edits = Vec::with_capacity(put.len() + remove.len());
-        for c in put {
-            // SAFETY: as above, for each annotation's buffers.
-            edits.push(unsafe { from_c(c) }?);
-        }
-        edits.extend(remove.iter().map(|r| Edit::Remove {
-            page: r.page,
-            object: ObjectIdentifier::new(r.object, r.generation.into()),
-        }));
+        let edits = unsafe { edits(put, put_count, remove, remove_count) }?;
         doc.set_layer(&edits).ok()
     }))
     .ok()
@@ -498,9 +520,19 @@ impl Default for FeuilletBytes {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn feuillet_save(doc: Option<&Document>, modified: i64) -> FeuilletBytes {
+unsafe extern "C" fn feuillet_save(
+    doc: Option<&Document>,
+    put: *const FeuilletAnnotation,
+    put_count: usize,
+    remove: *const FeuilletRemoval,
+    remove_count: usize,
+    modified: i64,
+) -> FeuilletBytes {
     catch_unwind(AssertUnwindSafe(|| {
-        let bytes = doc?.save(modified).ok()?.into_boxed_slice();
+        let doc = doc?;
+        // SAFETY: the caller supplies readable arrays for the duration of this call.
+        let edits = unsafe { edits(put, put_count, remove, remove_count) }?;
+        let bytes = doc.save(&edits, modified).ok()?.into_boxed_slice();
         let length = bytes.len();
         Some(FeuilletBytes {
             bytes: Box::into_raw(bytes).cast(),

@@ -84,7 +84,7 @@ fn put_annotations_and_read_them_back() {
     let mut doc = document();
     let red = ink([1., 0., 0.], Point::new(20., 150.), Point::new(80., 150.));
     let turned = ink([1., 0., 0.], Point::new(10., 20.), Point::new(60., 120.));
-    doc.set_layer(&[
+    let edits = [
         Edit::Add {
             page: 0,
             annotation: highlight(),
@@ -97,8 +97,8 @@ fn put_annotations_and_read_them_back() {
             page: 1,
             annotation: turned.clone(),
         },
-    ])
-    .unwrap();
+    ];
+    doc.set_layer(&edits).unwrap();
 
     let page = pixels(&doc, 0);
     assert_eq!(at(&page, 200, (50, 30)), [255, 255, 102, 255]);
@@ -108,7 +108,11 @@ fn put_annotations_and_read_them_back() {
     // The layer is drawn, not listed: the listing is the opened file's.
     assert_eq!(doc.annotations(0).len(), 1);
 
-    let saved = doc.save(1_700_000_000).unwrap();
+    // Saving takes its own edits and leaves the displayed layer alone.
+    let shown = pixels(&doc, 0);
+    assert_eq!(doc.save(&[], 0).unwrap(), bytes());
+    assert_eq!(pixels(&doc, 0), shown);
+    let saved = doc.save(&edits, 1_700_000_000).unwrap();
     assert!(saved.starts_with(&bytes()));
     let modified = b"/M (D:20231114221320Z)";
     assert!(saved.windows(modified.len()).any(|w| w == modified));
@@ -133,37 +137,41 @@ fn put_annotations_and_read_them_back() {
 fn replace_and_remove_file_annotations() {
     let mut doc = document();
     let green = ink([0., 1., 0.], Point::new(20., 150.), Point::new(80., 150.));
-    doc.set_layer(&[Edit::Replace {
+    let replace = [Edit::Replace {
         page: 0,
         object: FILE_INK,
         annotation: green,
-    }])
-    .unwrap();
+    }];
+    doc.set_layer(&replace).unwrap();
     let page = pixels(&doc, 0);
     assert_eq!(at(&page, 200, (125, 75)), [255; 4]);
     assert_eq!(at(&page, 200, (50, 150)), [0, 255, 0, 255]);
-    let reopened = Document::new(doc.save(0).unwrap()).unwrap();
+    let reopened = Document::new(doc.save(&replace, 0).unwrap()).unwrap();
     let found = reopened.annotations(0);
     assert_eq!(found.len(), 1);
     assert_eq!(found[0].object, FILE_INK);
     assert_eq!(found[0].annotation.color, [0., 1., 0.]);
 
-    doc.set_layer(&[Edit::Remove {
+    let remove = [Edit::Remove {
         page: 0,
         object: FILE_INK,
-    }])
-    .unwrap();
+    }];
+    doc.set_layer(&remove).unwrap();
     assert!(pixels(&doc, 0).iter().all(|&v| v == 255));
-    let reopened = Document::new(doc.save(0).unwrap()).unwrap();
+    let reopened = Document::new(doc.save(&remove, 0).unwrap()).unwrap();
     assert!(reopened.annotations(0).is_empty());
 
     // An edit that doesn't apply keeps the previous layer.
-    let missing = Edit::Remove {
+    let missing = [Edit::Remove {
         page: 0,
         object: ObjectIdentifier::new(6, 0),
-    };
+    }];
     assert!(matches!(
-        doc.set_layer(&[missing]),
+        doc.set_layer(&missing),
+        Err(EditError::NotOnPage { .. })
+    ));
+    assert!(matches!(
+        doc.save(&missing, 0),
         Err(EditError::NotOnPage { .. })
     ));
     assert!(pixels(&doc, 0).iter().all(|&v| v == 255));

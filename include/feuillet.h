@@ -96,19 +96,25 @@ typedef void (*FeuilletAnnotationVisitor)(void *context,
     const FeuilletAnnotation *annotation, bool has_appearance);
 size_t feuillet_annotations(const FeuilletDocument *document, size_t page,
     void *context, FeuilletAnnotationVisitor visit);
-// Replaces the layer: puts each annotation (new, or over its object), then
-// removes each listed object. Empty arrays show the opened PDF again. Arrays
-// are borrowed for this call. Returns false and keeps the previous layer if
-// the file can't be edited or an edit doesn't apply.
+// Replaces the displayed layer: puts each annotation (new, or over its
+// object), then removes each listed object. Empty arrays show the opened PDF
+// again. Arrays are borrowed for this call. The displayed layer is never
+// saved, so it can show what the host won't save, such as a stroke still being
+// drawn. Returns false and keeps the previous layer if the file can't be
+// edited or an edit doesn't apply.
 typedef struct { size_t page; uint32_t object; uint16_t generation; } FeuilletRemoval;
 bool feuillet_set_layer(FeuilletDocument *document,
     const FeuilletAnnotation *put, size_t put_count,
     const FeuilletRemoval *remove, size_t remove_count);
 // The file to save: the opened bytes followed by one incremental update with
-// the layer, each written annotation dated modified (Unix seconds). Returns
-// {NULL,0} on failure. Free the bytes once with feuillet_free_bytes.
+// these edits, given as for feuillet_set_layer, each written annotation dated
+// modified (Unix seconds). Empty arrays give the opened bytes. The displayed
+// layer is neither read nor changed. Returns {NULL,0} on failure. Free the
+// bytes once with feuillet_free_bytes.
 typedef struct { uint8_t *bytes; size_t length; } FeuilletBytes;
-FeuilletBytes feuillet_save(const FeuilletDocument *document, int64_t modified);
+FeuilletBytes feuillet_save(const FeuilletDocument *document,
+    const FeuilletAnnotation *put, size_t put_count,
+    const FeuilletRemoval *remove, size_t remove_count, int64_t modified);
 void feuillet_free_bytes(FeuilletBytes bytes);
 // Whether feuillet_set_layer can apply edits. A null handle returns 0.
 typedef enum { FEUILLET_EDITABLE = 1, FEUILLET_ENCRYPTED, FEUILLET_DAMAGED } FeuilletEditStatus;

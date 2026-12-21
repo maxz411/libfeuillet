@@ -17,7 +17,9 @@ pub struct Viewport<T> {
     pub(crate) backend: T,
     pub(crate) coverage: Coverage,
     pub(crate) document: Document,
-    drawings: Pages,
+    /// Started on first use, so it can be dropped before the document's layer
+    /// is replaced: its worker holds the PDF shown.
+    drawings: Option<Pages>,
     pages: Vec<Rect>,
     extent: Size,
     pub(crate) size: (u32, u32),
@@ -29,12 +31,11 @@ pub struct Viewport<T> {
 impl<T> Viewport<T> {
     pub(crate) fn with_backend(document: Document, backend: T) -> Self {
         let (pages, extent) = column(&document);
-        let drawings = Pages::new(document.pdf.clone());
         Self {
             backend,
             coverage: Coverage::default(),
             document,
-            drawings,
+            drawings: None,
             pages,
             extent,
             size: (1, 1),
@@ -55,17 +56,18 @@ impl<T> Viewport<T> {
     /// Replaces the document's layer as [`Document::set_layer`] does and drops
     /// the drawings made without it.
     pub(crate) fn relayer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
-        self.document.set_layer(edits)?;
-        self.drawings = Pages::new(self.document.pdf.clone());
+        // Release the shown PDF first so the document can reuse its arena tail.
+        // The worker lets go of it once it sees the channel close.
+        self.drawings = None;
         self.coverage = Coverage::default();
         self.shown = None;
-        Ok(())
+        self.document.set_layer(edits)
     }
 
     /// Shows another document from its first page, at the same zoom.
     pub(crate) fn replace(&mut self, document: Document) {
         (self.pages, self.extent) = column(&document);
-        self.drawings = Pages::new(document.pdf.clone());
+        self.drawings = None;
         self.document = document;
         self.shown = None;
         self.scroll = Vec2::ZERO;
@@ -171,7 +173,10 @@ impl<T> Viewport<T> {
             zoom: self.zoom,
             visible: visible.map(|i| (i, self.place(&self.pages[i]))).collect(),
         };
-        self.coverage = self.drawings.prepare(
+        let drawings = self
+            .drawings
+            .get_or_insert_with(|| Pages::new(self.document.pdf.clone()));
+        self.coverage = drawings.prepare(
             &self.document.pdf,
             request,
             std::mem::take(&mut self.coverage),

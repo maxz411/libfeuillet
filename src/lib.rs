@@ -33,7 +33,6 @@ mod web;
 #[cfg(target_arch = "wasm32")]
 mod web_cpu;
 
-pub use arena::{AppendArena, ArenaView};
 pub use cpu::{Cpu, CpuViewer, Snapshot};
 pub use document::Document;
 pub use hayro_edit::{Annotation, Edit, Error as EditError, Found, Kind, flags};
