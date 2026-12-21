@@ -739,8 +739,7 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bedb47ffdb2c83fcd15defb207cec51560fdc3bb00a69b971d367bb0756a4c5"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -755,24 +754,30 @@ dependencies = [
 [[package]]
 name = "hayro-ccitt"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 
 [[package]]
 name = "hayro-cmap"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "brotli",
  "hayro-postscript",
 ]
 
 [[package]]
+name = "hayro-edit"
+version = "0.1.0"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
+dependencies = [
+ "hayro-syntax",
+ "kurbo",
+]
+
+[[package]]
 name = "hayro-font"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7280853684e279fa21a972f6d7da39df7a4833a055c27fa5af95412b721a6c08"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -787,8 +792,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -805,8 +809,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -815,8 +818,7 @@ dependencies = [
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "fearless_simd",
 ]
@@ -824,14 +826,12 @@ dependencies = [
 [[package]]
 name = "hayro-postscript"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
+source = "git+https://github.com/maxz411/hayro?rev=e19480b7cdf9c45471f90737f95e614c5316612d#e19480b7cdf9c45471f90737f95e614c5316612d"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
@@ -980,6 +980,7 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "hayro",
+ "hayro-edit",
  "hayro-interpret",
  "png",
  "pollster",

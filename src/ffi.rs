@@ -1,9 +1,11 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
 use crate::{
-    DecryptionError, Document, LoadPdfError, Snapshot, TextLine,
-    kurbo::{Rect, Size},
+    Annotation, DecryptionError, Document, Edit, EditError, Kind, LoadPdfError, ObjectIdentifier,
+    Snapshot, TextLine,
+    kurbo::{Point, Rect, Size},
 };
 use std::{
+    ffi::c_int,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
 };
@@ -82,7 +84,7 @@ extern "C" fn feuillet_source(doc: Option<&Document>) -> FeuilletSource {
         return FeuilletSource::default();
     };
     // The PDF owns this immutable allocation for the document's lifetime.
-    let source = doc.pdf.data().as_ref();
+    let source = doc.source();
     FeuilletSource {
         bytes: source.as_ptr(),
         length: source.len(),
@@ -278,4 +280,259 @@ fn visit_lines(
     .ok()
     .flatten()
     .unwrap_or_default()
+}
+
+#[repr(C)]
+struct FeuilletPoint {
+    x: f64,
+    y: f64,
+}
+
+#[repr(C)]
+struct FeuilletAnnotation {
+    page: usize,
+    kind: c_int,
+    object: u32,
+    generation: u16,
+    color: u32,
+    flags: u32,
+    width: f64,
+    note_left: f64,
+    note_top: f64,
+    note_right: f64,
+    note_bottom: f64,
+    points: *const FeuilletPoint,
+    point_count: usize,
+    stroke_lengths: *const usize,
+    stroke_count: usize,
+    contents: *const u8,
+    contents_length: usize,
+    name: *const u8,
+    name_length: usize,
+}
+
+const KINDS: [Kind; 5] = [
+    Kind::Highlight,
+    Kind::Underline,
+    Kind::StrikeOut,
+    Kind::Ink,
+    Kind::Text,
+];
+
+type AnnotationVisitor = extern "C" fn(*mut std::ffi::c_void, *const FeuilletAnnotation, bool);
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_annotations(
+    doc: Option<&Document>,
+    page: usize,
+    context: *mut std::ffi::c_void,
+    visit: Option<AnnotationVisitor>,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(doc), Some(visit)) = (doc, visit) else {
+            return 0;
+        };
+        let found = doc.annotations(page);
+        for f in &found {
+            let a = &f.annotation;
+            let points: Vec<FeuilletPoint> = a
+                .quads
+                .iter()
+                .flatten()
+                .chain(a.ink.iter().flatten())
+                .map(|p| FeuilletPoint { x: p.x, y: p.y })
+                .collect();
+            let strokes: Vec<usize> = a.ink.iter().map(Vec::len).collect();
+            let name = a.name.as_deref().unwrap_or("");
+            let [r, g, b] = a.color.map(|v| (v.clamp(0.0, 1.0) * 255.0).round() as u32);
+            let c = FeuilletAnnotation {
+                page,
+                kind: KINDS.iter().position(|k| *k == a.kind).unwrap_or(0) as c_int,
+                object: f.object.obj_number,
+                generation: f.object.gen_number as u16,
+                color: r << 16 | g << 8 | b,
+                flags: a.flags,
+                width: f64::from(a.width),
+                note_left: a.rect.x0,
+                note_top: a.rect.y0,
+                note_right: a.rect.x1,
+                note_bottom: a.rect.y1,
+                points: points.as_ptr(),
+                point_count: points.len(),
+                stroke_lengths: strokes.as_ptr(),
+                stroke_count: strokes.len(),
+                contents: a.contents.as_ptr(),
+                contents_length: a.contents.len(),
+                name: name.as_ptr(),
+                name_length: name.len(),
+            };
+            visit(context, &c, f.has_appearance);
+        }
+        found.len()
+    }))
+    .unwrap_or(0)
+}
+
+/// A borrowed C array, empty when `length` is zero.
+///
+/// # Safety
+/// A non-null `items` must point to `length` readable values for `'a`.
+unsafe fn borrowed<'a, T>(items: *const T, length: usize) -> Option<&'a [T]> {
+    if length == 0 {
+        return Some(&[]);
+    }
+    if items.is_null() || length > isize::MAX as usize / size_of::<T>().max(1) {
+        return None;
+    }
+    // SAFETY: the caller's contract above.
+    Some(unsafe { std::slice::from_raw_parts(items, length) })
+}
+
+/// # Safety
+/// Each buffer in `c` must satisfy [`borrowed`].
+unsafe fn from_c(c: &FeuilletAnnotation) -> Option<Edit> {
+    let kind = *KINDS.get(usize::try_from(c.kind).ok()?)?;
+    // SAFETY: the caller's contract.
+    let (points, strokes, contents, name) = unsafe {
+        (
+            borrowed(c.points, c.point_count)?,
+            borrowed(c.stroke_lengths, c.stroke_count)?,
+            borrowed(c.contents, c.contents_length)?,
+            borrowed(c.name, c.name_length)?,
+        )
+    };
+    let points: Vec<Point> = points.iter().map(|p| Point::new(p.x, p.y)).collect();
+    let mut annotation = Annotation {
+        flags: c.flags,
+        width: c.width as f32,
+        rect: Rect::new(c.note_left, c.note_top, c.note_right, c.note_bottom),
+        contents: std::str::from_utf8(contents).ok()?.to_owned(),
+        name: (!name.is_empty())
+            .then(|| std::str::from_utf8(name).map(str::to_owned))
+            .transpose()
+            .ok()?,
+        ..Annotation::new(
+            kind,
+            [16, 8, 0].map(|shift| ((c.color >> shift) & 0xff) as f32 / 255.0),
+        )
+    };
+    if kind.is_markup() {
+        let (quads, rest) = points.as_chunks::<4>();
+        if !rest.is_empty() {
+            return None;
+        }
+        annotation.quads = quads.to_vec();
+    } else if kind == Kind::Ink {
+        if strokes.iter().try_fold(0usize, |n, s| n.checked_add(*s)) != Some(points.len()) {
+            return None;
+        }
+        let mut rest = points.as_slice();
+        for &n in strokes {
+            let (stroke, next) = rest.split_at(n);
+            annotation.ink.push(stroke.to_vec());
+            rest = next;
+        }
+    }
+    Some(if c.object == 0 {
+        Edit::Add {
+            page: c.page,
+            annotation,
+        }
+    } else {
+        Edit::Replace {
+            page: c.page,
+            object: ObjectIdentifier::new(c.object, c.generation.into()),
+            annotation,
+        }
+    })
+}
+
+#[repr(C)]
+struct FeuilletRemoval {
+    page: usize,
+    object: u32,
+    generation: u16,
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_set_layer(
+    doc: Option<&mut Document>,
+    put: *const FeuilletAnnotation,
+    put_count: usize,
+    remove: *const FeuilletRemoval,
+    remove_count: usize,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let doc = doc?;
+        // SAFETY: the caller supplies readable arrays for the duration of this call.
+        let (put, remove) = unsafe { (borrowed(put, put_count)?, borrowed(remove, remove_count)?) };
+        let mut edits = Vec::with_capacity(put.len() + remove.len());
+        for c in put {
+            // SAFETY: as above, for each annotation's buffers.
+            edits.push(unsafe { from_c(c) }?);
+        }
+        edits.extend(remove.iter().map(|r| Edit::Remove {
+            page: r.page,
+            object: ObjectIdentifier::new(r.object, r.generation.into()),
+        }));
+        doc.set_layer(&edits).ok()
+    }))
+    .ok()
+    .flatten()
+    .is_some()
+}
+
+#[repr(C)]
+struct FeuilletBytes {
+    bytes: *mut u8,
+    length: usize,
+}
+
+impl Default for FeuilletBytes {
+    fn default() -> Self {
+        Self {
+            bytes: null_mut(),
+            length: 0,
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_save(doc: Option<&Document>, modified: i64) -> FeuilletBytes {
+    catch_unwind(AssertUnwindSafe(|| {
+        let bytes = doc?.save(modified).ok()?.into_boxed_slice();
+        let length = bytes.len();
+        Some(FeuilletBytes {
+            bytes: Box::into_raw(bytes).cast(),
+            length,
+        })
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_free_bytes(bytes: FeuilletBytes) {
+    if !bytes.bytes.is_null() {
+        // SAFETY: feuillet_save allocated this boxed slice.
+        drop(unsafe {
+            Box::from_raw(std::ptr::slice_from_raw_parts_mut(
+                bytes.bytes,
+                bytes.length,
+            ))
+        });
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_edit_status(doc: Option<&Document>) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| match doc?.edit_error() {
+        None => Some(1),
+        Some(EditError::Encrypted) => Some(2),
+        Some(_) => Some(3),
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
 }

@@ -15,8 +15,10 @@ name = "feuillet"
 crate-type = ["cdylib", "rlib"]
 
 [dependencies]
-hayro-interpret = "0.10.0"
-hayro = "0.10.0"
+# Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
+hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "e19480b7cdf9c45471f90737f95e614c5316612d" }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "e19480b7cdf9c45471f90737f95e614c5316612d" }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "e19480b7cdf9c45471f90737f95e614c5316612d" }
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 thiserror = "2"

@@ -8,6 +8,10 @@ Use `Document::new_with_password(bytes, password)` in Rust or `feuillet_open_wit
 
 Native hosts can read the original PDF from `feuillet_source` without keeping another copy or reopening a changing file. The read-only bytes belong to the document and remain valid until `feuillet_close`.
 
+## Annotation layer
+
+Highlights, underlines, strike-outs, ink and notes are edited in a layer over the opened PDF, whose bytes never change. `Document::set_layer(&edits)` replaces the layer with a list of additions, replacements and removals, in displayed page points from the top left, and the viewers' `set_layer` also redraws. Pages render from the PDF with the layer applied, so what is drawn is what `Document::save(unix_time)` writes: the opened bytes followed by one incremental update. `Document::annotations(page)` lists the opened file's annotations, and `Document::edit_error()` says why an encrypted or damaged file can't be edited. The C equivalents are `feuillet_set_layer`, `feuillet_save`, `feuillet_annotations` and `feuillet_edit_status`.
+
 ## JavaScript and TypeScript
 
 [Build and use the web module](web/README.md) for WebGPU, Canvas 2D and workers. The generated ES module, Wasm file and type declarations live together in `web/pkg`.

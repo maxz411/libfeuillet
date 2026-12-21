@@ -25,6 +25,12 @@ impl CpuViewer {
         self.replace(document);
     }
 
+    /// Replaces the document's layer as [`Document::set_layer`] does, so the
+    /// next render shows the edits.
+    pub fn set_layer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
+        self.relayer(edits)
+    }
+
     /// Returns tightly packed, opaque RGBA8 rows, from the top left.
     pub fn render(&mut self) -> Result<&[u8], crate::RenderError> {
         if !self.is_final() {

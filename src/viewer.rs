@@ -47,6 +47,21 @@ impl<T> Viewport<T> {
         self.pages.len()
     }
 
+    /// The document shown, with its layer.
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    /// Replaces the document's layer as [`Document::set_layer`] does and drops
+    /// the drawings made without it.
+    pub(crate) fn relayer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
+        self.document.set_layer(edits)?;
+        self.drawings = Pages::new(self.document.pdf.clone());
+        self.coverage = Coverage::default();
+        self.shown = None;
+        Ok(())
+    }
+
     /// Shows another document from its first page, at the same zoom.
     pub(crate) fn replace(&mut self, document: Document) {
         (self.pages, self.extent) = column(&document);
@@ -249,6 +264,14 @@ impl Viewer {
         self.coverage = Coverage::default();
         self.replace(document);
     }
+    /// Replaces the document's layer as [`Document::set_layer`] does, so the
+    /// next render shows the edits.
+    pub fn set_layer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
+        self.relayer(edits)?;
+        self.backend.complex.clear();
+        Ok(())
+    }
+
     /// Draw every visible page at the requested zoom, returning a sampleable RGBA8 texture.
     pub fn render(
         &mut self,
