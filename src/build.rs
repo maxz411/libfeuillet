@@ -7,13 +7,17 @@ use rustc_hash::FxHashMap;
 use std::sync::Arc;
 
 use crate::device::{color, fill_rule};
-use hayro_interpret::font::{Glyph, GlyphRun, OutlineGlyph};
+use crate::fonts::{Faces, FontGlyph};
+use crate::laid::{Laid, glyph_transform};
+use feuillet_page::{DisplayList, Op as ListOp, PathPaint};
+use hayro_interpret::font::{Glyph, GlyphRun, HintingCache, OutlineGlyph};
 use hayro_interpret::hayro_cmap::WritingMode;
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{
-    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, Image, ImageDrawProps,
-    InterpreterCache, InterpreterSettings, Paint, RenderContent, SoftMask, interpret_page,
+    BlendMode, ClipPath, Context, Device, DrawMode, DrawProps, FillRule, Image, ImageDrawProps,
+    InterpreterCache, InterpreterSettings, Paint, RenderContent, SoftMask, StrokeProps,
+    interpret_page,
 };
 use vello::kurbo::{Affine, BezPath, Rect, Shape};
 use vello::peniko::{Color, Fill};
@@ -39,13 +43,42 @@ pub(crate) struct Path {
     pub transform: Affine,
     pub color: Color,
     pub mode: DrawMode,
+    /// From a display list: a stroke is never thinner than
+    /// [`MIN_PATH_STROKE`](crate::device::MIN_PATH_STROKE), as the full
+    /// renderer draws it ([`crate::device::listed_stroke`]).
+    pub listed: bool,
+}
+
+/// A glyph outline on a page: a PDF font's, or a display list's font.
+#[derive(Clone)]
+pub(crate) enum PageGlyph {
+    Pdf(OutlineGlyph),
+    Font(FontGlyph),
+}
+
+impl PageGlyph {
+    /// The outline for 1000 units per em, y up.
+    pub(crate) fn outline(&self) -> BezPath {
+        match self {
+            Self::Pdf(glyph) => glyph.outline(),
+            Self::Font(glyph) => glyph.outline(),
+        }
+    }
+
+    /// The outline hinted at `ppem`, or `None` if its font can't be hinted.
+    pub(crate) fn hinted_outline(&self, ppem: f32, hinting: &HintingCache) -> Option<BezPath> {
+        match self {
+            Self::Pdf(glyph) => glyph.hinted_outline(ppem, hinting),
+            Self::Font(glyph) => glyph.hinted_outline(ppem),
+        }
+    }
 }
 
 /// Pages needing compositing other than solid source-over go through the full PDF renderer.
 #[derive(Default)]
 pub(crate) struct Page {
     pub ops: Vec<Op>,
-    pub glyphs: Vec<OutlineGlyph>,
+    pub glyphs: Vec<PageGlyph>,
     pub glyph_keys: Vec<u128>,
     ids: FxHashMap<u128, usize>,
     complex: bool,
@@ -83,6 +116,90 @@ impl Page {
 
     fn read<'a>(pdf: &'a Pdf, index: usize, cache: &InterpreterCache<'a>) -> Drawing {
         Self::read_content(pdf, index, cache, RenderContent::all())
+    }
+
+    /// A display list's page: simple unless it draws an image, which only the
+    /// full renderer composites, or a stroke whose two ends are capped
+    /// differently, which the simple one draws with one cap.
+    pub(crate) fn from_list(list: &DisplayList, faces: &Faces) -> Drawing {
+        if list.ops.iter().any(|op| match op {
+            ListOp::Image(_) => true,
+            ListOp::Path(path) => matches!(
+                &path.paint,
+                PathPaint::Stroke(stroke) if stroke.start_cap != stroke.end_cap
+            ),
+            _ => false,
+        }) {
+            return Drawing::Full;
+        }
+        let mut page = Self::default();
+        for op in &list.ops {
+            match op {
+                ListOp::Glyphs(run) => {
+                    let Some(face) = faces.face(&run.font, &run.coords) else {
+                        continue;
+                    };
+                    let rgba = u32::from_le_bytes(run.color.to_rgba8().to_u8_array());
+                    for glyph in &run.glyphs {
+                        let glyph_font = face.glyph(glyph.id);
+                        let key = glyph_font.key();
+                        let index = *page.ids.entry(key).or_insert_with(|| {
+                            page.glyphs.push(PageGlyph::Font(glyph_font));
+                            page.glyph_keys.push(key);
+                            page.glyphs.len() - 1
+                        });
+                        page.ops.push(Op::Glyph {
+                            index,
+                            transform: glyph_transform(run, glyph),
+                            color: run.color,
+                            rgba,
+                            horizontal: true,
+                        });
+                    }
+                }
+                ListOp::Rect { rect, color } => page.ops.push(Op::Path(Box::new(Path {
+                    path: rect.to_path(0.1),
+                    bbox: *rect,
+                    rect: Some(*rect),
+                    transform: Affine::IDENTITY,
+                    color: *color,
+                    mode: DrawMode::Fill(FillRule::NonZero),
+                    listed: true,
+                }))),
+                ListOp::Path(path) => {
+                    let mode = match &path.paint {
+                        PathPaint::Fill(Fill::NonZero) => DrawMode::Fill(FillRule::NonZero),
+                        PathPaint::Fill(Fill::EvenOdd) => DrawMode::Fill(FillRule::EvenOdd),
+                        PathPaint::Stroke(stroke) => DrawMode::Stroke(StrokeProps {
+                            line_width: stroke.width as f32,
+                            line_cap: stroke.start_cap,
+                            line_join: stroke.join,
+                            miter_limit: stroke.miter_limit as f32,
+                            dash_array: stroke.dash_pattern.iter().map(|&d| d as f32).collect(),
+                            dash_offset: stroke.dash_offset as f32,
+                        }),
+                    };
+                    let rect = match path.paint {
+                        PathPaint::Fill(_) => crate::device::rectangle(&path.path),
+                        PathPaint::Stroke(_) => None,
+                    };
+                    page.ops.push(Op::Path(Box::new(Path {
+                        bbox: rect.unwrap_or_else(|| path.path.bounding_box()),
+                        rect,
+                        path: path.path.clone(),
+                        transform: path.transform,
+                        color: path.color,
+                        mode,
+                        listed: true,
+                    })));
+                }
+                ListOp::PushClip(rect) => page.ops.push(Op::Rect(*rect)),
+                ListOp::PopClip => page.ops.push(Op::Pop),
+                ListOp::Image(_) => unreachable!("pages with images are drawn in full"),
+            }
+        }
+        page.ids = FxHashMap::default();
+        Drawing::Simple(Box::new((page, Rasterizer::default())))
     }
 
     fn mark_complex(&mut self) {
@@ -125,6 +242,7 @@ impl<'a> Device<'a> for Page {
                 transform: props.transform,
                 color,
                 mode: mode.clone(),
+                listed: false,
             })));
         }
     }
@@ -149,7 +267,7 @@ impl<'a> Device<'a> for Page {
                 Glyph::Outline(g) => {
                     let gkey = g.identifier().glyph_key();
                     let index = *self.ids.entry(gkey).or_insert_with(|| {
-                        self.glyphs.push(g.clone());
+                        self.glyphs.push(PageGlyph::Pdf(g.clone()));
                         self.glyph_keys.push(gkey);
                         self.glyphs.len() - 1
                     });
@@ -232,10 +350,8 @@ struct Cache {
 
 impl Cache {
     #[cfg(not(target_arch = "wasm32"))]
-    fn page<'a>(&mut self, pdf: &'a Pdf, cache: &InterpreterCache<'a>, i: usize) -> &mut Drawing {
-        self.pages
-            .entry(i)
-            .or_insert_with(|| Page::read(pdf, i, cache))
+    fn page(&mut self, i: usize, read: impl FnOnce(usize) -> Drawing) -> &mut Drawing {
+        self.pages.entry(i).or_insert_with(|| read(i))
     }
 
     fn evict_distant(&mut self, request: &Request) {
@@ -250,21 +366,16 @@ impl Cache {
         }
     }
 
-    fn prepare<'a>(
+    fn prepare(
         &mut self,
-        pdf: &'a Pdf,
-        cache: &InterpreterCache<'a>,
+        mut read: impl FnMut(usize) -> Drawing,
         request: &Request,
         mut coverage: Coverage,
     ) -> Coverage {
         coverage.reset(request);
         self.evict_distant(request);
         for &(i, paper) in &request.visible {
-            match self
-                .pages
-                .entry(i)
-                .or_insert_with(|| Page::read(pdf, i, cache))
-            {
+            match self.pages.entry(i).or_insert_with(|| read(i)) {
                 Drawing::Simple(pair) => pair.1.page(
                     &mut coverage,
                     &pair.0,
@@ -276,6 +387,58 @@ impl Cache {
             }
         }
         coverage
+    }
+}
+
+/// What a viewer's pages come from.
+pub(crate) enum Origin {
+    Pdf(Arc<Pdf>),
+    Laid(Arc<Laid>),
+}
+
+/// What the worker reads pages from.
+enum Holder {
+    Pdf(OwnedWorkerPdf),
+    Laid(Arc<Laid>),
+}
+
+impl Holder {
+    fn new(origin: Origin) -> Self {
+        match origin {
+            Origin::Pdf(pdf) => Self::Pdf(OwnedWorkerPdf::new(pdf)),
+            Origin::Laid(laid) => Self::Laid(laid),
+        }
+    }
+
+    fn prepare(&self, cache: &mut Cache, request: &Request, coverage: Coverage) -> Coverage {
+        match self {
+            Self::Pdf(owned) => owned.with(|pdf, interpreter| {
+                cache.prepare(|i| Page::read(pdf, i, interpreter), request, coverage)
+            }),
+            Self::Laid(laid) => cache.prepare(|i| laid.read(i), request, coverage),
+        }
+    }
+
+    #[cfg(not(target_arch = "wasm32"))]
+    fn page_count(&self) -> usize {
+        match self {
+            Self::Pdf(owned) => owned.pdf.pages().len(),
+            Self::Laid(laid) => laid.source.page_count(),
+        }
+    }
+
+    /// Reads a page into the cache, returning whether it is simple.
+    #[cfg(not(target_arch = "wasm32"))]
+    fn read(&self, cache: &mut Cache, i: usize) -> bool {
+        match self {
+            Self::Pdf(owned) => owned.with(|pdf, interpreter| {
+                matches!(
+                    cache.page(i, |i| Page::read(pdf, i, interpreter)),
+                    Drawing::Simple(_)
+                )
+            }),
+            Self::Laid(laid) => matches!(cache.page(i, |i| laid.read(i)), Drawing::Simple(_)),
+        }
     }
 }
 
@@ -321,17 +484,17 @@ pub(crate) struct Pages {
 
 #[cfg(not(target_arch = "wasm32"))]
 impl Pages {
-    pub fn new(pdf: Arc<Pdf>) -> Self {
+    pub fn new(origin: Origin) -> Self {
         let (jobs, todo) = std::sync::mpsc::sync_channel::<WorkerCommand>(1);
         let (done, result) = std::sync::mpsc::channel();
         std::thread::spawn(move || {
             let mut cache = Cache::default();
-            let mut pdf_holder: Option<OwnedWorkerPdf> = Some(OwnedWorkerPdf::new(pdf));
+            let mut holder: Option<Holder> = Some(Holder::new(origin));
             let mut next = todo.recv();
             'jobs: while let Ok(cmd) = next {
                 match cmd {
                     WorkerCommand::ReleasePdf => {
-                        pdf_holder = None;
+                        holder = None;
                         if done.send(WorkerReply::Released).is_err() {
                             break;
                         }
@@ -347,17 +510,15 @@ impl Pages {
                             }
                             None => cache.pages.clear(),
                         }
-                        pdf_holder = Some(OwnedWorkerPdf::new(new_pdf));
+                        holder = Some(Holder::Pdf(OwnedWorkerPdf::new(new_pdf)));
                         next = todo.recv();
                         continue;
                     }
                     WorkerCommand::Prepare(request, coverage) => {
-                        let Some(ref owned) = pdf_holder else {
+                        let Some(ref owned) = holder else {
                             break;
                         };
-                        let ready = owned.with(|pdf, interpreter| {
-                            cache.prepare(pdf, interpreter, &request, coverage)
-                        });
+                        let ready = owned.prepare(&mut cache, &request, coverage);
                         if done.send(WorkerReply::Prepared(ready)).is_err() {
                             break;
                         }
@@ -374,7 +535,7 @@ impl Pages {
                                 Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break 'jobs,
                                 Err(std::sync::mpsc::RecvTimeoutError::Timeout) => {}
                             }
-                            let page_count = owned.pdf.pages().len();
+                            let page_count = owned.page_count();
                             for i in (last + 1..(last + 4).min(page_count))
                                 .chain((first.saturating_sub(2)..first).rev())
                             {
@@ -389,12 +550,7 @@ impl Pages {
                                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                                 }
                                 if !cache.pages.contains_key(&i) {
-                                    let is_simple = owned.with(|pdf, interpreter| {
-                                        matches!(
-                                            cache.page(pdf, interpreter, i),
-                                            Drawing::Simple(_)
-                                        )
-                                    });
+                                    let is_simple = owned.read(&mut cache, i);
                                     if is_simple {
                                         match todo.try_recv() {
                                             Ok(job) => {
@@ -434,7 +590,6 @@ impl Pages {
 
     pub fn prepare(
         &mut self,
-        _pdf: &Pdf,
         request: Request,
         coverage: Coverage,
     ) -> Result<Coverage, RenderError> {
@@ -451,15 +606,15 @@ impl Pages {
 #[cfg(target_arch = "wasm32")]
 pub(crate) struct Pages {
     cache: Cache,
-    owned: Option<OwnedWorkerPdf>,
+    owned: Option<Holder>,
 }
 
 #[cfg(target_arch = "wasm32")]
 impl Pages {
-    pub fn new(pdf: Arc<Pdf>) -> Self {
+    pub fn new(origin: Origin) -> Self {
         Self {
             cache: Cache::default(),
-            owned: Some(OwnedWorkerPdf::new(pdf)),
+            owned: Some(Holder::new(origin)),
         }
     }
     pub fn release_pdf(&mut self) {
@@ -474,17 +629,16 @@ impl Pages {
             }
             None => self.cache.pages.clear(),
         }
-        self.owned = Some(OwnedWorkerPdf::new(pdf));
+        self.owned = Some(Holder::Pdf(OwnedWorkerPdf::new(pdf)));
     }
     pub fn prepare(
         &mut self,
-        _pdf: &Pdf,
         request: Request,
         coverage: Coverage,
     ) -> Result<Coverage, RenderError> {
         let Some(ref owned) = self.owned else {
             return Err(RenderError::WorkerStopped);
         };
-        Ok(owned.with(|pdf, interpreter| self.cache.prepare(pdf, interpreter, &request, coverage)))
+        Ok(owned.prepare(&mut self.cache, &request, coverage))
     }
 }

@@ -1,0 +1,13 @@
+[package]
+name = "feuillet-markdown"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Reads Markdown into feuillet-flow's styled tree"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/maxz411/libfeuillet"
+
+[dependencies]
+feuillet-page = { path = "../page" }
+feuillet-flow = { path = "../flow" }
+pulldown-cmark = { version = "0.13.6", default-features = false }

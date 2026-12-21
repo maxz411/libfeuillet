@@ -14,7 +14,27 @@ categories = ["graphics", "rendering"]
 name = "feuillet"
 crate-type = ["cdylib", "rlib"]
 
+[workspace]
+members = ["page", "flow", "markdown", "epub", "djvu"]
+
+[features]
+# PDF is always built in. Each other format is a feature, off by default, so
+# an embedder (and the web module) carries only what it opens.
+default = []
+djvu = ["dep:feuillet-djvu"]
+epub = ["dep:feuillet-epub", "dep:feuillet-flow"]
+markdown = ["dep:feuillet-markdown", "dep:feuillet-flow"]
+# LaTeX formulas in Markdown, drawn by RaTeX. Without it they show as source.
+math = ["feuillet-flow?/math"]
+# System fonts as fallbacks for EPUB and Markdown text. Leave off in a browser.
+system-fonts = ["feuillet-flow?/system-fonts"]
+
 [dependencies]
+feuillet-page = { path = "page" }
+feuillet-flow = { path = "flow", optional = true }
+feuillet-markdown = { path = "markdown", optional = true }
+feuillet-epub = { path = "epub", optional = true }
+feuillet-djvu = { path = "djvu", optional = true }
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
 hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "31b7d4c33ba62a831633705a8164a6dc466dc2e4" }
 hayro = { git = "https://github.com/maxz411/hayro", rev = "31b7d4c33ba62a831633705a8164a6dc466dc2e4" }
@@ -22,6 +42,8 @@ hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "31b7d4c33ba62a83
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 rustc-hash = "2"
+# The version hayro reads fonts with, for the glyph runs of other formats.
+skrifa = "0.50.0"
 thiserror = "2"
 # The host app picks the wgpu backends; vello only asks for what it needs.
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }
@@ -37,6 +59,7 @@ web-sys = { version = "0.3.107", features = ["HtmlCanvasElement", "OffscreenCanv
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"] }
 
 [dev-dependencies]
+feuillet-djvu = { path = "djvu", features = ["fixtures"] }
 pollster = "1.0.3"
 png = "0.18.1"
 wgpu = "30.0.2"

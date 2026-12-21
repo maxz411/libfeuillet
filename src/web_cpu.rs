@@ -1,6 +1,7 @@
-use crate::{
-    kurbo::{Point, Vec2},
-    web::document,
+use crate::kurbo::{Point, Vec2};
+use crate::web::{
+    document, format_name, layout, layout_options, links, location, outline, page_size,
+    parse_destination, parse_location,
 };
 use wasm_bindgen::{Clamped, prelude::*};
 use web_sys::js_sys::Uint8ClampedArray;
@@ -21,11 +22,77 @@ pub struct CpuViewer(crate::CpuViewer);
 #[wasm_bindgen]
 impl CpuViewer {
     #[wasm_bindgen(constructor)]
-    pub fn new(bytes: Vec<u8>, password: Option<String>) -> Result<Self, JsError> {
-        Ok(Self(crate::CpuViewer::new(document(bytes, password)?)))
+    pub fn new(
+        bytes: Vec<u8>,
+        #[wasm_bindgen(unchecked_optional_param_type = "Open")] open: Option<JsValue>,
+    ) -> Result<Self, JsError> {
+        Ok(Self(crate::CpuViewer::new(document(bytes, open)?)))
     }
-    pub fn open(&mut self, bytes: Vec<u8>, password: Option<String>) -> Result<(), JsError> {
-        self.0.open(document(bytes, password)?);
+    pub fn open(
+        &mut self,
+        bytes: Vec<u8>,
+        #[wasm_bindgen(unchecked_optional_param_type = "Open")] open: Option<JsValue>,
+    ) -> Result<(), JsError> {
+        self.0.open(document(bytes, open)?);
+        Ok(())
+    }
+    /// The format of the open document.
+    #[wasm_bindgen(
+        getter,
+        unchecked_return_type = "\"pdf\" | \"djvu\" | \"epub\" | \"markdown\""
+    )]
+    pub fn format(&self) -> String {
+        format_name(self.0.document()).into()
+    }
+    /// An EPUB or Markdown document's layout; undefined when the pages are the file's own.
+    #[wasm_bindgen(getter, unchecked_return_type = "Layout | undefined")]
+    pub fn layout(&self) -> JsValue {
+        layout(self.0.document())
+    }
+    /// Lay an EPUB or Markdown document out again, keeping what is at the top of the view
+    /// there. Returns false, changing nothing, when the pages are the file's own.
+    pub fn relayout(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Layout")] layout: JsValue,
+    ) -> bool {
+        self.0.relayout(&layout_options(&layout))
+    }
+    /// A page's width and height in points.
+    #[wasm_bindgen(js_name = pageSize)]
+    pub fn page_size(&self, page: usize) -> Result<Vec<f64>, JsError> {
+        page_size(self.0.document(), page)
+    }
+    /// The table of contents.
+    #[wasm_bindgen(unchecked_return_type = "OutlineEntry[]")]
+    pub fn outline(&self) -> JsValue {
+        outline(self.0.document())
+    }
+    /// A page's links, later ones on top where they overlap.
+    #[wasm_bindgen(unchecked_return_type = "Link[]")]
+    pub fn links(&self, page: usize) -> JsValue {
+        links(self.0.document(), page)
+    }
+    /// What is at the top of the view, to come back to with goToLocation, also after relayout.
+    #[wasm_bindgen(unchecked_return_type = "Location")]
+    pub fn location(&self) -> JsValue {
+        location(self.0.location())
+    }
+    /// Scroll a location to the top of the view.
+    #[wasm_bindgen(js_name = goToLocation)]
+    pub fn go_to_location(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Location")] to: JsValue,
+    ) -> Result<(), JsError> {
+        self.0.go_to_location(parse_location(&to)?);
+        Ok(())
+    }
+    /// Scroll a destination, such as a link's or an outline entry's, to the top of the view.
+    #[wasm_bindgen(js_name = goToDestination)]
+    pub fn go_to_destination(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Destination")] to: JsValue,
+    ) -> Result<(), JsError> {
+        self.0.go_to_destination(parse_destination(&to)?);
         Ok(())
     }
     pub fn resize(&mut self, width: u32, height: u32) -> Result<(), JsError> {

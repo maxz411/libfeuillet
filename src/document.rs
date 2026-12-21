@@ -10,15 +10,231 @@ use hayro_interpret::{
 use vello::Scene;
 use vello::kurbo::{Affine, Rect, Size};
 
+use crate::Encryption;
 use crate::arena::AppendArena;
 use crate::cache::{SnapshotCache, SourceCachePool};
 use crate::device::{Cache, SceneDevice};
 use crate::hits::{HitTester, Shown};
-use crate::{EditError, Encryption};
+use crate::laid::Laid;
+
+/// A document of any format, laid out into fixed-size pages that can be
+/// turned into vello scenes. A PDF can show a layer of annotation edits over
+/// it. The opened bytes are never modified.
+pub struct Document {
+    pub(crate) content: Content,
+}
+
+pub(crate) enum Content {
+    Pdf(Box<PdfDocument>),
+    Laid(Arc<Laid>),
+}
+
+/// Why an annotation edit didn't apply: hayro-edit's reasons, and a document
+/// that isn't a PDF.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum EditError {
+    /// The document isn't a PDF, the only format that takes annotations.
+    #[error("only PDF files take annotations")]
+    Unsupported,
+    /// The trailer names an encryption the file wasn't opened with.
+    #[error("the PDF's encryption can't be written")]
+    Encrypted,
+    /// The file has no usable trailer, it only opened by repair, or the
+    /// update wouldn't read back as the opened file with the layer's edits.
+    #[error("the PDF is damaged and has no usable trailer")]
+    Damaged,
+    #[error("page {0} is out of range")]
+    PageOutOfRange(usize),
+    /// The object isn't an annotation on that page.
+    #[error("object {} {} is not an annotation on page {page}", object.obj_number, object.gen_number)]
+    NotOnPage {
+        page: usize,
+        object: ObjectIdentifier,
+    },
+    /// The update offset lies inside the base file.
+    #[error("the update would overwrite the file")]
+    OffsetInsideBase,
+    /// There was no random source for the initialization vectors AES needs.
+    #[error("no random source for encryption")]
+    NoRandom,
+    /// More than one page lists the annotation, so changing it would change
+    /// it on each of them.
+    #[error("object {} {} on page {page} is listed by more than one page", object.obj_number, object.gen_number)]
+    Shared {
+        page: usize,
+        object: ObjectIdentifier,
+    },
+}
+
+impl From<hayro_edit::Error> for EditError {
+    fn from(error: hayro_edit::Error) -> Self {
+        match error {
+            hayro_edit::Error::Encrypted => Self::Encrypted,
+            hayro_edit::Error::Damaged => Self::Damaged,
+            hayro_edit::Error::PageOutOfRange(page) => Self::PageOutOfRange(page),
+            hayro_edit::Error::NotOnPage { page, object } => Self::NotOnPage { page, object },
+            hayro_edit::Error::OffsetInsideBase => Self::OffsetInsideBase,
+            hayro_edit::Error::NoRandom => Self::NoRandom,
+            hayro_edit::Error::Shared { page, object } => Self::Shared { page, object },
+        }
+    }
+}
+
+impl Document {
+    /// Reads a PDF from its bytes.
+    pub fn new(data: Vec<u8>) -> Result<Self, LoadPdfError> {
+        Self::new_with_password(data, "")
+    }
+
+    /// Opens a PDF using its password. A missing or incorrect password returns
+    /// `LoadPdfError::Decryption(DecryptionError::PasswordProtected)`.
+    pub fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
+        Ok(Self {
+            content: Content::Pdf(Box::new(PdfDocument::new_with_password(data, password)?)),
+        })
+    }
+
+    pub(crate) fn from_laid(laid: Laid) -> Self {
+        Self {
+            content: Content::Laid(Arc::new(laid)),
+        }
+    }
+
+    /// The PDF, for what only a PDF has.
+    pub(crate) fn pdf(&self) -> Option<&PdfDocument> {
+        match &self.content {
+            Content::Pdf(pdf) => Some(pdf),
+            Content::Laid(_) => None,
+        }
+    }
+
+    /// The bytes as opened, for any format.
+    #[cfg(not(target_arch = "wasm32"))]
+    pub(crate) fn source(&self) -> &[u8] {
+        match &self.content {
+            Content::Pdf(pdf) => pdf.source(),
+            Content::Laid(laid) => &laid.bytes,
+        }
+    }
+
+    pub fn page_count(&self) -> usize {
+        match &self.content {
+            Content::Pdf(pdf) => pdf.page_count(),
+            Content::Laid(laid) => laid.source.page_count(),
+        }
+    }
+
+    /// The size of a page in points, as it is shown (after a PDF page's
+    /// rotation).
+    pub fn page_size(&self, page: usize) -> Size {
+        match &self.content {
+            Content::Pdf(pdf) => pdf.page_size(page),
+            Content::Laid(laid) => laid.source.page_size(page),
+        }
+    }
+
+    /// Draws a page into a scene measured in points, with the page's top left corner at the
+    /// origin and y pointing down. The paper itself is not drawn.
+    ///
+    /// The scene is vector and can be shown at any size, but it is drawn for `scale` pixels
+    /// per point: text is fitted to that pixel grid, hairlines are a pixel wide there, and
+    /// what has to be rasterized (images, mesh shadings) is sharp up to the next power of two.
+    /// For the fitted text to stay sharp, show the scene at `scale` and a whole pixel offset.
+    pub fn page_scene(&mut self, page: usize, scale: f64) -> Scene {
+        match &mut self.content {
+            Content::Pdf(pdf) => pdf.page_scene(page, scale),
+            Content::Laid(laid) => {
+                let mut scene = Scene::new();
+                let mut drawn = Scene::new();
+                let to_device = Affine::scale(scale);
+                let visible = to_device.transform_rect_bbox(laid.source.page_size(page).to_rect());
+                laid.new_frame();
+                laid.paint(page, &mut drawn, to_device, visible);
+                scene.append(&drawn, Some(Affine::scale(1. / scale)));
+                scene
+            }
+        }
+    }
+
+    /// The highlight, underline, strike-out, ink and note annotations the
+    /// opened file has on a page, in displayed page points from its top left.
+    /// The layer's edits are not included, nor an annotation more than one
+    /// page lists, which can't be edited. An invalid page, and a document
+    /// that isn't a PDF, has none.
+    pub fn annotations(&self, page: usize) -> Vec<Found> {
+        self.pdf()
+            .map_or_else(Vec::new, |pdf| pdf.annotations(page))
+    }
+
+    /// What the document displays now, for hit-testing from any thread while
+    /// it renders. Make a new one after each [`Document::set_layer`]. A
+    /// document that isn't a PDF hits nothing.
+    pub fn hit_tester(&self) -> HitTester {
+        match self.pdf() {
+            Some(pdf) => pdf.hit_tester(),
+            None => HitTester {
+                spaces: Arc::default(),
+                found: Vec::new(),
+                edited: Arc::default(),
+            },
+        }
+    }
+
+    /// Replaces the displayed layer with `edits`, whose geometry is in
+    /// displayed page points from the page's top left. An empty list shows the
+    /// opened PDF again. The displayed layer is never saved: [`Document::save`]
+    /// takes its own edits, so it can include things shown only here, such as
+    /// a stroke still being drawn. If the file can't be edited, an edit
+    /// doesn't apply, or the PDF with the layer doesn't read back as the
+    /// opened one with exactly these edits, returns the reason and leaves the
+    /// document, and hit-testing, as they were. A document that isn't a PDF
+    /// takes only an empty list.
+    pub fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
+        match &mut self.content {
+            Content::Pdf(pdf) => pdf.set_layer(edits),
+            Content::Laid(_) if edits.is_empty() => Ok(()),
+            Content::Laid(_) => Err(EditError::Unsupported),
+        }
+    }
+
+    /// The file to save: the opened bytes followed by one incremental update
+    /// holding `edits` (in displayed page points, as for
+    /// [`Document::set_layer`]), with `modified` (Unix seconds) as each written
+    /// annotation's `/M`, verified to read back as the opened file with
+    /// exactly these edits. With no edits, the opened bytes. The displayed
+    /// layer is neither read nor changed. Fails for a document that isn't a
+    /// PDF.
+    pub fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
+        self.pdf()
+            .ok_or(EditError::Unsupported)?
+            .save(edits, modified)
+    }
+
+    /// Why the file can't take edits (damaged, or not a PDF), or `None` if it
+    /// can. An encrypted file takes them like any other, and saves encrypted.
+    pub fn edit_error(&self) -> Option<EditError> {
+        self.pdf()
+            .map_or(Some(EditError::Unsupported), PdfDocument::edit_error)
+    }
+
+    /// How the file is encrypted, when it is: its permission flags (`/P`) and
+    /// whether it was opened with the owner password.
+    pub fn encryption(&self) -> Option<Encryption> {
+        self.pdf()?.encryption()
+    }
+
+    /// Whether the file allows adding and changing annotations: it is a PDF
+    /// that isn't encrypted, was opened with the owner password, or whose
+    /// permissions grant it (bit 6 of `/P`). Edits apply either way; honouring
+    /// this is up to the host.
+    pub fn may_annotate(&self) -> bool {
+        self.pdf().is_some_and(PdfDocument::may_annotate)
+    }
+}
 
 /// A PDF file whose pages can be turned into vello scenes, with a layer of
 /// annotation edits displayed over it. The opened bytes are never modified.
-pub struct Document {
+pub(crate) struct PdfDocument {
     /// The opened bytes, followed by room for the displayed layer's update.
     arena: AppendArena,
     /// The PDF as opened, over the arena's base. It never holds an update, so
@@ -49,6 +265,8 @@ pub struct Document {
     pub(crate) source_caches: SourceCachePool,
     /// Cached `RenderContent::PAGE` base snapshots, invariant across `set_layer`.
     pub(crate) snapshots: SnapshotCache,
+    /// Each page's index by its object, for links and the outline.
+    page_objects: OnceLock<rustc_hash::FxHashMap<ObjectIdentifier, usize>>,
 }
 
 /// What a layer shows on each page it edits.
@@ -61,15 +279,8 @@ struct Editor {
     editable: Editable,
 }
 
-impl Document {
-    /// Reads a PDF from its bytes.
-    pub fn new(data: Vec<u8>) -> Result<Self, LoadPdfError> {
-        Self::new_with_password(data, "")
-    }
-
-    /// Opens a PDF using its password. A missing or incorrect password returns
-    /// `LoadPdfError::Decryption(DecryptionError::PasswordProtected)`.
-    pub fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
+impl PdfDocument {
+    pub(crate) fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
         let arena = AppendArena::new(data);
         let pdf = Arc::new(Pdf::new_with_password(arena.base_view(), password)?);
         let pages = pdf.pages();
@@ -83,6 +294,7 @@ impl Document {
             spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
             source_caches: SourceCachePool::new(pdf.clone()),
             snapshots: SnapshotCache::default(),
+            page_objects: OnceLock::new(),
             pdf,
             layer: Arc::default(),
             cache: Cache::default(),
@@ -92,17 +304,17 @@ impl Document {
     /// The bytes as opened, without the layer. This is the arena's first
     /// buffer, which `source` keeps alive and unchanged for the document's
     /// lifetime even if the arena later moves to a new buffer.
-    #[cfg(not(target_arch = "wasm32"))]
+    #[cfg(any(test, not(target_arch = "wasm32")))]
     pub(crate) fn source(&self) -> &[u8] {
         self.source.data().as_ref()
     }
 
-    pub fn page_count(&self) -> usize {
+    pub(crate) fn page_count(&self) -> usize {
         self.pdf.pages().len()
     }
 
     /// The size of a page in points, as it is shown (after its rotation).
-    pub fn page_size(&self, page: usize) -> Size {
+    pub(crate) fn page_size(&self, page: usize) -> Size {
         let (width, height) = self.pdf.pages()[page].render_dimensions();
         Size::new(f64::from(width), f64::from(height))
     }
@@ -114,7 +326,7 @@ impl Document {
     /// per point: text is fitted to that pixel grid, hairlines are a pixel wide there, and
     /// what has to be rasterized (images, mesh shadings) is sharp up to the next power of two.
     /// For the fitted text to stay sharp, show the scene at `scale` and a whole pixel offset.
-    pub fn page_scene(&mut self, page: usize, scale: f64) -> Scene {
+    pub(crate) fn page_scene(&mut self, page: usize, scale: f64) -> Scene {
         let bounds = self.page_size(page).to_rect();
         let mut scene = Scene::new();
         self.cache.prepare(scale);
@@ -172,7 +384,7 @@ impl Document {
     /// opened file has on a page, in displayed page points from its top left.
     /// The layer's edits are not included, nor an annotation more than one
     /// page lists, which can't be edited. An invalid page has none.
-    pub fn annotations(&self, page: usize) -> Vec<Found> {
+    pub(crate) fn annotations(&self, page: usize) -> Vec<Found> {
         let Some(&(to_page, scale)) = self.spaces.get(page) else {
             return Vec::new();
         };
@@ -200,7 +412,7 @@ impl Document {
 
     /// What the document displays now, for hit-testing from any thread while
     /// it renders. Make a new one after each [`Document::set_layer`].
-    pub fn hit_tester(&self) -> HitTester {
+    pub(crate) fn hit_tester(&self) -> HitTester {
         HitTester {
             spaces: self.spaces.clone(),
             found: (0..self.found.len())
@@ -255,7 +467,7 @@ impl Document {
     /// doesn't apply, or the PDF with the layer doesn't read back as the
     /// opened one with exactly these edits, returns the reason and leaves the
     /// document, and hit-testing, as they were.
-    pub fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
+    pub(crate) fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
         let layer = Arc::new(self.user_layer(edits)?);
         if layer.edits.is_empty() {
             self.pdf = self.source.clone();
@@ -332,7 +544,7 @@ impl Document {
             }
         });
         if let Some(error) = error {
-            return Err(error);
+            return Err(error.into());
         }
         let expected = written.ok_or(EditError::Damaged)?;
         let pdf = editor.reopen(view)?;
@@ -363,7 +575,7 @@ impl Document {
     /// annotation's `/M`, verified to read back as the opened file with
     /// exactly these edits. With no edits, the opened bytes. The displayed
     /// layer is neither read nor changed.
-    pub fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
+    pub(crate) fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
         let layer = self.user_layer(edits)?;
         let base = self.source.data().as_ref();
         if layer.edits.is_empty() {
@@ -382,7 +594,7 @@ impl Document {
 
     /// Why the file can't take edits (damaged), or `None` if it can. An
     /// encrypted file takes them like any other, and saves encrypted.
-    pub fn edit_error(&self) -> Option<EditError> {
+    pub(crate) fn edit_error(&self) -> Option<EditError> {
         self.editor().err()
     }
 
@@ -414,7 +626,7 @@ impl Document {
 
     /// How the file is encrypted, when it is: its permission flags (`/P`) and
     /// whether it was opened with the owner password.
-    pub fn encryption(&self) -> Option<Encryption> {
+    pub(crate) fn encryption(&self) -> Option<Encryption> {
         self.source.encryption()
     }
 
@@ -422,9 +634,17 @@ impl Document {
     /// encrypted, was opened with the owner password, or its permissions grant
     /// it (bit 6 of `/P`). Edits apply either way; honouring this is up to
     /// the host.
-    pub fn may_annotate(&self) -> bool {
+    pub(crate) fn may_annotate(&self) -> bool {
         self.encryption()
             .is_none_or(|e| e.owner() || e.permissions() & 1 << 5 != 0)
+    }
+
+    /// Reads the opened file's links and outline.
+    pub(crate) fn navigator(&self) -> crate::navigation::Navigator<'_> {
+        let pages = self
+            .page_objects
+            .get_or_init(|| crate::navigation::page_objects(&self.source));
+        crate::navigation::Navigator::new(&self.source, pages)
     }
 
     fn user_layer(&self, edits: &[Edit]) -> Result<Layer, EditError> {
@@ -442,7 +662,7 @@ impl Document {
                 .spaces
                 .get(page)
                 .ok_or(EditError::PageOutOfRange(page))?;
-            Ok(transform(annotation, to_page.inverse(), 1.0 / scale))
+            Ok::<_, EditError>(transform(annotation, to_page.inverse(), 1.0 / scale))
         };
         Ok(match edit {
             Edit::Add { page, annotation } => Edit::Add {
@@ -540,7 +760,7 @@ mod tests {
 
     #[test]
     fn successive_layers_reuse_the_arena_tail() {
-        let mut doc = Document::new(blank_page()).unwrap();
+        let mut doc = PdfDocument::new_with_password(blank_page(), "").unwrap();
         let (capacity, base) = (doc.arena.capacity(), doc.arena.base().as_ptr());
         for i in 0..2_000 {
             let stroke = (0..=i % 50)
@@ -657,7 +877,7 @@ mod tests {
             ("50 pages of 10 MB images", many_pages(50, 10_000_000)),
         ] {
             let len = bytes.len();
-            let mut doc = Document::new(bytes).unwrap();
+            let mut doc = PdfDocument::new_with_password(bytes, "").unwrap();
             let (capacity, base) = (doc.arena.capacity(), doc.arena.base().as_ptr());
             let page = doc.page_count() / 2;
             let stroke = |i: usize| {

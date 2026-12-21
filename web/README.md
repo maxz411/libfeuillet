@@ -12,6 +12,10 @@ Copy `web/pkg/` into your app. Keep `libfeuillet.js` and `libfeuillet_bg.wasm` t
 
 For a protected PDF, pass its password as the last argument to `Viewer.create(canvas, bytes, password)`, `new CpuViewer(bytes, password)` or `viewer.open(bytes, password)`. A missing or incorrect password throws an error and leaves any open file in place.
 
+The module opens PDF alone unless built with other formats, for example `node web/build.mjs --features epub,markdown,math`. In place of a password, pass `{ format, password, layout, resources, fonts }`, typed as `OpenOptions` in the declarations. Markdown must be named with `format: "markdown"`; `resources(path)` returns the bytes of a file it refers to by relative path, such as an image, synchronously.
+
+`relayout(layout)` lays an EPUB or Markdown document out again at a new page or text size and keeps the place. `outline()` and `links(page)` give destinations for `goToDestination(to)`, and `location()` is the place at the top of the view for `goToLocation(to)`. Files other than PDF take no annotations.
+
 ## WebGPU
 
 Give the canvas a CSS size independent of its backing dimensions. The example uses a canvas that is 800 by 600 CSS pixels.
@@ -81,8 +85,8 @@ viewer.free();
 
 For raw pixels, `render()` returns a new `Uint8ClampedArray` of packed RGBA rows. To reuse a destination, call `renderInto(buffer)` with a `Uint8ClampedArray` of exactly four bytes per pixel.
 
-Both viewers accept a `Uint8Array` of PDF bytes. `open(bytes)` replaces the document and preserves zoom. `page` and `goTo(index)` use zero-based pages. `pageCount` gives their total. `zoom` is measured in pixels per point and `zoomTo(scale, x, y)` holds the selected canvas pixel fixed when scrolling allows it. After changing the view, render again. Call `free()` when the host removes the viewer.
+Both viewers accept a `Uint8Array` of a file's bytes. `open(bytes)` replaces the document and preserves zoom. `page` and `goTo(index)` use zero-based pages. `pageCount` gives their total. `zoom` is measured in pixels per point and `zoomTo(scale, x, y)` holds the selected canvas pixel fixed when scrolling allows it. After changing the view, render again. Call `free()` when the host removes the viewer.
 
 ## Browser test
 
-With Chrome installed, run `npm ci --prefix web` and `npm test --prefix web` after building. The test loads the generated files with Playwright, renders a two-page PDF, checks pixels and compares the first zoomed frame against a fresh render. Chrome runs headlessly with software WebGPU enabled for CI.
+With Chrome installed, run `npm ci --prefix web` and `npm test --prefix web` after building. The test loads the generated files with Playwright, renders a two-page PDF, checks pixels and compares the first zoomed frame against a fresh render, then checks open options, outline, links and locations. Chrome runs headlessly with software WebGPU enabled for CI.

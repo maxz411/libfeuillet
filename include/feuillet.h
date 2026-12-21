@@ -14,8 +14,9 @@ typedef struct { FeuilletDocument *document; bool password_required; } FeuilletO
 FeuilletOpenResult feuillet_open_with_password(const uint8_t *bytes, size_t length,
     const uint8_t *password, size_t password_length);
 void feuillet_close(FeuilletDocument *document);
-// Original input bytes, still encrypted for a protected PDF. Borrowed and
-// read-only until feuillet_close. Do not modify or free this buffer.
+// Original input bytes of a file of any format, still encrypted for a
+// protected PDF. Borrowed and read-only until feuillet_close. Do not modify or
+// free this buffer.
 typedef struct { const uint8_t *bytes; size_t length; } FeuilletSource;
 FeuilletSource feuillet_source(const FeuilletDocument *document);
 size_t feuillet_count(const FeuilletDocument *document);
@@ -141,11 +142,143 @@ void feuillet_free_bytes(FeuilletBytes bytes);
 // Whether the file takes edits. NOT_PERMITTED: an encrypted file opened
 // without its owner password whose permissions don't grant adding or changing
 // annotations (bit 6); edits still apply, honouring it is up to the host.
-// DAMAGED: feuillet_set_layer and feuillet_save fail. A null handle returns 0.
-typedef enum { FEUILLET_EDITABLE = 1, FEUILLET_NOT_PERMITTED, FEUILLET_DAMAGED } FeuilletEditStatus;
+// DAMAGED: feuillet_set_layer and feuillet_save fail. UNSUPPORTED: the file
+// isn't a PDF, which is the only format that takes annotations: they fail too
+// (except a feuillet_set_layer with nothing in it, which succeeds),
+// feuillet_annotations visits nothing, feuillet_hits finds nothing and
+// feuillet_permissions is false. A null handle returns 0.
+typedef enum {
+    FEUILLET_EDITABLE = 1, FEUILLET_NOT_PERMITTED, FEUILLET_DAMAGED, FEUILLET_UNSUPPORTED
+} FeuilletEditStatus;
 FeuilletEditStatus feuillet_edit_status(const FeuilletDocument *document);
 // Whether the file is encrypted. If it is, sets *permissions to its /P flags
 // and *owner to whether it was opened with the owner password. Either pointer
 // may be null.
 bool feuillet_permissions(const FeuilletDocument *document, uint32_t *permissions,
     bool *owner);
+
+// Formats other than PDF. Everything above works on a document of any format:
+// pages, snapshots and text are the same calls. PDF is always built in; DjVu,
+// EPUB and Markdown each need libfeuillet built with their cargo feature
+// (djvu, epub, markdown), and fail to open as unsupported without it. The C
+// API passes no fonts of its own, so EPUB and Markdown also need the
+// system-fonts feature, unless a book embeds its fonts: a file left with no
+// font to set its text in fails to open as unsupported.
+typedef enum {
+    FEUILLET_FORMAT_DETECT, FEUILLET_FORMAT_PDF, FEUILLET_FORMAT_DJVU, FEUILLET_FORMAT_EPUB,
+    FEUILLET_FORMAT_MARKDOWN
+} FeuilletFormat;
+// The pages an EPUB or Markdown file is laid out into, in points: the page,
+// the empty border inside each of its edges, and the size of the document's
+// normal text, with which everything in it scales. The default is a 612 by
+// 792 page with margins of 72 at the top and bottom and 90 at the sides, and
+// 12 point text. A page side or text size that is zero, negative or not a
+// number takes its default, and so does a margin that is negative or not a
+// number; a margin of zero is no margin. Sides are kept within 144 to 14400,
+// the text within 6 to 48, and each margin within a third of its side. Pass
+// the system's paper size for the page.
+typedef struct {
+    double page_width, page_height;
+    double margin_top, margin_right, margin_bottom, margin_left;
+    double font_size;
+} FeuilletLayout;
+// Reads a file a Markdown document refers to: an image beside it. path is
+// UTF-8 without a terminator, as the document wrote it after percent-decoding,
+// relative to the document: "images/plot.png", "../logo.png". It never has a
+// scheme, a leading slash or backslash, or a drive. Hand the file's bytes to
+// write(sink, bytes, length), in one call or several, before returning true;
+// return false if there is no such file or it may not be read. Call write
+// serially, on the thread the reader was called on, and only before the
+// reader returns. Called only inside feuillet_open_with, on its thread, once
+// for each distinct path.
+typedef void (*FeuilletResourceSink)(void *sink, const uint8_t *bytes, size_t length);
+typedef bool (*FeuilletResourceReader)(void *context, const uint8_t *path, size_t path_length,
+    void *sink, FeuilletResourceSink write);
+// format: DETECT tells PDF, DjVu and EPUB apart by their first bytes, and
+// tries anything else as a PDF. Markdown has no signature: name it, from the
+// file's extension. password is as for feuillet_open_with_password, and only
+// a PDF uses it. layout is only used by EPUB and Markdown, and null is the
+// default layout. read_resource may be null, and then Markdown images show
+// their alternative text.
+typedef struct {
+    FeuilletFormat format;
+    const uint8_t *password;
+    size_t password_length;
+    const FeuilletLayout *layout;
+    void *resource_context;
+    FeuilletResourceReader read_resource;
+} FeuilletOpenOptions;
+// PASSWORD: a PDF's password is missing or incorrect. UNSUPPORTED: the format
+// isn't recognised or isn't built in, or an EPUB or Markdown file has no font
+// to set its text in. PROTECTED: an EPUB with DRM, which is
+// never decrypted. FIXED_LAYOUT: a fixed-layout EPUB whose pages aren't
+// single images. DAMAGED: anything else, including null bytes.
+typedef enum {
+    FEUILLET_OPENED = 1, FEUILLET_OPEN_PASSWORD, FEUILLET_OPEN_UNSUPPORTED,
+    FEUILLET_OPEN_PROTECTED, FEUILLET_OPEN_FIXED_LAYOUT, FEUILLET_OPEN_DAMAGED
+} FeuilletOpenStatus;
+// document is null unless status is FEUILLET_OPENED.
+typedef struct { FeuilletDocument *document; FeuilletOpenStatus status; } FeuilletOpened;
+// Opens a file of any format. Input is copied; options is borrowed for the
+// call, and null means every field zero.
+FeuilletOpened feuillet_open_with(const uint8_t *bytes, size_t length,
+    const FeuilletOpenOptions *options);
+// The format a document was opened as. A null handle returns DETECT.
+FeuilletFormat feuillet_format(const FeuilletDocument *document);
+// Whether the document's pages come from a layout (EPUB, Markdown, but not a
+// fixed-layout EPUB), and if so, sets *layout to it with every default and
+// limit applied. layout may be null.
+bool feuillet_layout(const FeuilletDocument *document, FeuilletLayout *layout);
+// The same document laid out again, sharing what was parsed: a new handle to
+// release with feuillet_close, independent of the first, which stays valid and
+// unchanged. Its page count, page sizes, text and destinations are its own;
+// find your place in it with feuillet_resolve. Null if feuillet_layout is
+// false for the document. A null layout is the default layout.
+FeuilletDocument *feuillet_relayout(const FeuilletDocument *document,
+    const FeuilletLayout *layout);
+// A position in the content that survives a new layout, a restart and, for
+// Markdown, an edit of the file. Store both numbers; they are opaque.
+typedef struct { uint32_t section, offset; } FeuilletLocation;
+// A place in this document as it is laid out now: a zero-based page and, if
+// has_point, a point on it as fractions of its width and height from the top
+// left. Without a point it is the top of the page.
+typedef struct { size_t page; double x, y; bool has_point; } FeuilletDestination;
+// The location of what is shown at y, a fraction of the page's height from
+// its top: the first content at or below it. An invalid page or handle
+// returns {0,0}.
+FeuilletLocation feuillet_locate(const FeuilletDocument *document, size_t page, double y);
+// Where a location is in this document, which may be the one it came from, a
+// feuillet_relayout of it, or the same file opened again. Never fails: a
+// location past the end is the end of the last page. A null handle returns
+// page 0 without a point.
+FeuilletDestination feuillet_resolve(const FeuilletDocument *document,
+    FeuilletLocation location);
+// Where a location in `from` is in `to`, a later version of the same file
+// opened again: for Markdown it follows the edit between the two, so a file
+// being written keeps its place when it is reloaded. For any other format,
+// or a null handle, returns the location unchanged.
+FeuilletLocation feuillet_carry(const FeuilletDocument *from, FeuilletLocation location,
+    const FeuilletDocument *to);
+// The table of contents, each entry before its children, which have a depth
+// one greater; top-level entries have depth 0. title is UTF-8 without a
+// terminator, borrowed for the callback, trimmed and never empty. An entry
+// without a destination only groups its children. A PDF's is its outline as
+// the opened file has it. Returns the number of entries, 0 for a null handle.
+// Do not close or reenter the document in visit.
+typedef void (*FeuilletOutlineVisitor)(void *context, size_t depth, const uint8_t *title,
+    size_t title_length, bool has_destination, FeuilletDestination destination);
+size_t feuillet_outline(const FeuilletDocument *document, void *context,
+    FeuilletOutlineVisitor visit);
+// The links on a page, back to front: where two overlap, the later one is on
+// top. Bounds are fractions of the page from its top left. A link either
+// jumps within the document (url is null, destination is where to) or leads
+// outside it (url is UTF-8 without a terminator, borrowed for the callback,
+// exactly as the document wrote it: a URL with a scheme, or a path relative
+// to the document; destination is then zero). libfeuillet never fetches a
+// url: the host decides what to open. A PDF's are its link annotations as the
+// opened file has them. Returns the number of links, 0 for an invalid page or
+// handle. Do not close or reenter the document in visit.
+typedef void (*FeuilletLinkVisitor)(void *context, double left, double top, double right,
+    double bottom, const uint8_t *url, size_t url_length, FeuilletDestination destination);
+size_t feuillet_links(const FeuilletDocument *document, size_t page, void *context,
+    FeuilletLinkVisitor visit);

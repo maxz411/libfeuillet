@@ -1,0 +1,30 @@
+[package]
+name = "feuillet-epub"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Reads EPUB 2 and 3 books into feuillet-flow's styled tree"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/maxz411/libfeuillet"
+
+[dependencies]
+feuillet-page = { path = "../page" }
+feuillet-flow = { path = "../flow" }
+# Container, package document, spine and navigation.
+rbook = { version = "0.7.13", default-features = false, features = ["threadsafe"] }
+# Content documents: real books are often not well-formed XML.
+html5ever = "0.40.1"
+# Stylesheet rules and selectors; the cascade is ours.
+simplecss = "0.2.2"
+# Embedded fonts: WOFF and WOFF2 to OpenType, and the key for obfuscated ones.
+wuff = "0.2.10"
+sha1 = "0.10.7"
+# Protection is checked on the archive before rbook reads the package, and
+# entries are read from it (images' headers without inflating all of them).
+zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
+# META-INF/encryption.xml.
+quick-xml = "0.42"
+
+[dev-dependencies]
+# The local-books check lays books out with the fonts a native host has.
+feuillet-flow = { path = "../flow", features = ["system-fonts"] }

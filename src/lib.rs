@@ -23,11 +23,17 @@ mod cache;
 mod coverage;
 mod cpu;
 mod device;
+#[cfg(feature = "djvu")]
+mod djvu;
 mod document;
 #[cfg(not(target_arch = "wasm32"))]
 mod ffi;
+mod fonts;
+mod formats;
 mod gpu;
 mod hits;
+mod laid;
+mod navigation;
 mod text;
 mod viewer;
 #[cfg(target_arch = "wasm32")]
@@ -36,8 +42,14 @@ mod web;
 mod web_cpu;
 
 pub use cpu::{Cpu, CpuViewer, Snapshot};
-pub use document::Document;
-pub use hayro_edit::{Annotation, Edit, Error as EditError, Found, Kind, flags};
+pub use document::{Document, EditError};
+pub use feuillet_page as page;
+pub use feuillet_page::{
+    Action, Destination, Format, LayoutOptions, Link, Location, Margins, OpenError, OutlineEntry,
+    Resources,
+};
+pub use formats::OpenOptions;
+pub use hayro_edit::{Annotation, Edit, Found, Kind, flags};
 pub use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 pub use hayro_interpret::hayro_syntax::{DecryptionError, Encryption, LoadPdfError};
 pub use hits::{Hit, HitTester};
