@@ -17,6 +17,7 @@
 //! # Ok(()) }
 //! ```
 
+mod arena;
 mod build;
 mod coverage;
 mod cpu;
@@ -32,6 +33,7 @@ mod web;
 #[cfg(target_arch = "wasm32")]
 mod web_cpu;
 
+pub use arena::{AppendArena, ArenaView};
 pub use cpu::{Cpu, CpuViewer, Snapshot};
 pub use document::Document;
 pub use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError};
