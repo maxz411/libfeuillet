@@ -1,0 +1,317 @@
+//! A section laid out as one endless column, and that column cut into pages.
+
+use std::ops::Range;
+use std::sync::Arc;
+
+use feuillet_page::kurbo::{Affine, Rect, Vec2};
+use feuillet_page::peniko::Color;
+use feuillet_page::{Op, TextGlyph, TextLine};
+
+use crate::tree::Target;
+
+/// What may happen between two slices.
+#[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord)]
+pub(crate) enum Gap {
+    #[default]
+    Auto,
+    /// Break here only when no `Auto` gap fits.
+    Avoid,
+    /// Always break here.
+    Page,
+}
+
+/// An unbreakable stretch of the column: a line, an image, a table row.
+/// `top` and `bottom` include the padding and borders of boxes that open
+/// just before it or close just after it, so a page holding the slice holds
+/// them too.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Slice {
+    pub top: f64,
+    pub bottom: f64,
+    /// The gap before this slice.
+    pub gap: Gap,
+}
+
+/// Something drawn in one slice, in column coordinates.
+pub(crate) struct Item {
+    pub slice: usize,
+    pub top: f64,
+    pub bottom: f64,
+    pub ops: Vec<Op>,
+    pub lines: Vec<Line>,
+    pub links: Vec<(Rect, Target)>,
+    pub image_area: f64,
+}
+
+/// A line of the text layer, in column coordinates.
+pub(crate) struct Line {
+    pub text: String,
+    pub glyphs: Vec<(Range<usize>, Rect)>,
+}
+
+/// A box's background and borders.
+pub(crate) struct Decoration {
+    pub rect: Rect,
+    /// Top, right, bottom, left.
+    pub borders: [(f64, Color); 4],
+    pub background: Option<Color>,
+}
+
+/// A place in the content that a location points at.
+#[derive(Clone, Copy, Debug)]
+pub(crate) struct Anchor {
+    pub slice: usize,
+    pub x: f64,
+    pub y: f64,
+    /// The source bytes it covers: a line's text, or an image's element.
+    pub start: u32,
+    pub end: u32,
+}
+
+#[derive(Clone, Debug)]
+pub(crate) struct Fragment {
+    pub id: Arc<str>,
+    pub slice: usize,
+    pub x: f64,
+    pub y: f64,
+}
+
+#[derive(Default)]
+pub(crate) struct Flow {
+    pub slices: Vec<Slice>,
+    pub items: Vec<Item>,
+    pub decorations: Vec<Decoration>,
+    pub anchors: Vec<Anchor>,
+    pub fragments: Vec<Fragment>,
+}
+
+/// One page's share of a column.
+#[derive(Clone, Debug)]
+pub(crate) struct PageRange {
+    /// The column's y at the top of the page's text area.
+    pub start: f64,
+    /// The column's y at the bottom of what the page shows.
+    pub end: f64,
+    pub slices: Range<usize>,
+    /// A slice taller than the page was cut, so the page clips.
+    pub clip: bool,
+}
+
+const EPSILON: f64 = 0.01;
+
+impl Flow {
+    /// Moves another flow's content into this one at an offset, all of it in
+    /// the slice `slice`.
+    pub fn absorb(&mut self, other: Flow, dx: f64, dy: f64, slice: usize) {
+        let shift = Affine::translate((dx, dy));
+        for mut item in other.items {
+            item.slice = slice;
+            item.top += dy;
+            item.bottom += dy;
+            for op in &mut item.ops {
+                translate(op, shift);
+            }
+            for line in &mut item.lines {
+                for (_, rect) in &mut line.glyphs {
+                    *rect = *rect + Vec2::new(dx, dy);
+                }
+            }
+            for (rect, _) in &mut item.links {
+                *rect = *rect + Vec2::new(dx, dy);
+            }
+            self.items.push(item);
+        }
+        for mut decoration in other.decorations {
+            decoration.rect = decoration.rect + Vec2::new(dx, dy);
+            self.decorations.push(decoration);
+        }
+        for mut anchor in other.anchors {
+            anchor.slice = slice;
+            anchor.x += dx;
+            anchor.y += dy;
+            self.anchors.push(anchor);
+        }
+        for mut fragment in other.fragments {
+            fragment.slice = slice;
+            fragment.x += dx;
+            fragment.y += dy;
+            self.fragments.push(fragment);
+        }
+    }
+
+    /// Puts another column's content after this one's, `dy` lower, with
+    /// at least `gap` before its first slice.
+    pub fn append(&mut self, other: Flow, dy: f64, gap: Gap) {
+        let base = self.slices.len();
+        let shift = Affine::translate((0., dy));
+        for (index, mut slice) in other.slices.into_iter().enumerate() {
+            slice.top += dy;
+            slice.bottom += dy;
+            if index == 0 {
+                slice.gap = slice.gap.max(gap);
+            }
+            self.slices.push(slice);
+        }
+        for mut item in other.items {
+            item.slice += base;
+            item.top += dy;
+            item.bottom += dy;
+            for op in &mut item.ops {
+                translate(op, shift);
+            }
+            for line in &mut item.lines {
+                for (_, rect) in &mut line.glyphs {
+                    *rect = *rect + Vec2::new(0., dy);
+                }
+            }
+            for (rect, _) in &mut item.links {
+                *rect = *rect + Vec2::new(0., dy);
+            }
+            self.items.push(item);
+        }
+        for mut decoration in other.decorations {
+            decoration.rect = decoration.rect + Vec2::new(0., dy);
+            self.decorations.push(decoration);
+        }
+        for mut anchor in other.anchors {
+            anchor.slice += base;
+            anchor.y += dy;
+            self.anchors.push(anchor);
+        }
+        for mut fragment in other.fragments {
+            fragment.slice += base;
+            fragment.y += dy;
+            self.fragments.push(fragment);
+        }
+    }
+
+    /// Cuts the column into pages `height` points tall.
+    pub fn paginate(&self, height: f64) -> Vec<PageRange> {
+        let slices = &self.slices;
+        let mut pages = Vec::new();
+        if slices.is_empty() {
+            pages.push(PageRange {
+                start: 0.,
+                end: 0.,
+                slices: 0..0,
+                clip: false,
+            });
+            return pages;
+        }
+        // The section's first page keeps the top margin of its content.
+        let mut start = slices[0].top.min(0.);
+        let mut first = 0;
+        while first < slices.len() {
+            let limit = start + height + EPSILON;
+            let cut_before = start > slices[first].top + EPSILON;
+            let mut end = first;
+            while end < slices.len()
+                && slices[end].bottom <= limit
+                && (end == first || slices[end].gap != Gap::Page)
+            {
+                end += 1;
+            }
+            if end == slices.len() {
+                pages.push(PageRange {
+                    start,
+                    end: slices[end - 1].bottom,
+                    slices: first..end,
+                    clip: cut_before,
+                });
+                break;
+            }
+            if end == first {
+                // A slice taller than the page: show as much as fits, and the
+                // rest on the next page if anything is drawn there; a line box
+                // only a little taller than its picture ends here.
+                pages.push(PageRange {
+                    start,
+                    end: start + height,
+                    slices: first..first + 1,
+                    clip: true,
+                });
+                start += height;
+                let rest = self
+                    .items_in(&(first..first + 1))
+                    .iter()
+                    .any(|item| item.bottom > start + EPSILON && item.top < item.bottom);
+                if !rest {
+                    first += 1;
+                    match slices.get(first) {
+                        Some(slice) => start = slice.top,
+                        None => break,
+                    }
+                }
+                continue;
+            }
+            let next = if slices[end].gap == Gap::Page {
+                end
+            } else {
+                (first + 1..=end)
+                    .rev()
+                    .find(|&gap| slices[gap].gap == Gap::Auto)
+                    .or_else(|| {
+                        (first + 1..=end)
+                            .rev()
+                            .find(|&gap| slices[gap].gap == Gap::Avoid)
+                    })
+                    .unwrap_or(end)
+            };
+            pages.push(PageRange {
+                start,
+                end: slices[next - 1].bottom,
+                slices: first..next,
+                clip: cut_before,
+            });
+            first = next;
+            start = slices[next].top;
+        }
+        pages
+    }
+
+    /// The items of a page's slices, in paint order.
+    pub fn items_in(&self, slices: &Range<usize>) -> &[Item] {
+        let from = self.items.partition_point(|item| item.slice < slices.start);
+        let to = self.items.partition_point(|item| item.slice < slices.end);
+        &self.items[from..to]
+    }
+}
+
+/// Moves an operation by `shift`, a translation.
+pub(crate) fn translate(op: &mut Op, shift: Affine) {
+    let offset = shift.translation();
+    match op {
+        Op::Glyphs(run) => run.transform = shift * run.transform,
+        Op::Rect { rect, .. } => *rect = *rect + offset,
+        Op::Path(path) => path.transform = shift * path.transform,
+        Op::Image(image) => image.transform = shift * image.transform,
+        Op::PushClip(rect) => *rect = *rect + offset,
+        Op::PopClip => {}
+    }
+}
+
+impl Line {
+    /// The text layer's line, `dy` lower.
+    pub fn to_text_line(&self, dy: f64) -> Option<TextLine> {
+        if self.text.is_empty() || self.glyphs.is_empty() {
+            return None;
+        }
+        let glyphs: Vec<TextGlyph> = self
+            .glyphs
+            .iter()
+            .map(|(bytes, rect)| TextGlyph {
+                bytes: bytes.clone(),
+                bounds: *rect + Vec2::new(0., dy),
+            })
+            .collect();
+        let bounds = glyphs
+            .iter()
+            .map(|glyph| glyph.bounds)
+            .reduce(|a, b| a.union(b))?;
+        Some(TextLine {
+            text: self.text.clone(),
+            glyphs,
+            bounds,
+        })
+    }
+}

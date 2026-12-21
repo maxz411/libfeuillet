@@ -648,10 +648,12 @@ dependencies = [
  "feuillet-flow",
  "feuillet-page",
  "html5ever",
+ "quick-xml 0.42.0",
  "rbook",
  "sha1",
  "simplecss",
  "wuff",
+ "zip",
 ]
 
 [[package]]
@@ -664,6 +666,10 @@ dependencies = [
  "parley",
  "png",
  "ratex-layout",
+ "ratex-parser",
+ "ratex-types",
+ "rayon",
+ "read-fonts 0.47.0",
  "zune-jpeg",
 ]
 

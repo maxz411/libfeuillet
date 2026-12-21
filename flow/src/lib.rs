@@ -9,6 +9,11 @@
 //! The layout knows no format, parses no CSS and never looks outside the
 //! `Content` it was given.
 
+mod flow;
+mod fonts;
+mod image;
+mod layout;
+mod source;
 pub mod tree;
 
 use std::sync::Arc;
@@ -34,9 +39,10 @@ pub trait Content: Send + Sync {
 
     /// A section's styled tree. Called once per section for each layout, in
     /// any order and concurrently, so an implementation can parse sections
-    /// on the layout's threads and keep none of them. A section that fails
-    /// to parse is an empty one. `index` is below [`Content::section_count`].
-    fn section(&self, index: usize) -> Section;
+    /// on the layout's threads and keep none of them, or keep them and hand
+    /// out the same `Arc` to every relayout. A section that fails to parse
+    /// is an empty one. `index` is below [`Content::section_count`].
+    fn section(&self, index: usize) -> Arc<Section>;
 
     /// The encoded bytes of the file an [`Image`](tree::Image) names, or
     /// `None` if it is missing. The layout decodes them when the page is
@@ -59,8 +65,9 @@ pub trait Content: Send + Sync {
 /// An embedded font and what the document calls it.
 #[derive(Clone)]
 pub struct FontFace {
-    /// The family name the document's styles use for it (`@font-face`'s
-    /// `font-family`), which need not be the name inside the font.
+    /// The family name the document's styles use for it: `@font-face`'s
+    /// `font-family`, which need not be the name inside the font, or for an
+    /// embedded font no `@font-face` declares, the family name inside it.
     pub family: Arc<str>,
     /// The weight and style the document declares for the face, or `None` to
     /// take them from the font.
@@ -95,6 +102,154 @@ pub fn layout(
     options: &LayoutOptions,
     fonts: &[FontData],
 ) -> Arc<dyn Source> {
-    let _ = (content, options, fonts);
-    unimplemented!("feuillet-flow has no layout yet")
+    let options = options.normalized();
+    let fonts_setup = fonts::Fonts::new(&content.fonts(), fonts);
+    let count = content.section_count().max(1);
+    let lay_out = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>), index: usize| {
+        lay_out_section(&content, &options, &mut state.0, &mut state.1, index)
+    };
+    let new_state = || (fonts_setup.clone(), parley::LayoutContext::new());
+    #[cfg(not(target_arch = "wasm32"))]
+    let sections: Vec<source::SectionPages> = {
+        use rayon::prelude::*;
+        (0..count)
+            .into_par_iter()
+            .map_init(new_state, lay_out)
+            .collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let sections: Vec<source::SectionPages> = {
+        let mut state = new_state();
+        (0..count).map(|index| lay_out(&mut state, index)).collect()
+    };
+    Arc::new(source::FlowSource::new(
+        content.clone(),
+        options,
+        fonts.to_vec(),
+        sections,
+    ))
+}
+
+/// How many top-level nodes a section's stretches hold, about.
+const CHUNK: usize = 48;
+
+/// Lays a long section out in stretches, side by side when there are
+/// threads, split before block-level nodes.
+fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow {
+    let nodes = spine.nodes;
+    let mut ranges = Vec::new();
+    let mut start = 0;
+    for (index, node) in nodes.iter().enumerate() {
+        let block = matches!(node, tree::Node::Element(e) if e.display != tree::Display::Inline);
+        if block && index - start >= CHUNK {
+            ranges.push(start..index);
+            start = index;
+        }
+    }
+    ranges.push(start..nodes.len());
+    let scale = cx.scale;
+    let max_height = cx.max_height;
+    let canvas = cx.canvas;
+    let content = cx.content;
+    let fonts = &*cx.fonts;
+    let chunk = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>),
+                 range: std::ops::Range<usize>| {
+        let mut cx = layout::Context {
+            fonts: &mut state.0,
+            layout: &mut state.1,
+            content,
+            scale,
+            max_height,
+            images: Default::default(),
+            glyphs: Default::default(),
+            canvas,
+        };
+        layout::Builder::chunk(&mut cx, &nodes[range], spine)
+    };
+    let new_state = || (fonts.clone(), parley::LayoutContext::new());
+    #[cfg(not(target_arch = "wasm32"))]
+    let chunks = {
+        use rayon::prelude::*;
+        ranges.into_par_iter().map_init(new_state, chunk).collect()
+    };
+    #[cfg(target_arch = "wasm32")]
+    let chunks = {
+        let mut state = new_state();
+        ranges
+            .into_iter()
+            .map(|range| chunk(&mut state, range))
+            .collect()
+    };
+    let mut flow = layout::join(chunks, spine);
+    flow.items.sort_by_key(|item| item.slice);
+    flow
+}
+
+fn lay_out_section(
+    content: &Arc<dyn Content>,
+    options: &LayoutOptions,
+    fonts: &mut fonts::Fonts,
+    layout_context: &mut parley::LayoutContext<u32>,
+    index: usize,
+) -> source::SectionPages {
+    use feuillet_page::kurbo::{Point, Size};
+    let section = if index < content.section_count() {
+        content.section(index)
+    } else {
+        Arc::default()
+    };
+    let fixed = section
+        .page
+        .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0. && *h > 0.);
+    let (size, origin, width, height, scale) = match fixed {
+        Some((w, h)) => {
+            let size = Size::new(f64::from(w) * 0.75, f64::from(h) * 0.75);
+            (size, Point::ZERO, size.width, size.height, 0.75)
+        }
+        None => {
+            let margins = options.margins;
+            (
+                options.page,
+                Point::new(margins.left, margins.top),
+                options.page.width - margins.left - margins.right,
+                options.page.height - margins.top - margins.bottom,
+                options.font_size / 16.,
+            )
+        }
+    };
+    let mut cx = layout::Context {
+        fonts,
+        layout: layout_context,
+        content,
+        scale,
+        max_height: height,
+        images: Default::default(),
+        glyphs: Default::default(),
+        canvas: 0,
+    };
+    let background = layout::canvas(&section.nodes).map(|(element, background)| {
+        cx.canvas = std::ptr::from_ref(element) as usize;
+        background
+    });
+    let spine = layout::Spine::find(&cx, &section.nodes, origin.x, width);
+    let flow =
+        if cfg!(not(target_arch = "wasm32")) && fixed.is_none() && spine.nodes.len() > 2 * CHUNK {
+            lay_out_chunks(&mut cx, &spine)
+        } else {
+            let mut builder = layout::Builder::new();
+            builder.section(&mut cx, &section.nodes, origin.x, width);
+            builder.flow
+        };
+    let pages = match fixed {
+        Some(_) => vec![flow::PageRange {
+            start: 0.,
+            end: height,
+            slices: 0..flow.slices.len(),
+            clip: false,
+        }],
+        None => flow.paginate(height),
+    };
+    let mut pages = source::SectionPages::new(flow, pages, size, origin, fixed.is_some());
+    pages.background = background.map(layout::color);
+    pages
 }
