@@ -10,7 +10,7 @@ use vello::kurbo::{Affine, Point};
 /// note annotations as the displayed layer leaves them (removed ones gone,
 /// replaced ones as replaced), then the layer's additions, without those
 /// flagged hidden and untouched ones without an appearance the renderer
-/// draws. It is immutable and shares its data with the document,
+/// draws. Annotations more than one page lists are never offered. It is immutable and shares its data with the document,
 /// so it is cheap to make after each [`Document::set_layer`] and can be
 /// queried from any thread while the document renders.
 ///

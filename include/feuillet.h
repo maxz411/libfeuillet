@@ -89,7 +89,8 @@ typedef struct {
     size_t name_length;
 } FeuilletAnnotation;
 // Visits the highlight, underline, strike-out, ink and note annotations the
-// opened file has on a page. The annotation and its buffers are borrowed for
+// opened file has on a page, except one more than one page lists, which
+// can't be edited and only draws. The annotation and its buffers are borrowed for
 // this callback only; do not close or reenter the document in visit. Returns
 // the count, zero for an invalid page or handle.
 typedef void (*FeuilletAnnotationVisitor)(void *context,
