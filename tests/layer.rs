@@ -562,3 +562,52 @@ fn annotations_two_pages_list_are_left_out_and_left_alone() {
         );
     }
 }
+
+/// Page 0 is ordinary; page 1's /Annots lists the page itself, so an update
+/// that adds to it rewrites an object the page still lists as untouched.
+fn self_listing_bytes() -> Vec<u8> {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+    ];
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    pdf.into_bytes()
+}
+
+#[test]
+fn a_layer_that_does_not_verify_changes_nothing() {
+    let mut doc = Document::new(self_listing_bytes()).unwrap();
+    let add = |page| Edit::Add {
+        page,
+        annotation: note(10., 150.),
+    };
+    doc.set_layer(&[add(0)]).unwrap();
+    let area = doc.page_size(0).to_rect();
+    let shown = doc.snapshot(0, area, 100).unwrap().pixels;
+
+    // The writer writes this layer; reading it back is what refuses it.
+    let source = hayro_interpret::hayro_syntax::Pdf::new(self_listing_bytes()).unwrap();
+    let layer = hayro_edit::Layer {
+        edits: vec![add(0), add(1)],
+    };
+    assert!(layer.write(&source, 10_000, None).is_ok());
+    assert_eq!(doc.set_layer(&[add(0), add(1)]), Err(EditError::Damaged));
+    assert_eq!(doc.save(&[add(1)], 0), Err(EditError::Damaged));
+
+    assert_eq!(
+        only(&hits(&doc, 0, (20., 160.), 0.)),
+        (Kind::Text, None, Some(0))
+    );
+    assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
+}

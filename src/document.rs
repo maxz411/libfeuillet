@@ -430,4 +430,151 @@ mod tests {
         assert_eq!(doc.arena.base().as_ptr(), base);
         assert_eq!(doc.source(), blank_page());
     }
+
+    /// `pages` pages, each with a content stream, two highlights and, when
+    /// `image` is non-zero, an uncompressed gray image of that many bytes.
+    fn many_pages(pages: usize, image: usize) -> Vec<u8> {
+        let mut pdf = b"%PDF-1.7\n".to_vec();
+        let mut offsets = vec![0; 2];
+        let object = |pdf: &mut Vec<u8>, offsets: &mut Vec<usize>, body: &[u8]| {
+            let n = offsets.len() + 1;
+            offsets.push(pdf.len());
+            pdf.extend_from_slice(format!("{n} 0 obj\n").as_bytes());
+            pdf.extend_from_slice(body);
+            pdf.extend_from_slice(b"\nendobj\n");
+            n
+        };
+        let side = (image as f64).sqrt() as usize;
+        let pixels = vec![0x80_u8; side * side];
+        let mut kids = Vec::new();
+        for _ in 0..pages {
+            let n = offsets.len() + 1;
+            kids.push(format!("{n} 0 R"));
+            let xobject = if image > 0 {
+                format!("/XObject << /Im {} 0 R >>", n + 4)
+            } else {
+                String::new()
+            };
+            let page = format!(
+                "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 612 792] /Contents {} 0 R /Resources << {xobject} >> /Annots [{} 0 R {} 0 R] >>",
+                n + 1,
+                n + 2,
+                n + 3
+            );
+            object(&mut pdf, &mut offsets, page.as_bytes());
+            let content = if image > 0 {
+                "q 400 0 0 400 100 200 cm /Im Do Q 0 0 0 rg 20 90 160 20 re f"
+            } else {
+                "0 0 0 rg 20 90 160 20 re f"
+            };
+            object(
+                &mut pdf,
+                &mut offsets,
+                format!(
+                    "<< /Length {} >>\nstream\n{content}\nendstream",
+                    content.len()
+                )
+                .as_bytes(),
+            );
+            for _ in 0..2 {
+                object(&mut pdf, &mut offsets, format!("<< /Type /Annot /Subtype /Highlight /Rect [70 700 200 730] /P {n} 0 R /C [1 1 0] /F 4 /QuadPoints [70 730 200 730 70 700 200 700] >>").as_bytes());
+            }
+            if image > 0 {
+                let mut body = format!("<< /Type /XObject /Subtype /Image /Width {side} /Height {side} /ColorSpace /DeviceGray /BitsPerComponent 8 /Length {} >>\nstream\n", pixels.len()).into_bytes();
+                body.extend_from_slice(&pixels);
+                body.extend_from_slice(b"\nendstream");
+                object(&mut pdf, &mut offsets, &body);
+            }
+        }
+        offsets[0] = pdf.len();
+        pdf.extend_from_slice(b"1 0 obj\n<< /Type /Catalog /Pages 2 0 R >>\nendobj\n");
+        offsets[1] = pdf.len();
+        pdf.extend_from_slice(
+            format!(
+                "2 0 obj\n<< /Type /Pages /Kids [{}] /Count {pages} >>\nendobj\n",
+                kids.join(" ")
+            )
+            .as_bytes(),
+        );
+        let xref = pdf.len();
+        pdf.extend_from_slice(
+            format!("xref\n0 {}\n0000000000 65535 f \n", offsets.len() + 1).as_bytes(),
+        );
+        for at in &offsets {
+            pdf.extend_from_slice(format!("{at:010} 00000 n \n").as_bytes());
+        }
+        pdf.extend_from_slice(
+            format!(
+                "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref}\n%%EOF\n",
+                offsets.len() + 1
+            )
+            .as_bytes(),
+        );
+        pdf
+    }
+
+    /// The pen-stroke path, verified and not. Run with `cargo test --release
+    /// --lib layer_change_cost -- --ignored --nocapture`.
+    #[test]
+    #[ignore]
+    fn layer_change_cost() {
+        use std::time::Instant;
+        for (name, bytes) in [
+            ("1,000 pages", many_pages(1000, 0)),
+            ("50 pages of 10 MB images", many_pages(50, 10_000_000)),
+        ] {
+            let len = bytes.len();
+            let mut doc = Document::new(bytes).unwrap();
+            let (capacity, base) = (doc.arena.capacity(), doc.arena.base().as_ptr());
+            let page = doc.page_count() / 2;
+            let stroke = |i: usize| {
+                let ink = vec![
+                    (0..=i % 64)
+                        .map(|j| Point::new(100. + j as f64, 300. + (j % 7) as f64))
+                        .collect(),
+                ];
+                vec![Edit::Add {
+                    page,
+                    annotation: hayro_edit::Annotation {
+                        ink,
+                        width: 2.,
+                        ..hayro_edit::Annotation::new(Kind::Ink, [0., 0., 1.])
+                    },
+                }]
+            };
+            let runs = 200;
+            let start = Instant::now();
+            for i in 0..runs {
+                doc.set_layer(&stroke(i)).unwrap();
+            }
+            let verified = start.elapsed() / runs as u32;
+
+            // The same path without the postcondition: write, append, open.
+            doc.set_layer(&[]).unwrap();
+            let start = Instant::now();
+            let mut verify = std::time::Duration::ZERO;
+            for i in 0..runs {
+                let layer = doc.user_layer(&stroke(i)).unwrap();
+                let mut expected = None;
+                let view = doc.arena.append_with(|at| {
+                    let update = layer.write(&doc.source, at, None).unwrap();
+                    expected = Some(update.expected);
+                    update.bytes
+                });
+                let pdf = Pdf::new(view).unwrap();
+                let t = Instant::now();
+                expected.unwrap().verify(&doc.source, &pdf).unwrap();
+                verify += t.elapsed();
+            }
+            let total = start.elapsed() / runs as u32;
+            let verify = verify / runs as u32;
+            println!(
+                "{name} ({:.1} MB): set_layer {verified:?}; unverified {:?}, verify alone {verify:?}",
+                len as f64 / 1e6,
+                total - verify,
+            );
+            assert_eq!(doc.arena.capacity(), capacity, "the arena moved");
+            assert_eq!(doc.arena.base().as_ptr(), base, "the base was copied");
+        }
+    }
 }
