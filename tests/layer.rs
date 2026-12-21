@@ -466,3 +466,99 @@ fn a_layer_that_does_not_apply_changes_nothing() {
     );
     assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
 }
+
+#[test]
+fn hits_leave_out_file_annotations_the_renderer_does_not_draw() {
+    // A highlight with quads but no appearance draws nothing.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /F 4 /QuadPoints [20 140 100 140 20 120 100 120] >>",
+    ];
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    let mut doc = Document::new(pdf.into_bytes()).unwrap();
+    let found = doc.annotations(0);
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].has_appearance);
+    assert!(hits(&doc, 0, (60., 70.), 0.).is_empty());
+    // Once the layer draws it, it can be hit.
+    doc.set_layer(&[Edit::Replace {
+        page: 0,
+        object: found[0].object,
+        annotation: found[0].annotation.clone(),
+    }])
+    .unwrap();
+    assert_eq!(
+        only(&hits(&doc, 0, (60., 70.), 0.)),
+        (Kind::Highlight, Some(found[0].object), Some(0))
+    );
+}
+
+#[test]
+fn annotations_two_pages_list_are_left_out_and_left_alone() {
+    // Both pages list one note and one highlight, each with an appearance.
+    let square = "1 1 0 rg 0 0 20 20 re f";
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R 6 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Text /Rect [10 170 30 190] /F 4 /Contents (Shared) /AP << /N 7 0 R >> >>".into(),
+        "<< /Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /F 4 /QuadPoints [20 140 100 140 20 120 100 120] /AP << /N 7 0 R >> >>".into(),
+        format!("<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length {} >>\nstream\n{square}\nendstream", square.len()),
+    ];
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut xref = "xref\n0 8\n0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    let original = pdf.into_bytes();
+    let mut doc = Document::new(original.clone()).unwrap();
+    for page in 0..2 {
+        assert!(doc.annotations(page).is_empty());
+        // From the top left: the note at (20, 20), the highlight at (60, 70).
+        assert!(hits(&doc, page, (20., 20.), 0.).is_empty());
+        assert!(hits(&doc, page, (60., 70.), 0.).is_empty());
+    }
+    let strokes: Vec<_> = (0..2)
+        .map(|page| Edit::Add {
+            page,
+            annotation: ink([1., 0., 0.], Point::new(20., 150.), Point::new(80., 150.)),
+        })
+        .collect();
+    doc.set_layer(&strokes).unwrap();
+    // The shared ones still draw, with their own appearance.
+    assert_eq!(at(&pixels(&doc, 0), 200, (20, 20)), [255, 255, 0, 255]);
+    let saved = doc.save(&strokes, 0).unwrap();
+    let update = &saved[original.len()..];
+    let redefined = |n: u32| {
+        let head = format!("\n{n} 0 obj");
+        update.windows(head.len()).any(|w| w == head.as_bytes())
+    };
+    assert!(!redefined(5) && !redefined(6) && !redefined(7));
+    let reopened = Document::new(saved).unwrap();
+    for page in 0..2 {
+        let found = reopened.annotations(page);
+        assert_eq!(found.len(), 1);
+        assert_eq!(found[0].annotation.kind, Kind::Ink);
+        assert_eq!(
+            at(&pixels(&reopened, page), 200, (20, 20)),
+            [255, 255, 0, 255]
+        );
+    }
+}

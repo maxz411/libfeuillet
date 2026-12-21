@@ -1,8 +1,8 @@
+use std::collections::BTreeSet;
 use std::sync::{Arc, OnceLock};
 
 use hayro_edit::{Annotation, Edit, Found, Layer};
-use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
-use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, page::Page};
+use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, object::ObjectIdentifier, page::Page};
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{
     Context, Device, InterpreterCache, InterpreterSettings, RenderContent, interpret_page,
@@ -56,6 +56,13 @@ pub enum EditError {
     /// There was no random source for the initialization vectors AES needs.
     #[error("no random source for encryption")]
     NoRandom,
+    /// More than one page lists the annotation, so changing it would change
+    /// it on each of them.
+    #[error("object {} {} on page {page} is listed by more than one page", object.obj_number, object.gen_number)]
+    Shared {
+        page: usize,
+        object: ObjectIdentifier,
+    },
 }
 
 impl From<hayro_edit::Error> for EditError {
@@ -67,6 +74,7 @@ impl From<hayro_edit::Error> for EditError {
             hayro_edit::Error::NotOnPage { page, object } => Self::NotOnPage { page, object },
             hayro_edit::Error::OffsetInsideBase => Self::OffsetInsideBase,
             hayro_edit::Error::NoRandom => Self::NoRandom,
+            hayro_edit::Error::Shared { page, object } => Self::Shared { page, object },
         }
     }
 }
@@ -231,6 +239,8 @@ pub(crate) struct PdfDocument {
     pub(crate) layer: Arc<Layer>,
     /// Each page's annotations in the opened file, in user space, read once.
     found: Vec<OnceLock<Arc<[Found]>>>,
+    /// The annotations more than one page lists, which no edit may change.
+    shared: OnceLock<BTreeSet<ObjectIdentifier>>,
     /// Each page's transform from user space to displayed points from its top
     /// left, and how much it scales lengths.
     spaces: Arc<[(Affine, f64)]>,
@@ -252,6 +262,7 @@ impl PdfDocument {
             arena,
             source: pdf.clone(),
             found: (0..pages.len()).map(|_| OnceLock::new()).collect(),
+            shared: OnceLock::new(),
             spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
             source_caches: SourceCachePool::new(pdf.clone()),
             snapshots: SnapshotCache::default(),
@@ -343,7 +354,8 @@ impl PdfDocument {
 
     /// The highlight, underline, strike-out, ink and note annotations the
     /// opened file has on a page, in displayed page points from its top left.
-    /// The layer's edits are not included. An invalid page has none.
+    /// The layer's edits are not included, nor an annotation more than one
+    /// page lists, which can't be edited. An invalid page has none.
     pub(crate) fn annotations(&self, page: usize) -> Vec<Found> {
         let Some(&(to_page, scale)) = self.spaces.get(page) else {
             return Vec::new();
@@ -357,9 +369,17 @@ impl PdfDocument {
             .collect()
     }
 
-    /// The opened file's annotations on a valid page, in user space.
+    /// The opened file's annotations on a valid page, in user space. One that
+    /// more than one page lists is left out: the writer refuses to change it,
+    /// so it's never offered for editing and only draws as part of the page.
     fn found(&self, page: usize) -> &Arc<[Found]> {
-        self.found[page].get_or_init(|| hayro_edit::annotations(&self.source.pages()[page]).into())
+        self.found[page].get_or_init(|| {
+            let shared = self.shared.get_or_init(|| hayro_edit::shared(&self.source));
+            hayro_edit::annotations(&self.source.pages()[page])
+                .into_iter()
+                .filter(|f| !shared.contains(&f.object))
+                .collect()
+        })
     }
 
     /// What the document displays now, for hit-testing from any thread while
