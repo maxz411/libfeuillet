@@ -3,7 +3,7 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::build::{Drawing, Page as BuiltPage};
-use crate::cache::{BaseSnapshot, ContextGuard, MAX_SNAPSHOT_PAGES, SnapshotKey};
+use crate::cache::{BaseSnapshot, ContextGuard, CoverageGuard, MAX_SNAPSHOT_PAGES, SnapshotKey};
 use crate::coverage::{Band, Coverage, GlyphCache, ROWS, Rasterizer, SOLID};
 use crate::document::{Content, PdfRenderer, RendererContent};
 use crate::laid::Laid;
@@ -1028,7 +1028,6 @@ fn laid_render_direct(
     if !state.pages.contains_key(&index) && state.pages.len() >= MAX_SNAPSHOT_PAGES {
         state.pages.clear();
         state.glyphs.clear();
-        state.coverage = Coverage::default();
     }
     let drawing = state.pages.entry(index).or_insert_with(|| laid.read(index));
     match drawing {
@@ -1038,8 +1037,9 @@ fn laid_render_direct(
                 (-region.x0 * scale, -region.y0 * scale),
                 bounds.size() * scale,
             );
+            let mut coverage = CoverageGuard::checkout();
             compose_simple_into(
-                (page, rasterizer, &mut state.glyphs, &mut state.coverage),
+                (page, rasterizer, &mut state.glyphs, &mut coverage),
                 (width, height),
                 paper,
                 scale,
@@ -1370,13 +1370,14 @@ impl PdfRenderer {
             .snapshot_drawing_cancellable(index, cancel_arc)
             .map_err(|()| SnapshotError::Cancelled)?;
 
-        if let Some((built_page, rasterizer, glyphs, coverage)) = simple {
+        if let Some((built_page, rasterizer, glyphs)) = simple {
             let paper = Rect::from_origin_size(
                 (-region.x0 * geom.scale, -region.y0 * geom.scale),
                 geom.bounds.size() * geom.scale,
             );
+            let mut coverage = CoverageGuard::checkout();
             return compose_simple_into(
-                (built_page, rasterizer, glyphs, coverage),
+                (built_page, rasterizer, glyphs, &mut coverage),
                 (geom.width, geom.height),
                 paper,
                 geom.scale,

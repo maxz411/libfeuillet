@@ -2,7 +2,7 @@
 //! frame or snapshot without changing the public API.
 
 use std::collections::VecDeque;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::build::{Drawing, Page as BuiltPage};
@@ -16,6 +16,13 @@ use rustc_hash::{FxHashMap, FxHashSet};
 
 pub(crate) const MAX_SNAPSHOT_PAGES: usize = 24;
 const MAX_RENDER_CACHE_CALLS: usize = 256;
+const MAX_GLOBAL_IDLE_SOURCE_CACHES: usize = 4;
+
+static NEXT_DOC_ID: AtomicU64 = AtomicU64::new(1);
+
+fn next_doc_id() -> u64 {
+    NEXT_DOC_ID.fetch_add(1, Ordering::Relaxed)
+}
 
 /// Quick byte check to avoid parsing a complex page into `build::Page` only to
 /// discard it on an image, shading, pattern, or ExtGState operator.
@@ -40,7 +47,6 @@ pub(crate) struct OwnedSourceCache {
     hinting: HintingCache,
     snapshot_pages: FxHashMap<usize, Drawing>,
     snapshot_glyphs: GlyphCache,
-    snapshot_coverage: Coverage,
     pdf: Arc<Pdf>,
 }
 
@@ -62,7 +68,6 @@ impl OwnedSourceCache {
             hinting: HintingCache::new(),
             snapshot_pages: FxHashMap::default(),
             snapshot_glyphs: GlyphCache::default(),
-            snapshot_coverage: Coverage::default(),
             pdf,
         }
     }
@@ -86,7 +91,6 @@ impl OwnedSourceCache {
             &mut BuiltPage,
             &mut crate::coverage::Rasterizer,
             &mut GlyphCache,
-            &mut Coverage,
         )>,
         (),
     > {
@@ -97,7 +101,6 @@ impl OwnedSourceCache {
             if self.snapshot_pages.len() >= MAX_SNAPSHOT_PAGES {
                 self.snapshot_pages.clear();
                 self.snapshot_glyphs.clear();
-                self.snapshot_coverage = Coverage::default();
                 self.rotate_interpreter();
             }
             // SAFETY: `self.pdf` is heap-stable behind `Arc` and dropped after
@@ -122,12 +125,7 @@ impl OwnedSourceCache {
         Ok(match self.snapshot_pages.get_mut(&index).unwrap() {
             Drawing::Simple(pair) => {
                 let (page, rasterizer) = &mut **pair;
-                Some((
-                    page,
-                    rasterizer,
-                    &mut self.snapshot_glyphs,
-                    &mut self.snapshot_coverage,
-                ))
+                Some((page, rasterizer, &mut self.snapshot_glyphs))
             }
             Drawing::Full => None,
         })
@@ -177,33 +175,57 @@ impl OwnedSourceCache {
     }
 }
 
-/// Pool of [`OwnedSourceCache`]s for one `Document::source`.
-/// Cheaply cloneable so concurrent [`Renderer`](crate::Renderer) handles share
-/// warm font/outline/page caches across threads without blocking each other.
-#[derive(Clone)]
-pub(crate) struct SourceCachePool(Arc<SourceCachePoolInner>);
+/// Global list of at most [`MAX_GLOBAL_IDLE_SOURCE_CACHES`] idle
+/// [`OwnedSourceCache`] entries across all open documents, most-recently-used
+/// at the front. Never locked while holding another cache lock or rendering.
+static IDLE_SOURCE_CACHES: Mutex<VecDeque<(u64, OwnedSourceCache)>> = Mutex::new(VecDeque::new());
 
-struct SourceCachePoolInner {
+/// Handle identifying a document's slots in [`IDLE_SOURCE_CACHES`]. Cheaply
+/// cloneable so concurrent [`Renderer`](crate::Renderer) handles share warm
+/// font/outline/page caches across threads without blocking each other.
+#[derive(Clone)]
+pub(crate) struct SourceCachePool(Arc<SourceCacheOwner>);
+
+struct SourceCacheOwner {
+    doc_id: u64,
     pdf: Arc<Pdf>,
-    pool: Mutex<Vec<OwnedSourceCache>>,
+}
+
+impl Drop for SourceCacheOwner {
+    fn drop(&mut self) {
+        let evicted: Vec<OwnedSourceCache> = {
+            let Ok(mut idle) = IDLE_SOURCE_CACHES.lock() else {
+                return;
+            };
+            let mut removed = Vec::new();
+            let mut i = 0;
+            while i < idle.len() {
+                if idle[i].0 == self.doc_id {
+                    removed.push(idle.remove(i).unwrap().1);
+                } else {
+                    i += 1;
+                }
+            }
+            removed
+        };
+        drop(evicted);
+    }
 }
 
 impl SourceCachePool {
     pub(crate) fn new(pdf: Arc<Pdf>) -> Self {
-        Self(Arc::new(SourceCachePoolInner {
+        Self(Arc::new(SourceCacheOwner {
+            doc_id: next_doc_id(),
             pdf,
-            pool: Mutex::new(Vec::new()),
         }))
     }
 
     pub(crate) fn checkout(&self) -> SourceCacheGuard<'_> {
-        let cache = self
-            .0
-            .pool
-            .lock()
-            .ok()
-            .and_then(|mut pool| pool.pop())
-            .unwrap_or_else(|| OwnedSourceCache::new(Arc::clone(&self.0.pdf)));
+        let existing = IDLE_SOURCE_CACHES.lock().ok().and_then(|mut idle| {
+            let pos = idle.iter().position(|(id, _)| *id == self.0.doc_id)?;
+            idle.remove(pos).map(|(_, cache)| cache)
+        });
+        let cache = existing.unwrap_or_else(|| OwnedSourceCache::new(Arc::clone(&self.0.pdf)));
         SourceCacheGuard {
             pool: self,
             cache: Some(cache),
@@ -231,11 +253,71 @@ impl std::ops::DerefMut for SourceCacheGuard<'_> {
 
 impl Drop for SourceCacheGuard<'_> {
     fn drop(&mut self) {
-        if let Some(cache) = self.cache.take()
-            && let Ok(mut pool) = self.pool.0.pool.lock()
+        let Some(cache) = self.cache.take() else {
+            return;
+        };
+        if std::thread::panicking() {
+            return;
+        }
+        let evicted: Vec<OwnedSourceCache> = {
+            let Ok(mut idle) = IDLE_SOURCE_CACHES.lock() else {
+                return;
+            };
+            idle.push_front((self.pool.0.doc_id, cache));
+            let mut dropped = Vec::new();
+            while idle.len() > MAX_GLOBAL_IDLE_SOURCE_CACHES {
+                if let Some((_, old)) = idle.pop_back() {
+                    dropped.push(old);
+                }
+            }
+            dropped
+        };
+        drop(evicted);
+    }
+}
+
+/// Reusable scratch [`Coverage`] pooled globally across all documents rather
+/// than retained per document, since standalone snapshots reset it on every call.
+static COVERAGE_POOL: Mutex<Vec<Coverage>> = Mutex::new(Vec::new());
+
+pub(crate) struct CoverageGuard {
+    inner: Option<Coverage>,
+}
+
+impl CoverageGuard {
+    pub(crate) fn checkout() -> Self {
+        let inner = COVERAGE_POOL
+            .lock()
+            .ok()
+            .and_then(|mut pool| pool.pop())
+            .unwrap_or_default();
+        Self { inner: Some(inner) }
+    }
+}
+
+impl std::ops::Deref for CoverageGuard {
+    type Target = Coverage;
+    fn deref(&self) -> &Self::Target {
+        self.inner.as_ref().unwrap()
+    }
+}
+
+impl std::ops::DerefMut for CoverageGuard {
+    fn deref_mut(&mut self) -> &mut Self::Target {
+        self.inner.as_mut().unwrap()
+    }
+}
+
+impl Drop for CoverageGuard {
+    fn drop(&mut self) {
+        if std::thread::panicking() {
+            return;
+        }
+        if let Some(inner) = self.inner.take()
+            && let Ok(mut pool) = COVERAGE_POOL.lock()
             && pool.len() < 2
         {
-            pool.push(cache);
+            pool.push(inner);
         }
     }
 }
@@ -249,6 +331,12 @@ pub(crate) struct SnapshotKey {
     pub edge: u16,
 }
 
+#[derive(Clone, Copy, PartialEq, Eq, Hash)]
+struct GlobalSnapshotKey {
+    doc_id: u64,
+    key: SnapshotKey,
+}
+
 pub(crate) struct BaseSnapshot {
     pub width: u16,
     pub height: u16,
@@ -256,23 +344,78 @@ pub(crate) struct BaseSnapshot {
 }
 
 const MAX_SNAPSHOT_CACHE_BYTES: usize = 64 * 1024 * 1024;
-const MAX_SNAPSHOT_CACHE_ENTRIES: usize = 16;
+/// Bounds the list itself, which the byte budget doesn't count, and the scan a
+/// lookup makes under the lock.
+const MAX_SNAPSHOT_CACHE_ENTRIES: usize = 64;
 
-#[derive(Default)]
-struct SnapshotLru {
-    entries: VecDeque<(SnapshotKey, Arc<BaseSnapshot>)>,
+struct GlobalSnapshotLru {
+    entries: VecDeque<(GlobalSnapshotKey, Arc<BaseSnapshot>)>,
     recycled: Vec<Vec<u8>>,
     /// Total allocated `capacity()` across both `entries` and `recycled`.
     bytes: usize,
 }
 
-#[derive(Clone, Default)]
-pub(crate) struct SnapshotCache(Arc<Mutex<SnapshotLru>>);
+impl GlobalSnapshotLru {
+    const fn new() -> Self {
+        Self {
+            entries: VecDeque::new(),
+            recycled: Vec::new(),
+            bytes: 0,
+        }
+    }
+}
+
+/// Single global LRU cache for base snapshots across all open documents.
+/// Insert, byte accounting, and eviction happen atomically under this lock;
+/// evicted allocations are dropped after releasing it.
+static GLOBAL_SNAPSHOT_CACHE: Mutex<GlobalSnapshotLru> = Mutex::new(GlobalSnapshotLru::new());
+
+struct SnapshotCacheOwner {
+    doc_id: u64,
+}
+
+impl Drop for SnapshotCacheOwner {
+    fn drop(&mut self) {
+        let removed: Vec<Arc<BaseSnapshot>> = {
+            let Ok(mut lru) = GLOBAL_SNAPSHOT_CACHE.lock() else {
+                return;
+            };
+            let mut dropped = Vec::new();
+            let mut i = 0;
+            while i < lru.entries.len() {
+                if lru.entries[i].0.doc_id == self.doc_id {
+                    let (_, snap) = lru.entries.remove(i).unwrap();
+                    lru.bytes = lru.bytes.saturating_sub(snap.pixels.capacity());
+                    dropped.push(snap);
+                } else {
+                    i += 1;
+                }
+            }
+            dropped
+        };
+        drop(removed);
+    }
+}
+
+#[derive(Clone)]
+pub(crate) struct SnapshotCache(Arc<SnapshotCacheOwner>);
+
+impl Default for SnapshotCache {
+    fn default() -> Self {
+        Self(Arc::new(SnapshotCacheOwner {
+            doc_id: next_doc_id(),
+        }))
+    }
+}
 
 impl SnapshotCache {
     pub(crate) fn get(&self, key: SnapshotKey) -> Option<Arc<BaseSnapshot>> {
-        let mut lru = self.0.lock().ok()?;
-        let pos = lru.entries.iter().position(|(k, _)| *k == key)?;
+        let full = GlobalSnapshotKey {
+            doc_id: self.0.doc_id,
+            key,
+        };
+        let mut lru = GLOBAL_SNAPSHOT_CACHE.lock().ok()?;
+        let pos = lru.entries.iter().position(|(k, _)| *k == full)?;
         let entry = lru.entries.remove(pos)?;
         let value = Arc::clone(&entry.1);
         lru.entries.push_back(entry);
@@ -284,14 +427,16 @@ impl SnapshotCache {
     /// snapshots without letting a small snapshot pin a much larger allocation.
     pub(crate) fn take_buffer(&self, len: usize) -> Vec<u8> {
         let max_cap = len.saturating_mul(2).max(256 * 1024);
-        if let Ok(mut lru) = self.0.lock()
-            && let Some(pos) = lru
+        let taken = GLOBAL_SNAPSHOT_CACHE.lock().ok().and_then(|mut lru| {
+            let pos = lru
                 .recycled
                 .iter()
-                .position(|b| b.capacity() >= len && b.capacity() <= max_cap)
-        {
-            let mut buf = lru.recycled.swap_remove(pos);
+                .position(|b| b.capacity() >= len && b.capacity() <= max_cap)?;
+            let buf = lru.recycled.swap_remove(pos);
             lru.bytes = lru.bytes.saturating_sub(buf.capacity());
+            Some(buf)
+        });
+        if let Some(mut buf) = taken {
             buf.resize(len, 0);
             return buf;
         }
@@ -303,45 +448,72 @@ impl SnapshotCache {
         if cap > MAX_SNAPSHOT_CACHE_BYTES {
             return;
         }
-        let Ok(mut lru) = self.0.lock() else {
-            return;
+        let full = GlobalSnapshotKey {
+            doc_id: self.0.doc_id,
+            key,
         };
-        if let Some(pos) = lru.entries.iter().position(|(k, _)| *k == key)
-            && let Some((_, old)) = lru.entries.remove(pos)
+        let mut dropped_snaps = Vec::new();
+        let mut dropped_bufs = Vec::new();
         {
-            lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
-            recycle_buffer(&mut lru, old, cap);
-        }
-        while lru.bytes + cap > MAX_SNAPSHOT_CACHE_BYTES {
-            if let Some(buf) = lru.recycled.pop() {
-                lru.bytes = lru.bytes.saturating_sub(buf.capacity());
-            } else if let Some((_, old)) = lru.entries.pop_front() {
+            let Ok(mut lru) = GLOBAL_SNAPSHOT_CACHE.lock() else {
+                return;
+            };
+            if let Some(pos) = lru.entries.iter().position(|(k, _)| *k == full)
+                && let Some((_, old)) = lru.entries.remove(pos)
+            {
                 lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
-                recycle_buffer(&mut lru, old, cap);
-            } else {
-                break;
+                recycle_or_defer(&mut lru, old, cap, &mut dropped_snaps, &mut dropped_bufs);
             }
+            while lru.entries.len() >= MAX_SNAPSHOT_CACHE_ENTRIES {
+                let Some((_, old)) = lru.entries.pop_front() else {
+                    break;
+                };
+                lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
+                recycle_or_defer(&mut lru, old, cap, &mut dropped_snaps, &mut dropped_bufs);
+            }
+            while lru.bytes + cap > MAX_SNAPSHOT_CACHE_BYTES {
+                if let Some(buf) = lru.recycled.pop() {
+                    lru.bytes = lru.bytes.saturating_sub(buf.capacity());
+                    dropped_bufs.push(buf);
+                } else if let Some((_, old)) = lru.entries.pop_front() {
+                    lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
+                    recycle_or_defer(&mut lru, old, cap, &mut dropped_snaps, &mut dropped_bufs);
+                } else {
+                    break;
+                }
+            }
+            lru.bytes += cap;
+            lru.entries.push_back((full, value));
         }
-        while lru.entries.len() >= MAX_SNAPSHOT_CACHE_ENTRIES
-            && let Some((_, old)) = lru.entries.pop_front()
-        {
-            lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
-            recycle_buffer(&mut lru, old, cap);
-        }
-        lru.bytes += cap;
-        lru.entries.push_back((key, value));
+        drop(dropped_snaps);
+        drop(dropped_bufs);
     }
 }
 
-fn recycle_buffer(lru: &mut SnapshotLru, old: Arc<BaseSnapshot>, incoming_cap: usize) {
-    if lru.recycled.len() < 2
-        && let Ok(base) = Arc::try_unwrap(old)
-    {
-        let cap = base.pixels.capacity();
-        if cap <= 16 * 1024 * 1024 && lru.bytes + incoming_cap + cap <= MAX_SNAPSHOT_CACHE_BYTES {
-            lru.bytes += cap;
-            lru.recycled.push(base.pixels);
+fn recycle_or_defer(
+    lru: &mut GlobalSnapshotLru,
+    old: Arc<BaseSnapshot>,
+    incoming_cap: usize,
+    dropped_snaps: &mut Vec<Arc<BaseSnapshot>>,
+    dropped_bufs: &mut Vec<Vec<u8>>,
+) {
+    if lru.recycled.len() < 2 {
+        match Arc::try_unwrap(old) {
+            Ok(base) => {
+                let cap = base.pixels.capacity();
+                if cap <= 16 * 1024 * 1024
+                    && lru.bytes + incoming_cap + cap <= MAX_SNAPSHOT_CACHE_BYTES
+                {
+                    lru.bytes += cap;
+                    lru.recycled.push(base.pixels);
+                } else {
+                    dropped_bufs.push(base.pixels);
+                }
+            }
+            Err(shared) => dropped_snaps.push(shared),
         }
+    } else {
+        dropped_snaps.push(old);
     }
 }
 
@@ -425,6 +597,9 @@ impl Drop for ContextGuard {
 mod tests {
     use super::*;
 
+    /// Serialize unit tests that assert exact state of the process-wide caches.
+    static TEST_LOCK: Mutex<()> = Mutex::new(());
+
     fn key(page: usize) -> SnapshotKey {
         SnapshotKey {
             page,
@@ -433,8 +608,70 @@ mod tests {
         }
     }
 
+    fn clear_global_caches() {
+        if let Ok(mut lru) = GLOBAL_SNAPSHOT_CACHE.lock() {
+            lru.entries.clear();
+            lru.recycled.clear();
+            lru.bytes = 0;
+        }
+        if let Ok(mut idle) = IDLE_SOURCE_CACHES.lock() {
+            idle.clear();
+        }
+        if let Ok(mut cov) = COVERAGE_POOL.lock() {
+            cov.clear();
+        }
+    }
+
+    fn assert_snapshot_accounting() -> usize {
+        let lru = GLOBAL_SNAPSHOT_CACHE.lock().unwrap();
+        let actual: usize = lru
+            .entries
+            .iter()
+            .map(|(_, v)| v.pixels.capacity())
+            .chain(lru.recycled.iter().map(Vec::capacity))
+            .sum();
+        assert_eq!(
+            lru.bytes, actual,
+            "recorded bytes ({}) != actual retained bytes ({actual})",
+            lru.bytes
+        );
+        assert!(
+            actual <= MAX_SNAPSHOT_CACHE_BYTES,
+            "retained bytes ({actual}) exceeded budget ({MAX_SNAPSHOT_CACHE_BYTES})"
+        );
+        actual
+    }
+
+    fn tiny_pdf() -> Arc<Pdf> {
+        let content = "0 g BT /F 12 Tf 20 100 Td (Hello) Tj ET\n";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] /Resources << /Font << /F 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        pdf.push_str(&format!(
+            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            pdf.len()
+        ));
+        Arc::new(Pdf::new(Arc::new(pdf.into_bytes())).unwrap())
+    }
+
     #[test]
     fn snapshot_cache_respects_capacity_budget_with_recycled_buffers() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_caches();
         let cache = SnapshotCache::default();
         let big_len = 10 * 1024 * 1024;
         for page in 0..8 {
@@ -447,15 +684,7 @@ mod tests {
                     pixels,
                 }),
             );
-            let lru = cache.0.lock().unwrap();
-            let actual: usize = lru
-                .entries
-                .iter()
-                .map(|(_, v)| v.pixels.capacity())
-                .chain(lru.recycled.iter().map(Vec::capacity))
-                .sum();
-            assert_eq!(lru.bytes, actual);
-            assert!(actual <= MAX_SNAPSHOT_CACHE_BYTES);
+            assert_snapshot_accounting();
         }
 
         // A small snapshot must not grab a 10 MiB recycled buffer and pin it.
@@ -473,14 +702,205 @@ mod tests {
                 pixels: oversized,
             }),
         );
-        let lru = cache.0.lock().unwrap();
-        let actual: usize = lru
+        assert_snapshot_accounting();
+
+        // Dropping the document removes its cached snapshots.
+        let doc_id = cache.0.doc_id;
+        drop(cache);
+        let remaining = GLOBAL_SNAPSHOT_CACHE
+            .lock()
+            .unwrap()
             .entries
             .iter()
-            .map(|(_, v)| v.pixels.capacity())
-            .chain(lru.recycled.iter().map(Vec::capacity))
-            .sum();
-        assert_eq!(lru.bytes, actual);
-        assert!(actual <= MAX_SNAPSHOT_CACHE_BYTES);
+            .filter(|(key, _)| key.doc_id == doc_id)
+            .count();
+        assert_eq!(remaining, 0);
+        assert_snapshot_accounting();
+    }
+
+    #[test]
+    fn snapshot_cache_bounds_total_bytes_across_many_documents() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_caches();
+        let caches: Vec<SnapshotCache> = (0..12).map(|_| SnapshotCache::default()).collect();
+        let len = 10 * 1024 * 1024;
+        for (i, cache) in caches.iter().enumerate() {
+            cache.insert(
+                key(i),
+                Arc::new(BaseSnapshot {
+                    width: 1024,
+                    height: 2560,
+                    pixels: vec![0u8; len],
+                }),
+            );
+        }
+        assert_snapshot_accounting();
+        // Most recent document stayed cached; oldest document was evicted.
+        assert!(caches.last().unwrap().get(key(11)).is_some());
+        assert!(caches.first().unwrap().get(key(0)).is_none());
+    }
+
+    #[test]
+    fn concurrent_inserts_into_one_document_keep_accounting_exact_and_bounded() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_caches();
+        let cache = SnapshotCache::default();
+        let len = 8 * 1024 * 1024;
+        let threads: Vec<_> = (0..4)
+            .map(|t| {
+                let c = cache.clone();
+                std::thread::spawn(move || {
+                    for i in 0..16 {
+                        let page = t * 100 + i;
+                        let pixels = c.take_buffer(len);
+                        c.insert(
+                            key(page),
+                            Arc::new(BaseSnapshot {
+                                width: 1024,
+                                height: 2048,
+                                pixels,
+                            }),
+                        );
+                        let _ = c.get(key(page));
+                    }
+                })
+            })
+            .collect();
+        for h in threads {
+            h.join().unwrap();
+        }
+        let retained = assert_snapshot_accounting();
+        assert!(retained > 0 && retained <= MAX_SNAPSHOT_CACHE_BYTES);
+    }
+
+    #[test]
+    fn just_hit_snapshot_survives_other_documents_insert() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_caches();
+        let doc_a = SnapshotCache::default();
+        let doc_b = SnapshotCache::default();
+        let len = 16 * 1024 * 1024;
+        // Fill the 64 MiB budget: A(0), B(0), B(1), B(2).
+        doc_a.insert(
+            key(0),
+            Arc::new(BaseSnapshot {
+                width: 2048,
+                height: 2048,
+                pixels: vec![0u8; len],
+            }),
+        );
+        for page in 0..3 {
+            doc_b.insert(
+                key(page),
+                Arc::new(BaseSnapshot {
+                    width: 2048,
+                    height: 2048,
+                    pixels: vec![0u8; len],
+                }),
+            );
+        }
+        // Hit A(0), refreshing its global recency ahead of B(0..3).
+        assert!(doc_a.get(key(0)).is_some());
+        // B inserts a new 16 MiB page: must evict B(0), NOT the just-hit A(0).
+        doc_b.insert(
+            key(3),
+            Arc::new(BaseSnapshot {
+                width: 2048,
+                height: 2048,
+                pixels: vec![0u8; len],
+            }),
+        );
+        assert_snapshot_accounting();
+        assert!(
+            doc_a.get(key(0)).is_some(),
+            "just-hit snapshot in doc A was evicted by doc B's insert"
+        );
+        assert!(
+            doc_b.get(key(0)).is_none(),
+            "oldest snapshot in doc B should have been evicted first"
+        );
+    }
+
+    #[test]
+    fn source_cache_hits_across_ten_renders_and_two_documents() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_caches();
+        let pool_a = SourceCachePool::new(tiny_pdf());
+        let pool_b = SourceCachePool::new(tiny_pdf());
+
+        // Single document rendered 10 times sequentially keeps reusing its warm cache.
+        for i in 0..10 {
+            let mut guard = pool_a.checkout();
+            if i == 0 {
+                assert_eq!(guard.render_calls, 0);
+            } else {
+                assert_eq!(
+                    guard.render_calls, i,
+                    "source cache missed on render {i} of single document"
+                );
+            }
+            guard.with_render(0, |_page, _cache| {});
+        }
+
+        // Second document rendered 4 times must not evict doc A when only 2 docs are open.
+        for j in 0..4 {
+            let mut guard = pool_b.checkout();
+            assert_eq!(guard.render_calls, j);
+            guard.with_render(0, |_page, _cache| {});
+        }
+        {
+            let guard = pool_a.checkout();
+            assert_eq!(
+                guard.render_calls, 10,
+                "doc A's source cache was evicted by 4 renders of doc B"
+            );
+        }
+
+        // Opening 6 distinct documents bounds global idle caches to MAX_GLOBAL_IDLE_SOURCE_CACHES.
+        let extras: Vec<SourceCachePool> =
+            (0..6).map(|_| SourceCachePool::new(tiny_pdf())).collect();
+        for p in &extras {
+            let mut g = p.checkout();
+            g.with_render(0, |_, _| {});
+        }
+        assert!(IDLE_SOURCE_CACHES.lock().unwrap().len() <= MAX_GLOBAL_IDLE_SOURCE_CACHES);
+    }
+
+    #[test]
+    fn alternating_tall_and_short_renders_keep_warm_coverage_bands() {
+        let _guard = TEST_LOCK.lock().unwrap_or_else(|e| e.into_inner());
+        clear_global_caches();
+        let tall_h: u32 = 2048;
+        let short_h: u32 = 128;
+        let tall_bands = (tall_h as usize).div_ceil(crate::coverage::ROWS);
+        assert!(tall_bands >= 16);
+
+        // Warm all 16 bands with heap allocations.
+        {
+            let mut cov = CoverageGuard::checkout();
+            cov.reset_snapshot(1024, tall_h);
+            assert_eq!(cov.bands.len(), tall_bands);
+            for band in &mut cov.bands {
+                band.runs.push([0, 10, crate::coverage::SOLID, 0xFF0000FF]);
+            }
+        }
+        // Short render (1 band) must not destroy the other 15 warmed bands.
+        {
+            let mut cov = CoverageGuard::checkout();
+            cov.reset_snapshot(1024, short_h);
+            assert_eq!(cov.bands.len(), 1);
+        }
+        // Subsequent tall render gets all 16 warmed bands back with capacity intact.
+        {
+            let mut cov = CoverageGuard::checkout();
+            cov.reset_snapshot(1024, tall_h);
+            assert_eq!(cov.bands.len(), tall_bands);
+            for (i, band) in cov.bands.iter().enumerate() {
+                assert!(
+                    band.runs.capacity() > 0,
+                    "tall band {i} lost its warmed allocation after a short render"
+                );
+            }
+        }
     }
 }

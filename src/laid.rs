@@ -19,7 +19,7 @@ use vello::peniko::{
 
 use crate::build::{Drawing, Page};
 use crate::cache::SnapshotCache;
-use crate::coverage::{Coverage, GlyphCache};
+use crate::coverage::GlyphCache;
 use crate::device::{HINTED_SIZES, UNITS_PER_EM};
 use crate::fonts::{Faces, FontGlyph};
 
@@ -50,7 +50,6 @@ pub(crate) struct Laid {
 pub(crate) struct SnapshotState {
     pub pages: FxHashMap<usize, Drawing>,
     pub glyphs: GlyphCache,
-    pub coverage: Coverage,
 }
 
 // SAFETY: what keeps these from being `Send` is hayro's: the `Rc` inside the
