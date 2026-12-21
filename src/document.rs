@@ -106,6 +106,7 @@ impl From<hayro_edit::Error> for EditError {
             hayro_edit::Error::OffsetInsideBase => Self::OffsetInsideBase,
             hayro_edit::Error::NoRandom => Self::NoRandom,
             hayro_edit::Error::Shared { page, object } => Self::Shared { page, object },
+            hayro_edit::Error::OverlayBase => Self::Damaged,
         }
     }
 }

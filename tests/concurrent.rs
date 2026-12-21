@@ -586,3 +586,174 @@ fn renderer_reads_outline_and_links_concurrently_across_layer_changes_and_drop()
         h.join().unwrap();
     }
 }
+
+fn chained_xref_pdf(sections: usize) -> Vec<u8> {
+    let mut bytes = simple_and_complex_pdf();
+    let marker = b"startxref\n";
+    let start = bytes
+        .windows(marker.len())
+        .rposition(|w| w == marker)
+        .unwrap()
+        + marker.len();
+    let end = start
+        + bytes[start..]
+            .iter()
+            .position(|&b| !b.is_ascii_digit())
+            .unwrap();
+    let mut prev_xref: usize = std::str::from_utf8(&bytes[start..end])
+        .unwrap()
+        .parse()
+        .unwrap();
+    for _ in 1..sections {
+        let xref_off = bytes.len();
+        bytes.extend_from_slice(
+            format!(
+                "xref\n0 0\ntrailer\n<< /Size 8 /Root 1 0 R /Prev {prev_xref} >>\nstartxref\n{xref_off}\n%%EOF\n"
+            )
+            .as_bytes(),
+        );
+        prev_xref = xref_off;
+    }
+    bytes
+}
+
+#[test]
+fn xref_depth_255_256_257_set_layer_and_save_agree() {
+    let add = [Edit::Add {
+        page: 0,
+        annotation: Annotation {
+            ink: vec![vec![Point::new(20., 20.), Point::new(80., 80.)]],
+            width: 2.0,
+            ..Annotation::new(Kind::Ink, [1.0, 0.0, 0.0])
+        },
+    }];
+
+    for (sections, expect_ok) in [(255, true), (256, false), (257, false)] {
+        let mut doc = Document::new(chained_xref_pdf(sections)).unwrap();
+        let set_res = doc.set_layer(&add);
+        let save_res = doc.save(&add, 0);
+        assert_eq!(
+            set_res.is_ok(),
+            expect_ok,
+            "sections={sections} set_layer={set_res:?}"
+        );
+        assert_eq!(
+            save_res.is_ok(),
+            expect_ok,
+            "sections={sections} save={save_res:?}"
+        );
+        assert_eq!(
+            set_res.is_ok(),
+            save_res.is_ok(),
+            "sections={sections}: set_layer and save disagreed"
+        );
+    }
+}
+
+#[test]
+fn render_into_preserves_stride_padding_sentinels_cold_and_cached() {
+    let mut doc = Document::new(simple_and_complex_pdf()).unwrap();
+    let renderer = doc.renderer();
+    let full = Rect::new(0., 0., 200., 200.);
+    const SENTINEL: u8 = 0xA5;
+
+    // Odd longest_edge (101 px -> 404 B/row) with wider 512 B stride (+108 B padding/row)
+    // and 128 B trailing guard after height * stride, across both simple (0) and complex (1)
+    // pages, both RGBA8 and BGRA8, on cold render and on cache hit.
+    for page in [0, 1] {
+        for format in [PixelFormat::Rgba8, PixelFormat::Bgra8] {
+            let expected = renderer.snapshot(page, full, 101).unwrap();
+            assert_eq!((expected.width, expected.height), (101, 101));
+            let row_bytes = usize::from(expected.width) * 4;
+            let stride = row_bytes + 108;
+            let trailing = 128;
+
+            // Fresh document for guaranteed cold render, then a warm render after snapshot() caches it.
+            let fresh_doc = Document::new(simple_and_complex_pdf()).unwrap();
+            let fresh_renderer = fresh_doc.renderer();
+            for phase in ["cold", "cached"] {
+                if phase == "cached" {
+                    let _ = fresh_renderer.snapshot(page, full, 101).unwrap();
+                }
+                let mut buf = vec![SENTINEL; stride * usize::from(expected.height) + trailing];
+                let mut target = RenderTarget {
+                    pixels: &mut buf,
+                    stride,
+                    format,
+                };
+                let dims = fresh_renderer
+                    .render_into(page, full, 101, &mut target, None)
+                    .unwrap();
+                assert_eq!(dims, (expected.width, expected.height));
+
+                for y in 0..usize::from(expected.height) {
+                    let row_start = y * stride;
+                    // Verify rendered pixels match snapshot.
+                    for x in 0..usize::from(expected.width) {
+                        let s = (y * usize::from(expected.width) + x) * 4;
+                        let d = row_start + x * 4;
+                        let got = match format {
+                            PixelFormat::Rgba8 => [buf[d], buf[d + 1], buf[d + 2], buf[d + 3]],
+                            PixelFormat::Bgra8 => [buf[d + 2], buf[d + 1], buf[d], buf[d + 3]],
+                        };
+                        assert_eq!(
+                            got,
+                            expected.pixels[s..s + 4],
+                            "pixel mismatch page={page} format={format:?} phase={phase} at ({x},{y})"
+                        );
+                    }
+                    // Verify stride padding bytes [width*4..stride) were never written.
+                    assert!(
+                        buf[row_start + row_bytes..row_start + stride]
+                            .iter()
+                            .all(|&b| b == SENTINEL),
+                        "stride padding clobbered on page={page} format={format:?} phase={phase} row={y}"
+                    );
+                }
+                assert!(
+                    buf[stride * usize::from(expected.height)..]
+                        .iter()
+                        .all(|&b| b == SENTINEL),
+                    "trailing guard bytes clobbered on page={page} format={format:?} phase={phase}"
+                );
+            }
+        }
+    }
+
+    // Also test an annotated page with wider stride.
+    doc.set_layer(&[Edit::Add {
+        page: 0,
+        annotation: Annotation {
+            ink: vec![vec![Point::new(10., 10.), Point::new(190., 190.)]],
+            width: 3.0,
+            ..Annotation::new(Kind::Ink, [0.9, 0.1, 0.1])
+        },
+    }])
+    .unwrap();
+    let r_annot = doc.renderer();
+    let expected = r_annot.snapshot(0, full, 101).unwrap();
+    let row_bytes = usize::from(expected.width) * 4;
+    let stride = row_bytes + 108;
+    let mut buf = vec![SENTINEL; stride * usize::from(expected.height) + 64];
+    let mut target = RenderTarget {
+        pixels: &mut buf,
+        stride,
+        format: PixelFormat::Bgra8,
+    };
+    r_annot
+        .render_into(0, full, 101, &mut target, None)
+        .unwrap();
+    for y in 0..usize::from(expected.height) {
+        assert!(
+            buf[y * stride + row_bytes..(y + 1) * stride]
+                .iter()
+                .all(|&b| b == SENTINEL),
+            "annotated stride padding clobbered at row {y}"
+        );
+    }
+    assert!(
+        buf[stride * usize::from(expected.height)..]
+            .iter()
+            .all(|&b| b == SENTINEL)
+    );
+}

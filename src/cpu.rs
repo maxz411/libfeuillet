@@ -625,6 +625,16 @@ fn blit_rgba_to_strided(
     }
 }
 
+fn fill_white_rows(chunk: &mut [[u8; 4]], width: usize, stride_px: usize) {
+    if stride_px == width {
+        bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+    } else {
+        for row in chunk.chunks_mut(stride_px) {
+            row[..width].fill([255, 255, 255, 255]);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn compose_simple_into(
     (built_page, rasterizer, glyphs, coverage): (
@@ -648,6 +658,7 @@ fn compose_simple_into(
     ) {
         return Err(SnapshotError::Cancelled);
     }
+    let w = usize::from(width);
     let stride_px = stride / 4;
     let bgra = format == PixelFormat::Bgra8;
     let bands = &coverage.bands;
@@ -667,7 +678,7 @@ fn compose_simple_into(
                         if is_cancelled(cancel) {
                             return;
                         }
-                        bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+                        fill_white_rows(chunk, w, stride_px);
                         compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
                     });
             });
@@ -676,7 +687,7 @@ fn compose_simple_into(
                 if is_cancelled(cancel) {
                     return Err(SnapshotError::Cancelled);
                 }
-                bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+                fill_white_rows(chunk, w, stride_px);
                 compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
             }
         }
@@ -687,7 +698,7 @@ fn compose_simple_into(
             if is_cancelled(cancel) {
                 return Err(SnapshotError::Cancelled);
             }
-            bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+            fill_white_rows(chunk, w, stride_px);
             compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
         }
     }
@@ -860,10 +871,12 @@ impl Renderer {
 
     /// Render a region directly into a caller-owned pixel buffer (e.g. a locked
     /// IOSurface) without allocating an intermediate full-page image on
-    /// unannotated pages.
+    /// unannotated pages. Writes only the first `width * 4` bytes of each row
+    /// and leaves trailing stride padding bytes untouched.
     ///
-    /// On [`SnapshotError::Cancelled`], pixel contents in `target` are
-    /// unspecified and internal caches remain consistent.
+    /// On [`SnapshotError::Cancelled`], pixel contents in `target` (within the
+    /// rendered `width * 4` bytes per row) are unspecified and internal caches
+    /// remain consistent.
     pub fn render_into(
         &self,
         index: usize,
@@ -1070,13 +1083,43 @@ fn render_vello_into(
     let stride_px = stride / 4;
     let bgra = format == PixelFormat::Bgra8;
     if let Ok(stride_u16) = u16::try_from(stride_px) {
+        let target_init = if stride_px == w {
+            TargetInit::Clear(Color::WHITE)
+        } else {
+            // `TargetInit::Clear` clears the whole `stride_u16`-wide pixmap
+            // including row padding; fill only the `width` pixels per row and
+            // composite with `SrcOver` so trailing stride bytes stay untouched.
+            let dst_pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst);
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use rayon::prelude::*;
+                if h > ROWS
+                    && let Some(pool) = crate::coverage::POOL.as_ref()
+                {
+                    pool.install(|| {
+                        dst_pixels
+                            .par_chunks_mut(stride_px * ROWS)
+                            .for_each(|chunk| {
+                                fill_white_rows(chunk, w, stride_px);
+                            });
+                    });
+                } else {
+                    fill_white_rows(dst_pixels, w, stride_px);
+                }
+            }
+            #[cfg(target_arch = "wasm32")]
+            {
+                fill_white_rows(dst_pixels, w, stride_px);
+            }
+            TargetInit::SrcOver
+        };
         let pixmap = PixmapMut::new(stride_u16, height, bytemuck::cast_slice_mut(dst))
             .ok_or(SnapshotError::Invalid)?;
         ctx.render_with(
             pixmap,
             resources,
             RasterizerSettings {
-                target_init: TargetInit::Clear(Color::WHITE),
+                target_init,
                 ..Default::default()
             },
         );
