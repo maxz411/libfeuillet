@@ -106,8 +106,10 @@ impl Fonts {
             }
         }
         // Then the book's own families, and last the placeholder, so that
-        // there is always a face and text shaped in the placeholder is
-        // exactly text with no face of its own.
+        // there is always a face. Parley gives text no family covers to the
+        // first family that has a face, so the placeholder shapes text only
+        // when nothing before it has one: no system or host font and no
+        // embedded one.
         for face in embedded {
             if !fallbacks.contains(&face.family) {
                 fallbacks.push(face.family.clone());
@@ -146,7 +148,7 @@ fn placeholder_blob() -> Blob<u8> {
         .clone()
 }
 
-/// Whether a run was shaped in the placeholder: text with no face for it.
+/// Whether a run was shaped in the placeholder: there was no real face.
 pub(crate) fn is_placeholder(font: &FontData) -> bool {
     font.data.id() == placeholder_blob().id()
 }
@@ -215,24 +217,27 @@ fn placeholder() -> Vec<u8> {
     font
 }
 
-/// A style's family list for parley, with the host's families after it.
+/// A style's family list for parley: its own families, serif when it names
+/// no generic (so a missing named family falls to the reader's serif, not to
+/// another of the book's faces), then the fallbacks.
 pub(crate) fn families(fallbacks: &[Arc<str>], families: &[Family]) -> FontFamily<'static> {
+    let mut list: Vec<FontFamilyName<'static>> = families
+        .iter()
+        .map(|family| match family {
+            Family::Named(name) => FontFamilyName::Named(Cow::Owned(name.to_string())),
+            Family::Generic(generic) => FontFamilyName::Generic(generic_family(*generic)),
+        })
+        .collect();
+    if !families
+        .iter()
+        .any(|family| matches!(family, Family::Generic(_)))
     {
-        let mut list: Vec<FontFamilyName<'static>> = families
-            .iter()
-            .map(|family| match family {
-                Family::Named(name) => FontFamilyName::Named(Cow::Owned(name.to_string())),
-                Family::Generic(generic) => FontFamilyName::Generic(generic_family(*generic)),
-            })
-            .collect();
-        for name in fallbacks {
-            list.push(FontFamilyName::Named(Cow::Owned(name.to_string())));
-        }
-        if list.is_empty() {
-            list.push(FontFamilyName::Generic(GenericFamily::Serif));
-        }
-        FontFamily::List(Cow::Owned(list))
+        list.push(FontFamilyName::Generic(GenericFamily::Serif));
     }
+    for name in fallbacks {
+        list.push(FontFamilyName::Named(Cow::Owned(name.to_string())));
+    }
+    FontFamily::List(Cow::Owned(list))
 }
 
 fn generic_family(generic: Generic) -> GenericFamily {

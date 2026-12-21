@@ -478,8 +478,8 @@ pub struct PixelRect {
 ///
 /// A source bounds the size of the rasters it hands out: one whose decoder
 /// can't reduce ([`Raster::max_reduction`] of 1) is decoded at full
-/// resolution even for a thumbnail. libfeuillet's own stop at 2^25 pixels
-/// or decode reduced.
+/// resolution even for a thumbnail. libfeuillet's own sources stop at 2^25
+/// pixels or decode reduced.
 pub trait Raster: Send + Sync {
     /// The picture's full-resolution size in pixels, both at least one.
     /// Known without decoding pixels.
