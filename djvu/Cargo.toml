@@ -9,4 +9,8 @@ repository = "https://github.com/maxz411/libfeuillet"
 keywords = ["djvu", "document", "decoder", "image", "wasm"]
 categories = ["multimedia::images", "parsing"]
 
+[features]
+# Synthetic DjVu builders (`feuillet_djvu::fixtures`) for other crates' tests.
+fixtures = []
+
 [dependencies]

@@ -415,7 +415,7 @@ impl<'a> ZpDecoder<'a> {
 /// Exact arbitrary-precision Z'-Coder encoder for test fixture generation.
 /// Maintains exact [lo, hi) dyadic bounds so encoding is guaranteed to be the
 /// exact mathematical inverse of `ZpDecoder` without subtle carry edge cases.
-#[cfg(test)]
+#[cfg(any(test, feature = "fixtures"))]
 pub(crate) struct ExactZpEncoder {
     a: u32,
     lo: u64,
@@ -425,7 +425,7 @@ pub(crate) struct ExactZpEncoder {
     lead_bit: u8,
 }
 
-#[cfg(test)]
+#[cfg(any(test, feature = "fixtures"))]
 impl ExactZpEncoder {
     pub fn new() -> Self {
         Self {

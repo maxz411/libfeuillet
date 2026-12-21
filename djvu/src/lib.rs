@@ -27,6 +27,8 @@ mod navm;
 mod text;
 mod zp;
 
+#[cfg(any(test, feature = "fixtures"))]
+pub mod fixtures;
 #[cfg(test)]
 mod tests;
 
@@ -502,6 +504,15 @@ impl<'doc, 'a> Page<'doc, 'a> {
     #[inline]
     pub fn title(&self) -> Option<&str> {
         self.entry.title.as_deref()
+    }
+
+    /// The IDs of the page's chunks in file order (`INFO`, `Sjbz`, `BG44`, ...), read from
+    /// the chunk headers without decoding anything: enough to tell which layers a page has
+    /// and whether it uses a codec this decoder lacks.
+    pub fn chunk_ids(&self) -> Result<Vec<[u8; 4]>> {
+        ChunkIter::new(self.entry.form_data)
+            .map(|chunk| chunk.map(|chunk| chunk.id))
+            .collect()
     }
 
     /// Decodes the page's JB2 bitonal foreground mask (`Sjbz`), resolving any `INCL`/`Djbz`

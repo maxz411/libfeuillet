@@ -638,6 +638,10 @@ dependencies = [
 ]
 
 [[package]]
+name = "feuillet-djvu"
+version = "0.1.0"
+
+[[package]]
 name = "feuillet-epub"
 version = "0.1.0"
 dependencies = [
@@ -1370,6 +1374,7 @@ name = "libfeuillet"
 version = "0.1.0"
 dependencies = [
  "bytemuck",
+ "feuillet-djvu",
  "feuillet-epub",
  "feuillet-flow",
  "feuillet-markdown",

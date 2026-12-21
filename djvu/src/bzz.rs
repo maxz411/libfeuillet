@@ -200,8 +200,8 @@ pub fn decode_bzz(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
 }
 
 /// Minimal BZZ encoder for clean-room unit and integration tests.
-#[cfg(test)]
-pub(crate) fn encode_bzz(input: &[u8]) -> Vec<u8> {
+#[cfg(any(test, feature = "fixtures"))]
+pub fn encode_bzz(input: &[u8]) -> Vec<u8> {
     use crate::zp::ExactZpEncoder;
 
     fn encode_raw(enc: &mut ExactZpEncoder, val: u32, bits: u32) {
