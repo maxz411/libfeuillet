@@ -1,11 +1,12 @@
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
-use hayro_edit::{Annotation, Edit, Found, Layer};
+use hayro_edit::{Annotation, Edit, Found, Kind, Layer, flags};
+use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, page::Page};
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{Context, Device, InterpreterCache, InterpreterSettings, interpret_page};
 use vello::Scene;
-use vello::kurbo::{Affine, Rect, Size};
+use vello::kurbo::{Affine, Point, Rect, Size};
 
 use crate::EditError;
 use crate::arena::AppendArena;
@@ -23,7 +24,23 @@ pub struct Document {
     pub(crate) pdf: Arc<Pdf>,
     /// The displayed edits, in PDF user space.
     layer: Layer,
+    /// Each page's annotations in the opened file, in user space, read once.
+    found: Vec<OnceLock<Vec<Found>>>,
     cache: Cache,
+}
+
+/// A displayed annotation near a point, from [`Document::hits`].
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Hit {
+    /// The file's annotation object, for an annotation the opened file has,
+    /// replaced or not. `None` for an added one.
+    pub object: Option<ObjectIdentifier>,
+    /// The index, in the edits last applied by [`Document::set_layer`], of the
+    /// add or replacement that shows it. `None` for an untouched file one.
+    pub edit: Option<usize>,
+    pub kind: Kind,
+    /// How far the point is from what it draws, in page points; zero on it.
+    pub distance: f64,
 }
 
 impl Document {
@@ -40,6 +57,7 @@ impl Document {
         Ok(Self {
             arena,
             source: pdf.clone(),
+            found: (0..pdf.pages().len()).map(|_| OnceLock::new()).collect(),
             pdf,
             layer: Layer::default(),
             cache: Cache::default(),
@@ -84,15 +102,75 @@ impl Document {
     /// opened file has on a page, in displayed page points from its top left.
     /// The layer's edits are not included. An invalid page has none.
     pub fn annotations(&self, page: usize) -> Vec<Found> {
-        let Some(page) = self.source.pages().get(page) else {
+        let Some(p) = self.source.pages().get(page) else {
             return Vec::new();
         };
-        let (to_page, scale) = page_space(page);
-        hayro_edit::annotations(page)
-            .into_iter()
+        let (to_page, scale) = page_space(p);
+        self.found(page)
+            .iter()
             .map(|found| Found {
                 annotation: transform(&found.annotation, to_page, scale),
-                ..found
+                ..found.clone()
+            })
+            .collect()
+    }
+
+    /// The opened file's annotations on a valid page, in user space.
+    fn found(&self, page: usize) -> &[Found] {
+        self.found[page].get_or_init(|| hayro_edit::annotations(&self.source.pages()[page]))
+    }
+
+    /// Every displayed annotation within `reach` of `point` on a page, topmost
+    /// first, with both in displayed page points from its top left. Displayed
+    /// means the opened file's highlight, underline, strike-out, ink and note
+    /// annotations as the displayed layer leaves them (removed ones gone,
+    /// replaced ones as replaced) followed by the layer's additions, without
+    /// those flagged hidden. An invalid page has none.
+    pub fn hits(&self, page: usize, point: Point, reach: f64) -> Vec<Hit> {
+        let Some(p) = self.source.pages().get(page) else {
+            return Vec::new();
+        };
+        let (to_page, scale) = page_space(p);
+        let at = to_page.inverse() * point;
+        // In drawing order: (object, edit, annotation).
+        let mut shown: Vec<_> = self
+            .found(page)
+            .iter()
+            .map(|f| (Some(f.object), None, &f.annotation))
+            .collect();
+        for (i, edit) in self.layer.edits.iter().enumerate() {
+            match edit {
+                Edit::Add {
+                    page: p,
+                    annotation,
+                } if *p == page => shown.push((None, Some(i), annotation)),
+                Edit::Replace {
+                    page: p,
+                    object,
+                    annotation,
+                } if *p == page => {
+                    if let Some(s) = shown.iter_mut().find(|s| s.0 == Some(*object)) {
+                        *s = (Some(*object), Some(i), annotation);
+                    }
+                }
+                Edit::Remove { page: p, object } if *p == page => {
+                    shown.retain(|s| s.0 != Some(*object));
+                }
+                _ => {}
+            }
+        }
+        shown
+            .into_iter()
+            .rev()
+            .filter(|(.., a)| a.flags & flags::HIDDEN == 0)
+            .filter_map(|(object, edit, a)| {
+                let distance = a.distance(at) * scale;
+                (distance <= reach).then_some(Hit {
+                    object,
+                    edit,
+                    kind: a.kind,
+                    distance,
+                })
             })
             .collect()
     }

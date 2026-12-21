@@ -454,6 +454,39 @@ unsafe fn from_c(c: &FeuilletAnnotation) -> Option<Edit> {
     })
 }
 
+type HitVisitor = extern "C" fn(*mut std::ffi::c_void, u32, u16, usize, c_int, f64);
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_hits(
+    doc: Option<&Document>,
+    page: usize,
+    x: f64,
+    y: f64,
+    reach: f64,
+    context: *mut std::ffi::c_void,
+    visit: Option<HitVisitor>,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (Some(doc), Some(visit)) = (doc, visit) else {
+            return 0;
+        };
+        let hits = doc.hits(page, Point::new(x, y), reach);
+        for hit in &hits {
+            let object = hit.object.unwrap_or(ObjectIdentifier::new(0, 0));
+            visit(
+                context,
+                object.obj_number,
+                object.gen_number as u16,
+                hit.edit.unwrap_or(usize::MAX),
+                KINDS.iter().position(|k| *k == hit.kind).unwrap_or(0) as c_int,
+                hit.distance,
+            );
+        }
+        hits.len()
+    }))
+    .unwrap_or(0)
+}
+
 #[repr(C)]
 struct FeuilletRemoval {
     page: usize,

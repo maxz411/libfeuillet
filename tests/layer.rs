@@ -1,6 +1,6 @@
 //! Annotation edits drawn over the opened PDF, saved as an incremental update.
 use feuillet::{
-    Annotation, CpuViewer, Document, Edit, EditError, Kind, ObjectIdentifier,
+    Annotation, CpuViewer, Document, Edit, EditError, Hit, Kind, ObjectIdentifier, flags,
     kurbo::{Point, Rect},
 };
 
@@ -224,4 +224,146 @@ fn encrypted_files_refuse_edits_but_still_render() {
     );
     let image = doc.snapshot(0, doc.page_size(0).to_rect(), 100).unwrap();
     assert_eq!(&image.pixels[..4], &[255, 0, 0, 255]);
+}
+
+fn markup(kind: Kind, top: f64) -> Annotation {
+    Annotation {
+        quads: vec![[
+            Point::new(20., top),
+            Point::new(80., top),
+            Point::new(20., top + 20.),
+            Point::new(80., top + 20.),
+        ]],
+        ..Annotation::new(kind, [1., 0., 0.])
+    }
+}
+
+fn note(left: f64, top: f64) -> Annotation {
+    Annotation {
+        rect: Rect::new(left, top, left + 20., top + 20.),
+        ..Annotation::new(Kind::Text, [1., 1., 0.])
+    }
+}
+
+/// The hits at `(x, y)` within `reach`.
+fn hits(doc: &Document, page: usize, (x, y): (f64, f64), reach: f64) -> Vec<Hit> {
+    doc.hits(page, Point::new(x, y), reach)
+}
+
+fn only(hits: &[Hit]) -> (Kind, Option<ObjectIdentifier>, Option<usize>) {
+    assert_eq!(hits.len(), 1, "{hits:?}");
+    (hits[0].kind, hits[0].object, hits[0].edit)
+}
+
+#[test]
+fn hits_measure_each_kind_as_drawn() {
+    let mut doc = document();
+    let hidden = Annotation {
+        flags: flags::HIDDEN,
+        ..note(150., 150.)
+    };
+    let add = |annotation| Edit::Add {
+        page: 0,
+        annotation,
+    };
+    doc.set_layer(&[
+        add(highlight()),
+        add(markup(Kind::Underline, 50.)),
+        add(markup(Kind::StrikeOut, 80.)),
+        add(ink(
+            [1., 0., 0.],
+            Point::new(20., 150.),
+            Point::new(80., 150.),
+        )),
+        add(note(150., 10.)),
+        add(ink(
+            [1., 0., 0.],
+            Point::new(100., 75.),
+            Point::new(150., 75.),
+        )),
+        add(hidden),
+    ])
+    .unwrap();
+
+    assert_eq!(
+        only(&hits(&doc, 0, (50., 30.), 0.)),
+        (Kind::Highlight, None, Some(0))
+    );
+    // An underline's line sits 0.84 of the way down its quad, a strike-out's 0.58.
+    assert_eq!(
+        only(&hits(&doc, 0, (50., 66.8), 0.)),
+        (Kind::Underline, None, Some(1))
+    );
+    assert!(hits(&doc, 0, (50., 60.), 0.).is_empty());
+    assert_eq!(
+        only(&hits(&doc, 0, (50., 91.6), 0.)),
+        (Kind::StrikeOut, None, Some(2))
+    );
+    // The ink is 6 wide, so 10 points off its line is 7 from its edge.
+    let near = hits(&doc, 0, (50., 160.), 10.);
+    assert_eq!(only(&near), (Kind::Ink, None, Some(3)));
+    assert!((near[0].distance - 7.).abs() < 0.01);
+    assert!(hits(&doc, 0, (50., 160.), 5.).is_empty());
+    assert_eq!(
+        only(&hits(&doc, 0, (160., 20.), 0.)),
+        (Kind::Text, None, Some(4))
+    );
+    // The added stroke is drawn over the file's ink, so it comes first.
+    let both = hits(&doc, 0, (125., 75.), 0.);
+    assert_eq!(
+        both.iter().map(|h| (h.object, h.edit)).collect::<Vec<_>>(),
+        [(None, Some(5)), (Some(FILE_INK), None)]
+    );
+    assert!(hits(&doc, 0, (160., 160.), 0.).is_empty());
+    assert!(hits(&doc, 2, (0., 0.), 100.).is_empty());
+}
+
+#[test]
+fn hits_on_a_rotated_page_are_in_displayed_points() {
+    let mut doc = document();
+    doc.set_layer(&[Edit::Add {
+        page: 1,
+        annotation: ink([1., 0., 0.], Point::new(10., 20.), Point::new(60., 120.)),
+    }])
+    .unwrap();
+    assert_eq!(only(&hits(&doc, 1, (35., 70.), 0.)).0, Kind::Ink);
+    // 10 points to the right is 10 · 100 / √(50² + 100²) off the line.
+    let side = hits(&doc, 1, (45., 70.), 10.);
+    let expected = 1000. / 12_500_f64.sqrt() - 3.;
+    assert!((side[0].distance - expected).abs() < 0.01, "{side:?}");
+}
+
+#[test]
+fn hits_follow_replaced_and_removed_file_annotations() {
+    let mut doc = document();
+    assert_eq!(
+        only(&hits(&doc, 0, (125., 75.), 0.)),
+        (Kind::Ink, Some(FILE_INK), None)
+    );
+
+    doc.set_layer(&[
+        Edit::Add {
+            page: 0,
+            annotation: highlight(),
+        },
+        Edit::Replace {
+            page: 0,
+            object: FILE_INK,
+            annotation: ink([0., 1., 0.], Point::new(20., 150.), Point::new(80., 150.)),
+        },
+    ])
+    .unwrap();
+    assert!(hits(&doc, 0, (125., 75.), 0.).is_empty());
+    assert_eq!(
+        only(&hits(&doc, 0, (50., 150.), 0.)),
+        (Kind::Ink, Some(FILE_INK), Some(1))
+    );
+
+    doc.set_layer(&[Edit::Remove {
+        page: 0,
+        object: FILE_INK,
+    }])
+    .unwrap();
+    assert!(hits(&doc, 0, (125., 75.), 0.).is_empty());
+    assert!(hits(&doc, 0, (50., 150.), 0.).is_empty());
 }

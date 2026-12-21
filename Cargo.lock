@@ -739,7 +739,7 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.10.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -754,12 +754,12 @@ dependencies = [
 [[package]]
 name = "hayro-ccitt"
 version = "0.6.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 
 [[package]]
 name = "hayro-cmap"
 version = "0.1.2"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "brotli",
  "hayro-postscript",
@@ -768,7 +768,7 @@ dependencies = [
 [[package]]
 name = "hayro-edit"
 version = "0.1.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "hayro-syntax",
  "kurbo",
@@ -777,7 +777,7 @@ dependencies = [
 [[package]]
 name = "hayro-font"
 version = "0.6.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -792,7 +792,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.10.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -809,7 +809,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.5.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -818,7 +818,7 @@ dependencies = [
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "fearless_simd",
 ]
@@ -826,12 +826,12 @@ dependencies = [
 [[package]]
 name = "hayro-postscript"
 version = "0.2.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
-source = "git+https://github.com/maxz411/hayro?rev=3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a#3091f0052d9f31a3c747ff5edb6f8ce1f79bfe6a"
+source = "git+https://github.com/maxz411/hayro?rev=0e8504d0d082331f6dd1b28a7a58643fd23b1563#0e8504d0d082331f6dd1b28a7a58643fd23b1563"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",

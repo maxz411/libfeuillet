@@ -106,6 +106,19 @@ typedef struct { size_t page; uint32_t object; uint16_t generation; } FeuilletRe
 bool feuillet_set_layer(FeuilletDocument *document,
     const FeuilletAnnotation *put, size_t put_count,
     const FeuilletRemoval *remove, size_t remove_count);
+// Visits every displayed annotation within reach of (x, y) on a page, topmost
+// first, both in displayed page points. Displayed means the opened file's
+// annotations of the kinds above as the layer leaves them, then the layer's
+// additions, skipping those flagged hidden. object is 0 for an added one. put
+// is the index into the put array of the last successful feuillet_set_layer
+// that shows it, SIZE_MAX for an untouched file annotation. distance is how
+// far the point is from what it draws, zero on it. Do not close or reenter
+// the document in visit. Returns the count, zero for an invalid page or
+// handle.
+typedef void (*FeuilletHitVisitor)(void *context, uint32_t object,
+    uint16_t generation, size_t put, FeuilletAnnotationKind kind, double distance);
+size_t feuillet_hits(const FeuilletDocument *document, size_t page,
+    double x, double y, double reach, void *context, FeuilletHitVisitor visit);
 // The file to save: the opened bytes followed by one incremental update with
 // these edits, given as for feuillet_set_layer, each written annotation dated
 // modified (Unix seconds). Empty arrays give the opened bytes. The displayed
