@@ -659,11 +659,19 @@ fn refuses_a_reflowed_book_with_no_fonts() {
         format: Some(Format::Markdown),
         ..Default::default()
     };
-    let opened = Document::open(b"# Notes\n\nText.\n".to_vec(), &options);
-    if cfg!(feature = "system-fonts") {
-        assert!(opened.is_ok());
-    } else {
-        assert!(matches!(opened, Err(OpenError::Unsupported(_))));
+    let inked = |document: &Document| {
+        let snap = document
+            .snapshot(0, document.page_size(0).to_rect(), 400)
+            .unwrap();
+        snap.pixels.chunks(4).any(|p| p[0] < 128)
+    };
+    // Built into a workspace with system fonts, the layout may find them.
+    match Document::open(b"# Notes\n\nText.\n".to_vec(), &options) {
+        Ok(document) => assert!(inked(&document)),
+        Err(error) => assert!(
+            !cfg!(feature = "system-fonts") && matches!(error, OpenError::Unsupported(_)),
+            "{error:?}"
+        ),
     }
     let tuffy: &[u8] = include_bytes!("../flow/tests/fonts/Tuffy.ttf");
     let fonts = [FontData::new(Blob::new(Arc::new(tuffy.to_vec())), 0)];
@@ -672,5 +680,5 @@ fn refuses_a_reflowed_book_with_no_fonts() {
         ..options
     };
     let document = Document::open(b"# Notes\n\nText.\n".to_vec(), &options).unwrap();
-    assert!(document.page_count() > 0);
+    assert!(inked(&document));
 }
