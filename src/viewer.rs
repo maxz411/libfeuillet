@@ -435,6 +435,14 @@ impl Viewer {
                         &shifted,
                     );
                     let onto = Affine::translate(shifted.origin().to_vec2()) * Affine::scale(zoom);
+                    // Pictures are decoded for what shows, so other formats paint
+                    // the visible part each frame from their cached pieces.
+                    if let Content::Laid(laid) = &self.document.content {
+                        let visible =
+                            shifted.intersect(Rect::new(0., 0., f64::from(width), dy1 - dy0));
+                        laid.paint(index, &mut scene, onto, visible);
+                        continue;
+                    }
                     let needs_build = self
                         .backend
                         .complex
@@ -535,6 +543,12 @@ impl Viewer {
             for &(index, paper, _) in complex {
                 scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &paper);
                 let onto = Affine::translate(paper.origin().to_vec2()) * Affine::scale(zoom);
+                if let Content::Laid(laid) = &self.document.content {
+                    let visible =
+                        paper.intersect(Rect::new(0., 0., f64::from(width), f64::from(height)));
+                    laid.paint(index, &mut scene, onto, visible);
+                    continue;
+                }
                 let needs_build = self
                     .backend
                     .complex
