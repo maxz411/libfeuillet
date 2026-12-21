@@ -35,8 +35,13 @@ pub(crate) struct Slice {
 /// Something drawn in one slice, in column coordinates.
 pub(crate) struct Item {
     pub slice: usize,
+    /// Its extent: a line's line box, a block picture's or formula's box.
+    /// Pagination, places, ids and the text layer all go by it.
     pub top: f64,
     pub bottom: f64,
+    /// Where its drawing ends, for whether a page cut through something
+    /// taller than a page has anything left to show.
+    pub drawn_bottom: f64,
     pub ops: Vec<Op>,
     pub lines: Vec<Line>,
     pub links: Vec<(Rect, Target)>,
@@ -117,6 +122,7 @@ impl Flow {
         for mut item in other.items {
             item.top += dy;
             item.bottom += dy;
+            item.drawn_bottom += dy;
             item.slice = place(item.slice, item.top);
             if let Some(slice) = self.slices.get_mut(item.slice) {
                 slice.bottom = slice.bottom.max(item.bottom);
@@ -169,6 +175,7 @@ impl Flow {
             item.slice += base;
             item.top += dy;
             item.bottom += dy;
+            item.drawn_bottom += dy;
             for op in &mut item.ops {
                 translate(op, shift);
             }
@@ -248,24 +255,27 @@ impl Flow {
             }
             if end == first {
                 // A slice taller than the page (a tall table row): show what
-                // fits, cut between lines, and the rest on the next page if
-                // anything is drawn there. Only something taller than a page
-                // itself is cut through; a line box only a little taller than
-                // its picture ends here.
+                // fits, cut at the lowest place no item crosses, and the rest
+                // on the next page if anything is drawn there. Only where no
+                // such place exists, as for something taller than a page, is
+                // an item cut through.
                 let items = self.items_in(&(first..first + 1));
-                let mut cut = start + height;
-                while let Some(top) = items
-                    .iter()
-                    .filter(|item| {
-                        item.top > start + EPSILON
-                            && item.top < cut - EPSILON
-                            && item.bottom > cut + EPSILON
+                let limit = start + height;
+                let crossed = |at: f64| {
+                    items.iter().any(|item| {
+                        item.bottom - item.top <= height + EPSILON
+                            && item.top < at - EPSILON
+                            && item.bottom > at + EPSILON
                     })
+                };
+                let mut places: Vec<f64> = items
+                    .iter()
                     .map(|item| item.top)
-                    .reduce(f64::min)
-                {
-                    cut = top;
-                }
+                    .filter(|&top| top > start + EPSILON && top < limit)
+                    .collect();
+                places.push(limit);
+                places.sort_by(|a, b| b.total_cmp(a));
+                let cut = places.into_iter().find(|&at| !crossed(at)).unwrap_or(limit);
                 pages.push(PageRange {
                     start,
                     end: cut,
@@ -278,7 +288,7 @@ impl Flow {
                 let rest = self
                     .items_in(&(first..first + 1))
                     .iter()
-                    .filter(|item| item.bottom > start + EPSILON && item.top < item.bottom)
+                    .filter(|item| item.drawn_bottom > start + EPSILON)
                     .map(|item| item.top)
                     .reduce(f64::min);
                 if let Some(top) = rest {
@@ -344,18 +354,11 @@ impl PageRange {
         item.bottom > self.start + EPSILON && item.top < self.end - EPSILON
     }
 
-    /// Whether a line of an item the page shows is this page's: on a page
-    /// that cuts through an item, the page holding the line's middle.
-    pub fn owns(&self, line: &Line) -> bool {
-        let Some((top, bottom)) = line
-            .glyphs
-            .iter()
-            .map(|(_, rect)| (rect.y0, rect.y1))
-            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
-        else {
-            return false;
-        };
-        let middle = (top + bottom) / 2.;
+    /// Whether the text of an item the page shows is this page's: on a page
+    /// that cuts through an item, the page holding the middle of its extent.
+    /// (Its links are clipped as it is drawn.)
+    pub fn owns(&self, item: &Item) -> bool {
+        let middle = (item.top + item.bottom) / 2.;
         !self.clip || (middle >= self.start && middle < self.end)
     }
 }

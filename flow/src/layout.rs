@@ -670,6 +670,7 @@ impl Builder {
                         slice,
                         top: rect.y0,
                         bottom: rect.y1,
+                        drawn_bottom: rect.y1,
                         ops,
                         lines: vec![Line {
                             glyphs: vec![(0..one_line(&math.tex).len(), rect)],
@@ -1197,6 +1198,7 @@ fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize) -> Item {
         slice,
         top: rect.y0,
         bottom: rect.y1,
+        drawn_bottom: rect.y1,
         ops: vec![Op::Image(ImageOp { raster, transform })],
         lines,
         links: Vec::new(),
@@ -1849,15 +1851,16 @@ impl Paragraph {
         ops.extend(decorations);
         let _ = cx;
         // Underlines and backgrounds stay within the line box.
-        let (top, bottom) = if drawn.0 < drawn.1 {
-            (drawn.0.max(line_top), drawn.1.min(line_bottom))
+        let drawn_bottom = if drawn.0 < drawn.1 {
+            drawn.1.min(line_bottom)
         } else {
-            (line_top, line_top)
+            line_top
         };
         Item {
             slice,
-            top,
-            bottom,
+            top: line_top,
+            bottom: line_bottom,
+            drawn_bottom,
             ops,
             lines: self
                 .text_line(line, x, content_top, content_bottom)

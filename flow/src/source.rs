@@ -314,12 +314,11 @@ impl Source for FlowSource {
                 continue;
             }
             image_area += item.image_area;
-            layer.lines.extend(
-                item.lines
-                    .iter()
-                    .filter(|line| range.owns(line))
-                    .filter_map(|line| line.to_text_line(dy)),
-            );
+            if range.owns(item) {
+                layer
+                    .lines
+                    .extend(item.lines.iter().filter_map(|line| line.to_text_line(dy)));
+            }
         }
         layer.image_fraction = (image_area / pages.size.area()).min(1.);
         layer

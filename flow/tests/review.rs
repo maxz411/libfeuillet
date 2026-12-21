@@ -459,3 +459,128 @@ fn a_long_section_lays_out_the_same_on_one_thread_and_many() {
     let line = &one.text(0).lines[0];
     assert!((line.bounds.x0 - 42.5).abs() < 0.01, "{:?}", line.bounds);
 }
+
+fn spaced_cell(line_height: feuillet_flow::tree::LineHeight, children: Vec<Node>) -> Node {
+    element(
+        Display::TableCell {
+            columns: 1,
+            rows: 1,
+        },
+        style(|s| s.line_height = line_height),
+        children,
+    )
+}
+
+#[test]
+fn a_tall_row_with_leading_locates_each_page_on_itself() {
+    use feuillet_flow::tree::LineHeight;
+    for factor in [1.5, 2.] {
+        let source = lay_out(
+            book(vec![vec![table(vec![row(vec![spaced_cell(
+                LineHeight::Factor(factor),
+                vec![text(&words(1200, 6), 0)],
+            )])])]]),
+            &options(),
+        );
+        assert!(source.page_count() >= 3);
+        // Each line's own place (its first byte) opens the page it is on.
+        let all = words(1200, 6);
+        let mut cursor = 0;
+        for page in 0..source.page_count() {
+            for line in &source.text(page).lines {
+                let at = cursor + all[cursor..].find(&line.text).expect("in order");
+                cursor = at + line.text.len();
+                let place = Location {
+                    section: 0,
+                    offset: at as u32,
+                };
+                assert_eq!(
+                    source.resolve(place).page,
+                    page,
+                    "line-height {factor}: {}",
+                    line.text
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn a_tall_row_is_cut_at_the_lowest_place_no_item_crosses() {
+    use feuillet_flow::tree::LineHeight;
+    // A picture most of a page tall (300pt) in a padded middle-aligned cell
+    // beside long text: it fits a page, so it is never cut.
+    let picture = element(
+        Display::TableCell {
+            columns: 1,
+            rows: 1,
+        },
+        style(|s| s.padding[0] = Length::Px(8.)),
+        vec![image("tall.png", "", Display::Block, 0)],
+    );
+    let mut with_picture = book(vec![vec![table(vec![row(vec![
+        picture,
+        cell(1, 1, vec![text(&words(1500, 7), 100)]),
+    ])])]]);
+    with_picture
+        .resources
+        .insert("tall.png".into(), png(100, 400).into());
+    let source = lay_out(with_picture, &options());
+    let drawn: Vec<usize> = (0..source.page_count())
+        .filter(|&page| !pictures(&*source, page).is_empty())
+        .collect();
+    assert_eq!(drawn.len(), 1, "the picture is drawn once: {drawn:?}");
+    let rect = pictures(&*source, drawn[0])[0];
+    assert!(rect.y0 >= 19.5 && rect.y1 <= 380.5, "{rect:?}");
+    let full = |page: usize| {
+        let layer = source.text(page);
+        layer.lines.last().map_or(0., |line| line.bounds.y1)
+    };
+    assert!(full(0) > 300., "the first page is filled: {}", full(0));
+
+    // Two cells whose lines rarely line up: where no place is free of lines
+    // the cut goes through them, and each line's text is on one page, so
+    // each cell's text is there once, in order. (Breaking each cell at its
+    // own line needs cells paginated apart.)
+    let source = lay_out(
+        book(vec![vec![table(vec![row(vec![
+            spaced_cell(LineHeight::Normal, vec![text(&words(900, 8), 0)]),
+            spaced_cell(LineHeight::Px(17.3), vec![text(&words(900, 9), 10_000)]),
+        ])])]]),
+        &options(),
+    );
+    let (mut left, mut right) = (Vec::new(), Vec::new());
+    for page in 0..source.page_count() {
+        for line in &source.text(page).lines {
+            if line.bounds.x0 < 100. {
+                left.push(line.text.clone());
+            } else {
+                right.push(line.text.clone());
+            }
+        }
+    }
+    assert_eq!(left.join(" "), words(900, 8));
+    assert_eq!(right.join(" "), words(900, 9));
+}
+
+#[test]
+fn a_list_item_starting_with_a_break_keeps_its_marker() {
+    let item = element(
+        Display::ListItem(feuillet_flow::tree::Marker::Disc),
+        Arc::new(Style::default()),
+        vec![Node::Break, text("after the break", 0)],
+    );
+    let list = element(
+        Display::Block,
+        style(|s| s.padding[3] = Length::Px(40.)),
+        vec![item],
+    );
+    let source = lay_out(book(vec![vec![list]]), &options());
+    let discs = source
+        .drawing(0)
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Path(_)))
+        .count();
+    assert_eq!(discs, 1);
+}
