@@ -100,7 +100,8 @@ impl Laid {
 
     /// Draws a page's display list onto `canvas`, with `to_device` from page
     /// points to its pixels. Only what falls in `visible`, in pixels, needs to
-    /// be drawn; pictures are decoded for it at the resolution shown.
+    /// be drawn; pictures are decoded for it at the resolution shown. Nothing
+    /// is drawn outside the page.
     pub(crate) fn paint(
         &self,
         page: usize,
@@ -109,6 +110,10 @@ impl Laid {
         visible: Rect,
     ) {
         let list = self.drawing(page);
+        canvas.push_clip(self.source.page_size(page).to_rect(), to_device);
+        // Clips the list opens, so that one it doesn't close, or closes
+        // twice, can't undo the page's.
+        let mut depth = 0usize;
         for op in &list.ops {
             match op {
                 Op::Glyphs(run) => self.paint_run(run, canvas, to_device),
@@ -128,9 +133,19 @@ impl Laid {
                         canvas.image(&piece, to_device * image.transform * piece.transform);
                     }
                 }
-                Op::PushClip(rect) => canvas.push_clip(*rect, to_device),
-                Op::PopClip => canvas.pop_clip(),
+                Op::PushClip(rect) => {
+                    canvas.push_clip(*rect, to_device);
+                    depth += 1;
+                }
+                Op::PopClip if depth > 0 => {
+                    canvas.pop_clip();
+                    depth -= 1;
+                }
+                Op::PopClip => {}
             }
+        }
+        for _ in 0..=depth {
+            canvas.pop_clip();
         }
     }
 
@@ -466,4 +481,77 @@ fn shrink(pixels: Vec<u8>, width: u32, height: u32, factor: u32) -> (Vec<u8>, u3
         }
     }
     (out, w, h)
+}
+
+#[cfg(test)]
+mod tests {
+    use feuillet_page::{Destination, Format, Link, Location, OutlineEntry, TextLayer};
+    use hayro::vello_cpu::{PixmapMut, RasterizerSettings, TargetInit};
+    use vello::kurbo::Size;
+
+    use super::*;
+    use crate::cache::ContextGuard;
+
+    /// A 100 point square page whose rectangle runs off its right edge.
+    struct Spill;
+
+    impl Source for Spill {
+        fn format(&self) -> Format {
+            Format::Markdown
+        }
+        fn page_count(&self) -> usize {
+            1
+        }
+        fn page_size(&self, _: usize) -> Size {
+            Size::new(100., 100.)
+        }
+        fn drawing(&self, _: usize) -> DisplayList {
+            DisplayList {
+                ops: vec![Op::Rect {
+                    rect: Rect::new(50., 40., 150., 60.),
+                    color: Color::BLACK,
+                }],
+            }
+        }
+        fn text(&self, _: usize) -> TextLayer {
+            TextLayer::default()
+        }
+        fn links(&self, _: usize) -> Vec<Link> {
+            Vec::new()
+        }
+        fn outline(&self) -> Vec<OutlineEntry> {
+            Vec::new()
+        }
+        fn locate(&self, _: usize, _: f64) -> Location {
+            Location::default()
+        }
+        fn resolve(&self, _: Location) -> Destination {
+            Destination {
+                page: 0,
+                point: None,
+            }
+        }
+    }
+
+    /// Painted onto a canvas wider than the page, as the GPU viewer and
+    /// `page_scene` do, nothing shows past the page's edge.
+    #[test]
+    fn paints_only_the_page() {
+        let laid = Laid::new(Arc::new(Spill), Arc::from([].as_slice()), Arc::default());
+        let mut guard = ContextGuard::checkout(200, 100);
+        let (ctx, resources) = guard.parts();
+        laid.paint(0, ctx, Affine::IDENTITY, Rect::new(0., 0., 200., 100.));
+        ctx.flush();
+        let mut pixels = vec![0u8; 200 * 100 * 4];
+        ctx.render_with(
+            PixmapMut::new(200, 100, bytemuck::cast_slice_mut(&mut pixels)).unwrap(),
+            resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(Color::WHITE),
+                ..Default::default()
+            },
+        );
+        let at = |x: usize| pixels[(50 * 200 + x) * 4];
+        assert_eq!((at(90), at(110)), (0, 255));
+    }
 }
