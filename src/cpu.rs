@@ -1400,7 +1400,10 @@ impl PdfRenderer {
             glyph_caching: true,
             ..Default::default()
         };
-        source_cache.with_render(index, |src_page, cache| {
+        source_cache.try_with_render(index, |src_page, cache| {
+            if is_cancelled(cancel) {
+                return Err(SnapshotError::Cancelled);
+            }
             hayro::render_into(
                 src_page,
                 cache,
@@ -1409,10 +1412,11 @@ impl PdfRenderer {
                 ctx,
                 geom.transform,
             );
-        });
-        if is_cancelled(cancel) {
-            return Err(SnapshotError::Cancelled);
-        }
+            if is_cancelled(cancel) {
+                return Err(SnapshotError::Cancelled);
+            }
+            Ok(())
+        })?;
         ctx.flush();
         if is_cancelled(cancel) {
             return Err(SnapshotError::Cancelled);

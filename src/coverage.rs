@@ -818,6 +818,11 @@ impl GlyphCache {
         self.clear_rasters();
         self.generation = next_glyph_gen();
     }
+
+    #[cfg(test)]
+    pub(crate) fn generation(&self) -> u64 {
+        self.generation
+    }
     fn ensure_outline(&mut self, page: &Page, index: usize, ppem_bits: u32) {
         let gkey = page.glyph_keys[index];
         if ppem_bits != 0 {
