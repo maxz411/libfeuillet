@@ -110,10 +110,16 @@ bool feuillet_set_layer(FeuilletDocument *document,
     const FeuilletRemoval *remove, size_t remove_count);
 // What the document displays now, for hit-testing: the opened file's
 // annotations of the kinds above as the layer leaves them, then the layer's
-// additions, skipping those flagged hidden. It is immutable and independent
-// of the document: use it from any thread, even while the document renders,
-// and release it once, before or after feuillet_close. Make a new one after
-// each successful feuillet_set_layer. A null document returns null.
+// additions, skipping those flagged hidden. Making one is a document call like
+// the others and borrows the document for this call only. The tester then
+// holds its own copy of what it shows and borrows nothing: it stays valid and
+// unchanged until feuillet_hit_tester_release, whatever the document does
+// meanwhile (render, feuillet_set_layer, feuillet_close). Use it from any
+// thread, from several at once, and release it once. A later successful
+// feuillet_set_layer doesn't change it: it still shows the layer it captured,
+// and its put indices still point into the put array of the feuillet_set_layer
+// that made that layer, even if the later call cleared the layer with empty
+// arrays. Make a new one to see the new layer. A null document returns null.
 typedef struct FeuilletHitTester FeuilletHitTester;
 FeuilletHitTester *feuillet_hit_tester(const FeuilletDocument *document);
 void feuillet_hit_tester_release(FeuilletHitTester *tester);
@@ -123,7 +129,8 @@ void feuillet_hit_tester_release(FeuilletHitTester *tester);
 // was made after that shows it, SIZE_MAX for an untouched file annotation.
 // distance is how far the point is from what it draws, zero on it. inside
 // says whether the point is in the area it marks: markup's quads, a note's
-// rectangle, never ink. Returns the count, zero for an invalid page or handle.
+// rectangle, never ink. The tester is borrowed for this call: do not release
+// it in visit. Returns the count, zero for an invalid page or handle.
 typedef void (*FeuilletHitVisitor)(void *context, uint32_t object,
     uint16_t generation, size_t put, FeuilletAnnotationKind kind, double distance,
     bool inside);

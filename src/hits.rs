@@ -12,9 +12,13 @@ use vello::kurbo::{Affine, Point};
 /// an appearance the renderer draws. Pages the displayed layer leaves alone
 /// show the opened file's; pages it edits show what the displayed PDF, once
 /// verified, reads back there. Annotations more than one page lists are never
-/// offered. It is immutable and shares its data with the document, so it is
-/// cheap to make after each [`Document::set_layer`] and can be queried from
-/// any thread while the document renders.
+/// offered. It is immutable and holds its own references to the data it
+/// shares with the document, so it borrows nothing: it is cheap to make after
+/// each [`Document::set_layer`], keeps showing what it was made from after
+/// later layers and after the document is dropped, and can be queried from
+/// any thread while the document renders. After a later
+/// [`Document::set_layer`], even one that clears the layer, its
+/// [`Hit::edit`] indices still point into the edits of the layer it captured.
 ///
 /// [`Document::set_layer`]: crate::Document::set_layer
 #[derive(Clone, Debug)]
