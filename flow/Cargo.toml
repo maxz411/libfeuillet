@@ -11,7 +11,8 @@ repository = "https://github.com/maxz411/libfeuillet"
 # System fonts as fallbacks. Off in browsers, where the host supplies fonts.
 system-fonts = ["parley/system"]
 # LaTeX formulas through RaTeX. Without it a formula shows as its source.
-math = ["dep:ratex-layout", "dep:ratex-parser", "dep:ratex-types"]
+# KaTeX's fonts (OFL-1.1, fonts/katex) are built in only with it.
+math = ["dep:ratex-layout", "dep:ratex-parser", "dep:ratex-types", "dep:read-fonts"]
 
 [dependencies]
 feuillet-page = { path = "../page" }
@@ -24,6 +25,7 @@ image-webp = "0.2.5"
 ratex-layout = { version = "0.1.16", optional = true }
 ratex-parser = { version = "0.1.16", optional = true }
 ratex-types = { version = "0.1.16", optional = true }
+read-fonts = { version = "0.47.0", default-features = false, features = ["std"], optional = true }
 
 # Sections lay out in parallel natively; a browser lays them out in turn.
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]

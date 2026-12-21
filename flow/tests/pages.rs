@@ -655,7 +655,11 @@ fn formulas_are_laid_out_with_their_source_as_text() {
     use feuillet_flow::tree::{Body, Element, Math, Node};
     let math = |tex: &str, display: bool| {
         Node::Element(Element {
-            display: if display { Display::Block } else { Display::Inline },
+            display: if display {
+                Display::Block
+            } else {
+                Display::Inline
+            },
             style: style(|s| {
                 if display {
                     s.text_align = feuillet_flow::tree::TextAlign::Center
@@ -674,15 +678,46 @@ fn formulas_are_laid_out_with_their_source_as_text() {
         book(vec![vec![
             block(vec![text("so ", 0), math("x^2", false), text(" holds", 10)]),
             math(r"\frac{a}{b}", true),
+            block(vec![math(r"\foo{x}", false)]),
         ]]),
         &options(),
     );
     let layer = source.text(0);
-    assert_eq!(lines(&layer), ["so x^2 holds", r"\frac{a}{b}"]);
+    assert_eq!(lines(&layer), ["so x^2 holds", r"\frac{a}{b}", r"\foo{x}"]);
     // The formula is one glyph; the display one is centred.
     assert_eq!(layer.lines[0].glyphs.len(), 2 + 1 + 5);
     let display = &layer.lines[1].bounds;
-    assert!(((display.x0 + display.x1) / 2. - 150.).abs() < 1., "{display:?}");
+    assert!(
+        ((display.x0 + display.x1) / 2. - 150.).abs() < 1.,
+        "{display:?}"
+    );
     // Its fraction bar is a rule.
-    assert!(source.drawing(0).ops.iter().any(|op| matches!(op, Op::Rect { .. })));
+    assert!(
+        source
+            .drawing(0)
+            .ops
+            .iter()
+            .any(|op| matches!(op, Op::Rect { .. }))
+    );
+    // Formulas are set in KaTeX's faces; a command RaTeX doesn't know shows
+    // its source in the text's (here monospace falls back to the host font).
+    let text_font = common::font();
+    let runs: Vec<_> = source
+        .drawing(0)
+        .ops
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Glyphs(run) => Some(*run),
+            _ => None,
+        })
+        .collect();
+    let in_text_font =
+        |run: &&feuillet_page::GlyphRun| run.font.data.data() == text_font.data.data();
+    assert!(runs.iter().filter(|run| !in_text_font(run)).count() >= 3);
+    let fallback: usize = runs
+        .iter()
+        .filter(in_text_font)
+        .map(|run| run.glyphs.len())
+        .sum();
+    assert_eq!(fallback, "so  holds".len() + r"\foo{x}".len());
 }

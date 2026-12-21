@@ -410,6 +410,7 @@ impl Builder {
                             element.source,
                         ),
                         None => {
+                            let span = paragraph.open_source_span(span);
                             paragraph.push_text(&math.tex, element.source..element.source, span)
                         }
                     },
@@ -610,7 +611,8 @@ impl Builder {
                 }
                 None => {
                     let mut paragraph = Paragraph::new(style.clone(), content_width);
-                    paragraph.push_text(&math.tex, element.source..element.source, 0);
+                    let span = paragraph.open_source_span(0);
+                    paragraph.push_text(&math.tex, element.source..element.source, span);
                     self.paragraph(cx, &mut paragraph, content_x);
                 }
             },
@@ -1255,6 +1257,31 @@ impl Paragraph {
         };
         self.spans.push(span);
         id
+    }
+
+    /// A span for a formula shown as its LaTeX source: monospace, and
+    /// kept as written.
+    fn open_source_span(&mut self, parent: u32) -> u32 {
+        let parent = &self.spans[parent as usize];
+        let style = Style {
+            font_family: Arc::new([crate::tree::Family::Generic(
+                crate::tree::Generic::Monospace,
+            )]),
+            white_space: match parent.style.white_space {
+                WhiteSpace::Normal | WhiteSpace::PreLine | WhiteSpace::PreWrap => {
+                    WhiteSpace::PreWrap
+                }
+                WhiteSpace::NoWrap | WhiteSpace::Pre => WhiteSpace::Pre,
+            },
+            ..(*parent.style).clone()
+        };
+        let span = Span {
+            style: Arc::new(style),
+            link: parent.link.clone(),
+            backgrounds: parent.backgrounds.clone(),
+        };
+        self.spans.push(span);
+        self.spans.len() as u32 - 1
     }
 
     fn push_char(&mut self, c: char, source: u32, source_end: u32, span: u32) {
@@ -2120,7 +2147,8 @@ fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -
             }
             (Body::Math(math), _) => {
                 let mut paragraph = Paragraph::new(child.clone(), f64::MAX);
-                paragraph.push_text(&math.tex, 0..0, 0);
+                let span = paragraph.open_source_span(0);
+                paragraph.push_text(&math.tex, 0..0, span);
                 paragraph.build(cx).map_or((0., 0.), |layout| {
                     let widths = layout.calculate_content_widths();
                     (f64::from(widths.min), f64::from(widths.max))
@@ -2182,7 +2210,10 @@ fn gather_inline<'a>(
                         span,
                         element.source,
                     ),
-                    None => paragraph.push_text(&math.tex, 0..0, span),
+                    None => {
+                        let span = paragraph.open_source_span(span);
+                        paragraph.push_text(&math.tex, 0..0, span)
+                    }
                 },
             }
         }
