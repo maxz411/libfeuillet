@@ -15,13 +15,13 @@ name = "feuillet"
 crate-type = ["cdylib", "rlib"]
 
 [workspace]
-members = ["page", "flow", "markdown", "epub"]
+members = ["page", "flow", "markdown", "epub", "djvu"]
 
 [features]
 # PDF is always built in. Each other format is a feature, off by default, so
 # an embedder (and the web module) carries only what it opens.
 default = []
-djvu = []
+djvu = ["dep:feuillet-djvu"]
 epub = ["dep:feuillet-epub", "dep:feuillet-flow"]
 markdown = ["dep:feuillet-markdown", "dep:feuillet-flow"]
 # LaTeX formulas in Markdown, drawn by RaTeX. Without it they show as source.
@@ -34,6 +34,7 @@ feuillet-page = { path = "page" }
 feuillet-flow = { path = "flow", optional = true }
 feuillet-markdown = { path = "markdown", optional = true }
 feuillet-epub = { path = "epub", optional = true }
+feuillet-djvu = { path = "djvu", optional = true }
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
 hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "e885b2e47904166cac09c9d4306baf579dbc11b4" }
 hayro = { git = "https://github.com/maxz411/hayro", rev = "e885b2e47904166cac09c9d4306baf579dbc11b4" }
@@ -58,6 +59,7 @@ web-sys = { version = "0.3.107", features = ["HtmlCanvasElement", "OffscreenCanv
 wgpu = { version = "30.0.2", default-features = false, features = ["std", "webgpu", "wgsl"] }
 
 [dev-dependencies]
+feuillet-djvu = { path = "djvu", features = ["fixtures"] }
 pollster = "1.0.3"
 png = "0.18.1"
 wgpu = "30.0.2"

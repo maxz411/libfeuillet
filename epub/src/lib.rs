@@ -57,7 +57,7 @@ impl Epub {
     /// readable package is [`OpenError::Damaged`].
     pub fn open(bytes: Arc<[u8]>) -> Result<Self, OpenError> {
         let _ = bytes;
-        Err(OpenError::Unsupported)
+        Err(OpenError::Unsupported("EPUB isn't read yet".into()))
     }
 
     /// The package's first `dc:title`, if it has one.

@@ -1,0 +1,842 @@
+//! Clean-room end-to-end integration tests and deterministic hostile-input fuzz tests.
+//!
+//! Every fixture is synthesized in-memory directly from the public DjVu v3 Reference
+//! specification using our test-only ZP/BZZ/JB2/IW44/IFF builders.
+
+use crate::fixtures::*;
+use crate::{
+    Document, Error, FgLayer, Limits, LinkArea, PageInfo, RenderRegion, Rotation, TextZoneKind,
+    reduced_size, render_region,
+};
+
+// ============================================================================
+// End-to-end integration tests
+// ============================================================================
+
+#[test]
+fn single_page_djvu_jb2_text_and_links() {
+    // 64x48 page at 300 dpi with:
+    // - Record 1 (direct lib+img): 4x4 solid square at bottom-left (8, 36) -> top-left (8, 8..12)
+    // - Record 7 (matched copy of #0): at bottom-left (24, 36) -> top-left (24, 8..12)
+    // - Record 4 (matched refinement of #0 into 4x4 hollow box): at bottom-left (40, 36) -> top-left (40, 8..12)
+    // - Record 3 (non-lib symbol): 2x2 dot at bottom-left (8, 8) -> top-left (8, 38..40)
+    // - Record 9 (comment)
+    let solid4 = vec![1u8; 16];
+    let hollow4 = vec![1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1];
+    let dot2 = vec![1u8; 4];
+
+    let sjbz = build_sjbz(
+        64,
+        48,
+        0,
+        &[
+            SyntheticBlit::Comment(b"clean-room test".to_vec()),
+            SyntheticBlit::DirectLibImg {
+                w: 4,
+                h: 4,
+                px: solid4.clone(),
+                x: 8,
+                y_bot: 36,
+            },
+            SyntheticBlit::MatchedCopy {
+                match_idx: 0,
+                x: 24,
+                y_bot: 36,
+            },
+            SyntheticBlit::MatchedRefine {
+                match_idx: 0,
+                ref_w: 4,
+                ref_h: 4,
+                ref_px: solid4,
+                w: 4,
+                h: 4,
+                px: hollow4,
+                x: 40,
+                y_bot: 36,
+            },
+            SyntheticBlit::DirectImgOnly {
+                w: 2,
+                h: 2,
+                px: dot2,
+                x: 8,
+                y_bot: 8,
+            },
+        ],
+    );
+
+    let anta = chunk(
+        b"ANTa",
+        br##"(background #FFFFFF) (maparea "#1" "Page one" (rect 10 20 15 10))"##,
+    );
+    let txta = build_txt_chunk(false, 64, 48);
+
+    let file = att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(64, 48, 300, 22, Rotation::Rot0),
+            sjbz,
+            txta,
+            anta,
+        ],
+    ));
+
+    let doc = Document::open(file.as_slice()).unwrap();
+    assert_eq!(doc.page_count(), 1);
+    assert!(doc.outline().unwrap().is_none());
+    let info = doc.page_info(0).unwrap();
+    assert_eq!(info.display_size(), (64, 48));
+    assert_eq!(info.dpi, 300);
+
+    let page = doc.page(0).unwrap();
+    let img = page.render(1).unwrap();
+    assert_eq!((img.width, img.height), (64, 48));
+
+    let px = |x: u32, y: u32| -> [u8; 4] {
+        let i = ((y * img.width + x) * 4) as usize;
+        [
+            img.data[i],
+            img.data[i + 1],
+            img.data[i + 2],
+            img.data[i + 3],
+        ]
+    };
+    // Background pixel is white
+    assert_eq!(px(0, 0), [255, 255, 255, 255]);
+    // Record 1: top-left (8..12, 8..12) is black
+    assert_eq!(px(9, 9), [0, 0, 0, 255]);
+    assert_eq!(px(7, 9), [255, 255, 255, 255]);
+    // Record 7 (copy): top-left (24..28, 8..12) is black
+    assert_eq!(px(25, 9), [0, 0, 0, 255]);
+    // Record 4 (hollow refinement): border (40, 8) is black, interior (41, 9) is white!
+    assert_eq!(px(40, 8), [0, 0, 0, 255]);
+    assert_eq!(px(41, 9), [255, 255, 255, 255]);
+    // Record 3 (non-lib): bottom-left (8, 8) h=2 -> top-left y = 48 - (8 + 2) = 38
+    assert_eq!(px(8, 38), [0, 0, 0, 255]);
+    assert_eq!(px(9, 39), [0, 0, 0, 255]);
+
+    // Verify hidden text coordinates (bottom-up y=50? Wait: page_h=48, let's check TXTa with valid y)
+    let text = page.text().unwrap().unwrap();
+    assert_eq!(text.text, "Hello world");
+    let words = text.words();
+    assert_eq!(words.len(), 2);
+    assert_eq!(words[0].text, "Hello");
+    assert_eq!(words[1].text, "world");
+    assert_eq!(words[0].rect.x, 10);
+    assert_eq!(words[1].rect.x, 50);
+
+    // Verify links
+    let links = page.links().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].page_index, Some(0));
+    // DjVu rect (10, 20, w=15, h=10) in bottom-up 48px -> top-left y = 48 - (20 + 10) = 18
+    assert_eq!(
+        links[0].area,
+        LinkArea::Rect(crate::Rect::new(10, 18, 15, 10))
+    );
+}
+
+#[test]
+fn bundled_djvm_lazy_open_shared_djbz_navm_and_incl() {
+    let solid4 = vec![1u8; 16];
+    let dict_form = form(
+        b"DJVI",
+        &[
+            build_djbz(&[(4, 4, solid4)]),
+            chunk(
+                b"ANTz",
+                &encode_bzz(br##"(maparea "#2" "Shared jump" (rect 0 0 10 10))"##),
+            ),
+        ],
+    );
+
+    let p0_sjbz = build_sjbz(
+        32,
+        32,
+        1,
+        &[SyntheticBlit::MatchedCopy {
+            match_idx: 0,
+            x: 4,
+            y_bot: 20,
+        }],
+    );
+    let p0_form = form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            chunk(b"INCL", b"shared.djbz"),
+            p0_sjbz,
+            build_txt_chunk(true, 32, 32),
+        ],
+    );
+
+    // Page 1 has intentionally corrupted Sjbz to prove Document::open NEVER decodes pixels!
+    let p1_form = form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            chunk(b"INCL", b"shared.djbz"),
+            chunk(b"Sjbz", &[0xFF, 0x00, 0xAB]),
+        ],
+    );
+
+    let navm = build_navm(&[(1, "Part I", "#1"), (0, "Chapter 2", "#p2.djvu")]);
+
+    let file = build_bundled_djvm(
+        &[
+            ("shared.djbz", false, dict_form),
+            ("p1.djvu", true, p0_form),
+            ("p2.djvu", true, p1_form),
+        ],
+        Some(navm),
+    );
+
+    // Document::open must succeed lazily without touching page 1's bad Sjbz.
+    let doc = Document::open(file.as_slice()).unwrap();
+    assert_eq!(doc.page_count(), 2);
+
+    // Outline resolves both `#1` and `#p2.djvu`.
+    let outline = doc.outline().unwrap().unwrap();
+    assert_eq!(outline.len(), 1);
+    assert_eq!(outline[0].title, "Part I");
+    assert_eq!(outline[0].page_index, Some(0));
+    assert_eq!(outline[0].children.len(), 1);
+    assert_eq!(outline[0].children[0].title, "Chapter 2");
+    assert_eq!(outline[0].children[0].page_index, Some(1));
+
+    // Page 0 renders shared dictionary glyph at top-left (4..8, 8..12).
+    let p0 = doc.page(0).unwrap();
+    let img = p0.render(1).unwrap();
+    let i = ((9 * 32 + 5) * 4) as usize;
+    assert_eq!(&img.data[i..i + 4], &[0, 0, 0, 255]);
+
+    // Page 0 inherits shared ANTz link via INCL.
+    let links = p0.links().unwrap();
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].page_index, Some(1));
+
+    // Page 0 TXTz decodes cleanly.
+    let txt = p0.text().unwrap().unwrap();
+    assert_eq!(txt.text, "Hello world");
+
+    // Thread-safety (`Send + Sync`) check: decode on multiple threads simultaneously.
+    std::thread::scope(|s| {
+        for _ in 0..4 {
+            s.spawn(|| {
+                let layers = doc.page(0).unwrap().decode_layers().unwrap();
+                let rendered = layers.render(2).unwrap();
+                assert_eq!((rendered.width, rendered.height), (16, 16));
+            });
+        }
+    });
+}
+
+#[test]
+fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
+    // 1. Progressive color BG44 (2 chunks: bright warm cream) + FG44 (dark blue) + Sjbz mask
+    let bg_chunks = build_dc_iw44_chunks(
+        b"BG44",
+        32,
+        32,
+        false,
+        Some(false), // Y = +96 -> ~224 (+ refinement -> ~240)
+        Some(false), // Cb > 0
+        Some(true),  // Cr < 0
+        Some(true),  // 2nd progressive chunk refines Y upward!
+    );
+    let fg_chunks = build_dc_iw44_chunks(
+        b"FG44",
+        32,
+        32,
+        false,
+        Some(true), // Y = -96 -> ~32 (dark)
+        None,
+        Some(false), // Cr = +96 -> reddish foreground!
+        None,
+    );
+    let solid8 = vec![1u8; 64];
+    let sjbz = build_sjbz(
+        64,
+        64,
+        0,
+        &[SyntheticBlit::DirectLibImg {
+            w: 8,
+            h: 8,
+            px: solid8,
+            x: 8,
+            y_bot: 48,
+        }],
+    );
+
+    let mut page_chunks = vec![info_chunk(64, 64, 300, 22, Rotation::Rot0), sjbz];
+    page_chunks.extend(bg_chunks);
+    page_chunks.extend(fg_chunks);
+
+    let file = att_djvu(&form(b"DJVU", &page_chunks));
+    let doc = Document::open(file.as_slice()).unwrap();
+    let page = doc.page(0).unwrap();
+
+    // Decode layers individually (caller-managed LRU pattern) and composite via free `render_region`.
+    let mask = page.decode_mask().unwrap().unwrap();
+    let bg = page.decode_background().unwrap().unwrap();
+    let fg = page.decode_foreground().unwrap();
+    assert!(bg.is_color());
+    assert!(mask.approx_memory_bytes() > 0);
+    assert!(bg.approx_memory_bytes() > 0);
+    assert!(matches!(fg, FgLayer::Iw44(_)));
+
+    let info = page.info();
+    let (w, h) = reduced_size(info, 1).unwrap();
+    let mut full = vec![0u8; (w * h * 4) as usize];
+    render_region(
+        info,
+        Some(&mask),
+        Some(&bg),
+        &fg,
+        RenderRegion::new(0, 0, w, h),
+        1,
+        &mut full,
+    )
+    .unwrap();
+
+    // Background pixel (0, 0) should be bright (Y > 180)
+    assert!(
+        full[0] > 150 || full[1] > 180 || full[2] > 200,
+        "bg pixel too dark: {:?}",
+        &full[0..4]
+    );
+    // Foreground masked pixel at top-left (10, 10) should be reddish (R > G + 40)
+    let fi = ((10 * 64 + 10) * 4) as usize;
+    assert!(
+        full[fi] > full[fi + 1] + 40,
+        "fg pixel not reddish: {:?}",
+        &full[fi..fi + 4]
+    );
+
+    // Check reduced-resolution rendering across all valid reductions 1..=12 + tile stitching!
+    for red in [1u32, 2, 3, 4, 6, 8, 12] {
+        let (rw, rh) = reduced_size(info, red).unwrap();
+        let mut whole = vec![0u8; (rw * rh * 4) as usize];
+        render_region(
+            info,
+            Some(&mask),
+            Some(&bg),
+            &fg,
+            RenderRegion::new(0, 0, rw, rh),
+            red,
+            &mut whole,
+        )
+        .unwrap();
+
+        let half_w = (rw / 2).max(1);
+        let half_h = (rh / 2).max(1);
+        let region = RenderRegion::new(rw - half_w, rh - half_h, half_w, half_h);
+        let mut tile = vec![0u8; (half_w * half_h * 4) as usize];
+        render_region(info, Some(&mask), Some(&bg), &fg, region, red, &mut tile).unwrap();
+
+        for ty in 0..half_h {
+            for tx in 0..half_w {
+                let wi = (((region.y + ty) * rw + (region.x + tx)) * 4) as usize;
+                let ti = ((ty * half_w + tx) * 4) as usize;
+                for c in 0..4 {
+                    assert!(
+                        whole[wi + c].abs_diff(tile[ti + c]) <= 1,
+                        "tile mismatch at red={red} ({tx},{ty}) ch={c}: whole={} tile={}",
+                        whole[wi + c],
+                        tile[ti + c]
+                    );
+                }
+            }
+        }
+    }
+
+    // 2. Grayscale IW44 (standalone FORM:BM44): verify bright vs dark polarity!
+    let bright_gray = att_djvu(&form(
+        b"BM44",
+        &build_dc_iw44_chunks(b"BM44", 32, 32, true, Some(false), None, None, None),
+    ));
+    let dark_gray = att_djvu(&form(
+        b"BM44",
+        &build_dc_iw44_chunks(b"BM44", 32, 32, true, Some(true), None, None, None),
+    ));
+    let bright_doc = Document::open(bright_gray.as_slice()).unwrap();
+    let bright_bg = bright_doc
+        .page(0)
+        .unwrap()
+        .decode_background()
+        .unwrap()
+        .unwrap();
+    assert!(!bright_bg.is_color());
+    let bright_img = bright_doc.page(0).unwrap().render(1).unwrap();
+    let dark_img = Document::open(dark_gray.as_slice())
+        .unwrap()
+        .page(0)
+        .unwrap()
+        .render(1)
+        .unwrap();
+    assert!(
+        bright_img.data[0] > 200,
+        "bright grayscale should be >200, got {}",
+        bright_img.data[0]
+    );
+    assert!(
+        dark_img.data[0] < 60,
+        "dark grayscale should be <60, got {}",
+        dark_img.data[0]
+    );
+    assert_eq!(bright_img.data[0], bright_img.data[1]);
+    assert_eq!(bright_img.data[1], bright_img.data[2]);
+
+    // 3. Multi-color indexed FGbz palette (red blit #0, green blit #1)
+    let sq = vec![1u8; 16];
+    let fgbz_sjbz = build_sjbz(
+        32,
+        32,
+        0,
+        &[
+            SyntheticBlit::DirectLibImg {
+                w: 4,
+                h: 4,
+                px: sq,
+                x: 4,
+                y_bot: 20,
+            },
+            SyntheticBlit::MatchedCopy {
+                match_idx: 0,
+                x: 16,
+                y_bot: 20,
+            },
+        ],
+    );
+    let fgbz = build_fgbz(&[[220, 20, 20], [20, 200, 30]], Some(&[0, 1]));
+    let fgbz_file = att_djvu(&form(
+        b"DJVU",
+        &[info_chunk(32, 32, 300, 22, Rotation::Rot0), fgbz_sjbz, fgbz],
+    ));
+    let fgbz_doc = Document::open(fgbz_file.as_slice()).unwrap();
+    let fgbz_img = fgbz_doc.page(0).unwrap().render(1).unwrap();
+    let p_red = ((9 * 32 + 5) * 4) as usize;
+    let p_grn = ((9 * 32 + 17) * 4) as usize;
+    assert_eq!(&fgbz_img.data[p_red..p_red + 4], &[220, 20, 20, 255]);
+    assert_eq!(&fgbz_img.data[p_grn..p_grn + 4], &[20, 200, 30, 255]);
+    // Also check reduction = 2 anti-aliased indexed FGbz path
+    let fgbz_r2 = fgbz_doc.page(0).unwrap().render(2).unwrap();
+    assert_eq!((fgbz_r2.width, fgbz_r2.height), (16, 16));
+    let p_red2 = ((4 * 16 + 2) * 4) as usize;
+    assert_eq!(&fgbz_r2.data[p_red2..p_red2 + 3], &[220, 20, 20]);
+}
+
+#[test]
+fn all_four_rotations_pixels_tiles_text_and_links() {
+    // Raw page: 40x20. Place a 4x4 black square at raw top-left (4..8, 2..6),
+    // which in bottom-left raw coords is x=4, y_bot = 20 - 6 = 14.
+    let sq = vec![1u8; 16];
+    let sjbz = build_sjbz(
+        40,
+        20,
+        0,
+        &[SyntheticBlit::DirectLibImg {
+            w: 4,
+            h: 4,
+            px: sq,
+            x: 4,
+            y_bot: 14,
+        }],
+    );
+
+    // TXTa zone for the exact same raw bottom-left box (4, 14, w=4, h=4) — TXTa is unrotated (§8.3.5).
+    let mut txta_raw = Vec::new();
+    let word = b"X";
+    txta_raw.extend_from_slice(&[0, 0, 1]);
+    txta_raw.extend_from_slice(word);
+    txta_raw.push(1);
+    // Page zone (0, 0, 40, 20), 1 child
+    txta_raw.push(1);
+    for v in [0i32, 0, 40, 20, 0] {
+        txta_raw.extend_from_slice(&((v + 0x8000) as u16).to_be_bytes());
+    }
+    txta_raw.extend_from_slice(&[0, 0, 1, 0, 0, 1]);
+    // Word zone: first child of Page stacks downward from parent's upper-left (0, 20),
+    // so dy = 2 gives top-left y = 2 (raw bottom-left y = 20 - (2 + 4) = 14).
+    txta_raw.push(6);
+    for v in [4i32, 2, 4, 4, 0] {
+        txta_raw.extend_from_slice(&((v + 0x8000) as u16).to_be_bytes());
+    }
+    txta_raw.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
+    let txta = chunk(b"TXTa", &txta_raw);
+
+    // Expected display (w, h) and display top-left (x, y) of the 4x4 square for each rotation:
+    // Raw top-left square covers rx in [4..8), ry in [2..6) inside W=40, H=20.
+    let cases = [
+        (Rotation::Rot0, (40, 20), (4, 2)),
+        // 90° CW: dx = H - 1 - ry -> [14..18), dy = rx -> [4..8)
+        (Rotation::Rot90Cw, (20, 40), (14, 4)),
+        // 180°: dx = W - 1 - rx -> [32..36), dy = H - 1 - ry -> [14..18)
+        (Rotation::Rot180, (40, 20), (32, 14)),
+        // 90° CCW: dx = ry -> [2..6), dy = W - 1 - rx -> [32..36)
+        (Rotation::Rot90Ccw, (20, 40), (2, 32)),
+    ];
+
+    for (rot, (exp_w, exp_h), (exp_x, exp_y)) in cases {
+        // ANTa maparea uses rotated bottom-left coordinates (§8.3.4.2.3).
+        let bl_y = exp_h - (exp_y + 4);
+        let anta = chunk(
+            b"ANTa",
+            format!("(maparea \"#1\" \"\" (rect {exp_x} {bl_y} 4 4))").as_bytes(),
+        );
+        let file = att_djvu(&form(
+            b"DJVU",
+            &[
+                info_chunk(40, 20, 300, 22, rot),
+                sjbz.clone(),
+                txta.clone(),
+                anta,
+            ],
+        ));
+        let doc = Document::open(file.as_slice()).unwrap();
+        let info = doc.page_info(0).unwrap();
+        assert_eq!(
+            info.display_size(),
+            (exp_w, exp_h),
+            "size mismatch for {rot:?}"
+        );
+
+        let page = doc.page(0).unwrap();
+        let full = page.render(1).unwrap();
+        assert_eq!((full.width, full.height), (exp_w, exp_h));
+
+        // Verify the exact rotated 4x4 black square!
+        let mut black_count = 0usize;
+        for y in 0..exp_h {
+            for x in 0..exp_w {
+                let i = ((y * exp_w + x) * 4) as usize;
+                let is_black = full.data[i] == 0;
+                let in_box = x >= exp_x && x < exp_x + 4 && y >= exp_y && y < exp_y + 4;
+                assert_eq!(is_black, in_box, "pixel ({x},{y}) wrong for {rot:?}");
+                if is_black {
+                    black_count += 1;
+                }
+            }
+        }
+        assert_eq!(black_count, 16);
+
+        // Verify TXTa word box rotated to the exact same display box!
+        let txt = page.text().unwrap().unwrap();
+        assert_eq!(
+            txt.words()[0].rect,
+            crate::Rect::new(exp_x as i32, exp_y as i32, 4, 4),
+            "text rect mismatch for {rot:?}"
+        );
+
+        // Verify ANTa link rectangle matches the exact display box!
+        let links = page.links().unwrap();
+        assert_eq!(
+            links[0].area,
+            LinkArea::Rect(crate::Rect::new(exp_x as i32, exp_y as i32, 4, 4)),
+            "link rect mismatch for {rot:?}"
+        );
+
+        // Verify tile render_region matches full render bit-for-bit at reduction=2!
+        let full2 = page.render(2).unwrap();
+        let tile_region = RenderRegion::new(2, 2, full2.width - 4, full2.height - 4);
+        let mut tile = vec![0u8; (tile_region.width * tile_region.height * 4) as usize];
+        page.decode_layers()
+            .unwrap()
+            .render_region(tile_region, 2, &mut tile)
+            .unwrap();
+        for ty in 0..tile_region.height {
+            for tx in 0..tile_region.width {
+                let fi = (((tile_region.y + ty) * full2.width + (tile_region.x + tx)) * 4) as usize;
+                let ti = ((ty * tile_region.width + tx) * 4) as usize;
+                assert_eq!(
+                    &full2.data[fi..fi + 4],
+                    &tile[ti..ti + 4],
+                    "tile mismatch for {rot:?}"
+                );
+            }
+        }
+    }
+}
+
+#[test]
+fn error_paths_and_limits() {
+    // 1. Indirect DIRM (bit 7 = 0) returns UnsupportedIndirectDocument
+    let dirm_indirect = chunk(b"DIRM", &[0x01, 0x00, 0x01, 0x00, 0x00, 0x00]);
+    let indirect_file = att_djvu(&form(b"DJVM", &[dirm_indirect]));
+    assert!(matches!(
+        Document::open(indirect_file.as_slice()),
+        Err(Error::UnsupportedIndirectDocument)
+    ));
+
+    // 2. Legacy unsupported chunks (Smmr, BGjp, FGjp)
+    for bad_id in [b"Smmr", b"BGjp", b"FGjp"] {
+        let f = att_djvu(&form(
+            b"DJVU",
+            &[
+                info_chunk(16, 16, 300, 22, Rotation::Rot0),
+                chunk(bad_id, &[1, 2, 3, 4]),
+            ],
+        ));
+        let doc = Document::open(f.as_slice()).unwrap();
+        assert!(
+            matches!(
+                doc.page(0).unwrap().decode_layers(),
+                Err(Error::UnsupportedFormat(_))
+            ),
+            "expected UnsupportedFormat for {:?}",
+            String::from_utf8_lossy(bad_id)
+        );
+    }
+
+    // 3. Cyclic INCL returns InvalidInclude (never infinite recursion)
+    let a = form(b"DJVI", &[chunk(b"INCL", b"b.djbz")]);
+    let b = form(b"DJVI", &[chunk(b"INCL", b"a.djbz")]);
+    let p = form(
+        b"DJVU",
+        &[
+            info_chunk(16, 16, 300, 22, Rotation::Rot0),
+            chunk(b"INCL", b"a.djbz"),
+        ],
+    );
+    let cyc = build_bundled_djvm(
+        &[
+            ("a.djbz", false, a),
+            ("b.djbz", false, b),
+            ("p.djvu", true, p),
+        ],
+        None,
+    );
+    let doc = Document::open(cyc.as_slice()).unwrap();
+    assert!(matches!(
+        doc.page(0).unwrap().decode_layers(),
+        Err(Error::InvalidInclude(_))
+    ));
+
+    // 4. Limits enforcement (max_page_pixels)
+    let f = att_djvu(&form(
+        b"DJVU",
+        &[info_chunk(1000, 1000, 300, 22, Rotation::Rot0)],
+    ));
+    let tight = Limits {
+        max_page_pixels: 500_000,
+        ..Limits::default()
+    };
+    assert!(matches!(
+        Document::open_with_limits(f.as_slice(), tight),
+        Err(Error::LimitExceeded(_))
+    ));
+
+    // 5. Invalid reduction & buffer too small
+    let info = PageInfo {
+        width: 32,
+        height: 32,
+        dpi: 300,
+        gamma: 2.2,
+        rotation: Rotation::Rot0,
+        version: (0, 24),
+    };
+    assert!(matches!(
+        reduced_size(info, 0),
+        Err(Error::InvalidRenderRequest(_))
+    ));
+    assert!(matches!(
+        reduced_size(info, 13),
+        Err(Error::InvalidRenderRequest(_))
+    ));
+    let mut small = [0u8; 4];
+    assert!(matches!(
+        render_region(
+            info,
+            None,
+            None,
+            &FgLayer::SolidBlack,
+            RenderRegion::new(0, 0, 4, 4),
+            1,
+            &mut small
+        ),
+        Err(Error::InvalidRenderRequest(_))
+    ));
+}
+
+// ============================================================================
+// Deterministic hostile-input / fuzz test suite (no panics, bounded memory)
+// ============================================================================
+
+struct Rng(u64);
+impl Rng {
+    fn next(&mut self) -> u64 {
+        let mut x = self.0;
+        x ^= x << 13;
+        x ^= x >> 7;
+        x ^= x << 17;
+        self.0 = x;
+        x
+    }
+    fn usize(&mut self, bound: usize) -> usize {
+        if bound == 0 {
+            0
+        } else {
+            (self.next() as usize) % bound
+        }
+    }
+    fn byte(&mut self) -> u8 {
+        self.next() as u8
+    }
+}
+
+fn exercise_hostile_bytes(bytes: &[u8]) {
+    let limits = Limits {
+        max_page_pixels: 256 * 256,
+        max_bzz_output: 64 * 1024,
+        max_jb2_symbols: 1024,
+        max_jb2_blits: 2048,
+        max_incl_depth: 8,
+        max_outline_entries: 256,
+        max_text_zones: 1024,
+    };
+    let Ok(doc) = Document::open_with_limits(bytes, limits) else {
+        return;
+    };
+    let _ = doc.outline();
+    for i in 0..doc.page_count().min(4) {
+        let Ok(page) = doc.page(i) else {
+            continue;
+        };
+        let _ = page.text();
+        let _ = page.links();
+        let _ = page.annotations();
+        if let Ok(layers) = page.decode_layers() {
+            let _ = layers.approx_memory_bytes();
+            let _ = layers.render(1);
+            let _ = layers.render(4);
+        }
+    }
+}
+
+#[test]
+fn fuzz_hostile_inputs_never_panic() {
+    let mut rng = Rng(0xDEAD_BEEF_CAFE_BABEu64);
+
+    // Seed corpus: valid bundled DJVM with Djbz, Sjbz, BG44, FGbz, TXTz, ANTz, NAVM
+    let sq = vec![1u8; 16];
+    let dict = form(b"DJVI", &[build_djbz(&[(4, 4, sq.clone())])]);
+    let mut p0_chunks = vec![
+        info_chunk(32, 32, 300, 22, Rotation::Rot0),
+        chunk(b"INCL", b"d.djbz"),
+        build_sjbz(
+            32,
+            32,
+            1,
+            &[SyntheticBlit::MatchedCopy {
+                match_idx: 0,
+                x: 2,
+                y_bot: 2,
+            }],
+        ),
+        build_fgbz(&[[10, 20, 30], [40, 50, 60]], Some(&[1])),
+        build_txt_chunk(true, 32, 32),
+        chunk(
+            b"ANTz",
+            &encode_bzz(br##"(maparea "#1" "hi" (poly 0 0 10 0 10 10))"##),
+        ),
+    ];
+    p0_chunks.extend(build_dc_iw44_chunks(
+        b"BG44",
+        32,
+        32,
+        false,
+        Some(false),
+        None,
+        None,
+        None,
+    ));
+    let seed = build_bundled_djvm(
+        &[
+            ("d.djbz", false, dict),
+            ("p0.djvu", true, form(b"DJVU", &p0_chunks)),
+        ],
+        Some(build_navm(&[(0, "Top", "#1")])),
+    );
+
+    // 1. Mutated valid bundled DJVM (500 iterations: flips, truncations, bogus lengths)
+    for _ in 0..500 {
+        let mut buf = seed.clone();
+        let mutations = 1 + rng.usize(6);
+        for _ in 0..mutations {
+            if buf.is_empty() {
+                break;
+            }
+            match rng.usize(4) {
+                0 => {
+                    let pos = rng.usize(buf.len());
+                    buf[pos] ^= 1 << rng.usize(8);
+                }
+                1 => {
+                    let pos = rng.usize(buf.len());
+                    buf[pos] = rng.byte();
+                }
+                2 => {
+                    let new_len = rng.usize(buf.len());
+                    buf.truncate(new_len);
+                }
+                _ => {
+                    let pos = rng.usize(buf.len().saturating_sub(4).max(1));
+                    if pos + 4 <= buf.len() {
+                        let nasty: u32 = match rng.usize(3) {
+                            0 => 0,
+                            1 => u32::MAX,
+                            _ => 0x7FFF_FFFF,
+                        };
+                        buf[pos..pos + 4].copy_from_slice(&nasty.to_be_bytes());
+                    }
+                }
+            }
+        }
+        exercise_hostile_bytes(&buf);
+    }
+
+    // 2. Random adversarial payloads directly inside valid Sjbz, BG44, FGbz, TXTz, ANTz, NAVM
+    for iter in 0..600 {
+        let payload_len = rng.usize(128);
+        let mut payload = vec![0u8; payload_len];
+        for b in &mut payload {
+            *b = rng.byte();
+        }
+        let target_id: &[u8; 4] = match iter % 6 {
+            0 => b"Sjbz",
+            1 => b"BG44",
+            2 => b"FGbz",
+            3 => b"TXTz",
+            4 => b"ANTz",
+            _ => b"TXTa",
+        };
+        let f = att_djvu(&form(
+            b"DJVU",
+            &[
+                info_chunk(32, 32, 300, 22, Rotation::Rot0),
+                chunk(target_id, &payload),
+            ],
+        ));
+        exercise_hostile_bytes(&f);
+    }
+
+    // 3. Deeply nested S-expressions in ANTa and huge zone counts in TXTa
+    let deep_sexpr = "(".repeat(2000) + "maparea" + &")".repeat(2000);
+    let deep_anta = att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            chunk(b"ANTa", deep_sexpr.as_bytes()),
+        ],
+    ));
+    exercise_hostile_bytes(&deep_anta);
+
+    // 4. Completely random garbage buffers (200 iterations)
+    for _ in 0..200 {
+        let len = rng.usize(256);
+        let buf: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
+        exercise_hostile_bytes(&buf);
+    }
+
+    // Check TextZoneKind variants exported cleanly
+    assert_ne!(TextZoneKind::Page, TextZoneKind::Word);
+}

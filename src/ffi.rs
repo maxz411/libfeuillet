@@ -781,7 +781,8 @@ unsafe extern "C" fn feuillet_open_with(
         let mut layout = None;
         let mut named = None;
         if let Some(options) = options {
-            named = format(options.format).ok_or(OpenError::Unsupported)?;
+            named = format(options.format)
+                .ok_or_else(|| OpenError::Unsupported("unknown format number".into()))?;
             if options.password_length != 0 {
                 if options.password.is_null() || options.password_length > isize::MAX as usize {
                     return Err(OpenError::Password);
@@ -821,7 +822,7 @@ unsafe extern "C" fn feuillet_open_with(
     let (document, status) = match catch_unwind(AssertUnwindSafe(open)) {
         Ok(Ok(document)) => (Box::into_raw(Box::new(document)), OPENED),
         Ok(Err(OpenError::Password)) => (null_mut(), OPEN_PASSWORD),
-        Ok(Err(OpenError::Unsupported)) => (null_mut(), OPEN_UNSUPPORTED),
+        Ok(Err(OpenError::Unsupported(_))) => (null_mut(), OPEN_UNSUPPORTED),
         Ok(Err(OpenError::Protected)) => (null_mut(), OPEN_PROTECTED),
         Ok(Err(OpenError::FixedLayout)) => (null_mut(), OPEN_FIXED_LAYOUT),
         Ok(Err(OpenError::Damaged(_))) | Err(_) => (null_mut(), OPEN_DAMAGED),
