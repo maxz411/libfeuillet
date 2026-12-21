@@ -1,4 +1,5 @@
-use crate::{Document, build::Pages, coverage::Coverage, gpu::Compositor};
+use crate::{Document, Edit, build::Pages, coverage::Coverage, gpu::Compositor};
+use rustc_hash::FxHashMap;
 use std::ops::Range;
 use vello::kurbo::{Affine, Point, Rect, Size, Vec2};
 use vello::peniko::{Color, Fill};
@@ -17,7 +18,9 @@ pub struct Viewport<T> {
     pub(crate) backend: T,
     pub(crate) coverage: Coverage,
     pub(crate) document: Document,
-    drawings: Pages,
+    /// Started on first use; releases the shown PDF before `set_layer` so the
+    /// document can reuse its arena tail without restarting the worker thread.
+    drawings: Option<Pages>,
     pages: Vec<Rect>,
     extent: Size,
     pub(crate) size: (u32, u32),
@@ -26,15 +29,20 @@ pub struct Viewport<T> {
     shown: Option<((u32, u32), f64, Vec2)>,
 }
 
+fn edit_page(edit: &Edit) -> usize {
+    match edit {
+        Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => *page,
+    }
+}
+
 impl<T> Viewport<T> {
     pub(crate) fn with_backend(document: Document, backend: T) -> Self {
         let (pages, extent) = column(&document);
-        let drawings = Pages::new(document.pdf.clone());
         Self {
             backend,
             coverage: Coverage::default(),
             document,
-            drawings,
+            drawings: None,
             pages,
             extent,
             size: (1, 1),
@@ -47,10 +55,42 @@ impl<T> Viewport<T> {
         self.pages.len()
     }
 
+    /// The document shown, with its layer.
+    pub fn document(&self) -> &Document {
+        &self.document
+    }
+
+    /// Replaces the document's layer as [`Document::set_layer`] does and drops
+    /// cached drawings for the pages whose annotations changed.
+    pub(crate) fn relayer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
+        let mut dirty_pages: Vec<usize> = self
+            .document
+            .layer
+            .edits
+            .iter()
+            .chain(edits.iter())
+            .map(edit_page)
+            .collect();
+        dirty_pages.sort_unstable();
+        dirty_pages.dedup();
+
+        // Release the shown PDF first so the document can reuse its arena tail.
+        if let Some(ref mut drawings) = self.drawings {
+            drawings.release_pdf();
+        }
+        self.coverage.invalidate();
+        self.shown = None;
+        let result = self.document.set_layer(edits);
+        if let Some(ref mut drawings) = self.drawings {
+            drawings.set_pdf(self.document.pdf.clone(), Some(dirty_pages));
+        }
+        result
+    }
+
     /// Shows another document from its first page, at the same zoom.
     pub(crate) fn replace(&mut self, document: Document) {
         (self.pages, self.extent) = column(&document);
-        self.drawings = Pages::new(document.pdf.clone());
+        self.drawings = None;
         self.document = document;
         self.shown = None;
         self.scroll = Vec2::ZERO;
@@ -119,7 +159,6 @@ impl<T> Viewport<T> {
         self.shown == Some(self.key())
     }
 
-    #[cfg(target_arch = "wasm32")]
     pub(crate) fn row_shift(&self) -> Option<i32> {
         let (size, zoom, origin) = self.shown?;
         let delta = self.origin() - origin;
@@ -156,7 +195,10 @@ impl<T> Viewport<T> {
             zoom: self.zoom,
             visible: visible.map(|i| (i, self.place(&self.pages[i]))).collect(),
         };
-        self.coverage = self.drawings.prepare(
+        let drawings = self
+            .drawings
+            .get_or_insert_with(|| Pages::new(self.document.pdf.clone()));
+        self.coverage = drawings.prepare(
             &self.document.pdf,
             request,
             std::mem::take(&mut self.coverage),
@@ -228,18 +270,33 @@ pub struct Gpu {
     compositor: Compositor,
     renderer: Option<Renderer>,
     frame: Option<wgpu::Texture>,
-    complex: std::collections::HashMap<usize, (f64, Scene)>,
+    prev_frame: Option<wgpu::Texture>,
+    strip: Option<wgpu::Texture>,
+    complex: FxHashMap<usize, (f64, Scene)>,
 }
 
 impl Viewer {
     pub fn new(device: &wgpu::Device, document: Document) -> Result<Self, vello::Error> {
+        #[cfg(not(target_arch = "wasm32"))]
+        let renderer = Some(Renderer::new(
+            device,
+            RendererOptions {
+                antialiasing_support: AaSupport::area_only(),
+                ..Default::default()
+            },
+        )?);
+        #[cfg(target_arch = "wasm32")]
+        let renderer = None;
+
         Ok(Self::with_backend(
             document,
             Gpu {
                 compositor: Compositor::new(device),
-                renderer: None,
+                renderer,
                 frame: None,
-                complex: Default::default(),
+                prev_frame: None,
+                strip: None,
+                complex: FxHashMap::default(),
             },
         ))
     }
@@ -249,6 +306,14 @@ impl Viewer {
         self.coverage = Coverage::default();
         self.replace(document);
     }
+    /// Replaces the document's layer as [`Document::set_layer`] does, so the
+    /// next render shows the edits.
+    pub fn set_layer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
+        self.relayer(edits)?;
+        self.backend.complex.clear();
+        Ok(())
+    }
+
     /// Draw every visible page at the requested zoom, returning a sampleable RGBA8 texture.
     pub fn render(
         &mut self,
@@ -264,38 +329,175 @@ impl Viewer {
         {
             return Ok(frame);
         }
-        // The render can fail after reallocating or writing the target.
-        self.shown = None;
-        self.prepare()?;
         let size = wgpu::Extent3d {
             width,
             height,
             depth_or_array_layers: 1,
         };
+        let shift = self.row_shift();
+        let has_prev_frame = self
+            .backend
+            .frame
+            .as_ref()
+            .is_some_and(|f| f.size() == size);
+
+        // The render can fail after reallocating or writing the target.
+        self.shown = None;
+        self.prepare()?;
+
+        let complex = &self.coverage.complex;
+        let zoom = self.zoom;
+
+        if has_prev_frame
+            && let Some(shift) = shift
+            && let rows = shift.unsigned_abs()
+            && rows > 0
+            && rows < height
+        {
+            let (dirty_y0, dirty_y1) = if shift > 0 {
+                (0, rows)
+            } else {
+                (height - rows, height)
+            };
+            let dirty_h = dirty_y1 - dirty_y0;
+            let dy0 = f64::from(dirty_y0);
+            let dy1 = f64::from(dirty_y1);
+
+            let has_dirty_complex = complex
+                .iter()
+                .any(|&(_, paper)| paper.y1 > dy0 && paper.y0 < dy1);
+
+            if has_dirty_complex {
+                let mut scene = Scene::new();
+                for &(index, paper) in complex {
+                    if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                        continue;
+                    }
+                    let shifted = Rect::new(paper.x0, paper.y0 - dy0, paper.x1, paper.y1 - dy0);
+                    scene.fill(
+                        Fill::NonZero,
+                        Affine::IDENTITY,
+                        Color::WHITE,
+                        None,
+                        &shifted,
+                    );
+                    let onto = Affine::translate(shifted.origin().to_vec2()) * Affine::scale(zoom);
+                    let needs_build = self
+                        .backend
+                        .complex
+                        .get(&index)
+                        .is_none_or(|(z, _)| *z != zoom);
+                    if needs_build {
+                        let drawing = self.document.page_scene(index, zoom);
+                        self.backend.complex.insert(index, (zoom, drawing));
+                    }
+                    let (_, drawing) = &self.backend.complex[&index];
+                    scene.append(drawing, Some(onto));
+                }
+                let strip_size = wgpu::Extent3d {
+                    width,
+                    height: dirty_h,
+                    depth_or_array_layers: 1,
+                };
+                if self
+                    .backend
+                    .strip
+                    .as_ref()
+                    .is_none_or(|s| s.size() != strip_size)
+                {
+                    self.backend.strip = Some(frame(device, strip_size));
+                }
+                let strip_view = self
+                    .backend
+                    .strip
+                    .as_ref()
+                    .unwrap()
+                    .create_view(&Default::default());
+                let renderer = match &mut self.backend.renderer {
+                    Some(renderer) => renderer,
+                    slot @ None => slot.insert(Renderer::new(
+                        device,
+                        RendererOptions {
+                            antialiasing_support: AaSupport::area_only(),
+                            ..Default::default()
+                        },
+                    )?),
+                };
+                renderer.render_to_texture(
+                    device,
+                    queue,
+                    &scene,
+                    &strip_view,
+                    &RenderParams {
+                        base_color: BACKGROUND,
+                        width,
+                        height: dirty_h,
+                        antialiasing_method: AaConfig::Area,
+                    },
+                )?;
+            }
+
+            if complex.is_empty() {
+                self.backend.complex.clear();
+            } else {
+                self.backend
+                    .complex
+                    .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
+            }
+
+            if self
+                .backend
+                .prev_frame
+                .as_ref()
+                .is_none_or(|f| f.size() != size)
+            {
+                self.backend.prev_frame = Some(frame(device, size));
+            }
+            std::mem::swap(&mut self.backend.frame, &mut self.backend.prev_frame);
+            let prev = self.backend.prev_frame.as_ref().unwrap();
+            let curr = self.backend.frame.as_ref().unwrap();
+            let target = curr.create_view(&Default::default());
+            let strip = has_dirty_complex.then(|| self.backend.strip.as_ref().unwrap());
+            self.backend.compositor.draw_shifted(
+                device,
+                queue,
+                prev,
+                curr,
+                &target,
+                strip,
+                &self.coverage,
+                shift,
+            )?;
+            self.shown = Some(self.key());
+            return Ok(curr);
+        }
+
         if self.backend.frame.as_ref().is_none_or(|f| f.size() != size) {
             self.backend.frame = Some(frame(device, size));
         }
-        let frame = self.backend.frame.as_ref().unwrap();
-        let target = frame.create_view(&Default::default());
-        let complex = &self.coverage.complex;
-        let zoom = self.zoom;
-        self.backend
-            .complex
-            .retain(|i, (z, _)| *z == zoom && complex.iter().any(|(idx, ..)| i == idx));
+        let frame_tex = self.backend.frame.as_ref().unwrap();
+        let target = frame_tex.create_view(&Default::default());
         if !complex.is_empty() {
             let mut scene = Scene::new();
-            for &(index, paper, _) in complex {
+            for &(index, paper) in complex {
                 scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &paper);
                 let onto = Affine::translate(paper.origin().to_vec2()) * Affine::scale(zoom);
-                let (_, drawing) = self
+                let needs_build = self
                     .backend
                     .complex
-                    .entry(index)
-                    .or_insert_with(|| (zoom, self.document.page_scene(index, zoom)));
+                    .get(&index)
+                    .is_none_or(|(z, _)| *z != zoom);
+                if needs_build {
+                    let drawing = self.document.page_scene(index, zoom);
+                    self.backend.complex.insert(index, (zoom, drawing));
+                }
+                let (_, drawing) = &self.backend.complex[&index];
                 scene.append(drawing, Some(onto));
             }
-            // Defer the compute shaders until a page needs compositing beyond
-            // solid fills. This also keeps WebGPU startup off the first text frame.
+            self.backend
+                .complex
+                .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
+
             let renderer = match &mut self.backend.renderer {
                 Some(renderer) => renderer,
                 slot @ None => slot.insert(Renderer::new(
@@ -318,12 +520,14 @@ impl Viewer {
                     antialiasing_method: AaConfig::Area,
                 },
             )?;
+        } else {
+            self.backend.complex.clear();
         }
         self.backend
             .compositor
             .draw(device, queue, &target, &self.coverage, complex.is_empty())?;
         self.shown = Some(self.key());
-        Ok(frame)
+        Ok(frame_tex)
     }
 }
 fn frame(device: &wgpu::Device, size: wgpu::Extent3d) -> wgpu::Texture {

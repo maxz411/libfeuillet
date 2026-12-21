@@ -8,6 +8,10 @@ Use `Document::new_with_password(bytes, password)` in Rust or `feuillet_open_wit
 
 Native hosts can read the original PDF from `feuillet_source` without keeping another copy or reopening a changing file. The read-only bytes belong to the document and remain valid until `feuillet_close`.
 
+## Annotation layer
+
+Highlights, underlines, strike-outs, ink and notes are edited in a layer over the opened PDF, whose bytes never change. `Document::set_layer(&edits)` replaces the displayed layer with a list of additions, replacements and removals, in displayed page points from the top left, and the viewers' `set_layer` also redraws. Pages render from the PDF with that layer applied as an incremental update, written into room kept after the opened bytes rather than a new copy of the file. Saving takes its own edits, so the displayed layer can hold what the host won't save, such as a stroke still being drawn: `Document::save(&edits, unix_time)` returns the opened bytes followed by one incremental update. `Document::annotations(page)` lists the opened file's annotations, and `Document::edit_error()` says why a damaged file can't be edited. An encrypted file takes edits like any other and saves encrypted with the same password; `Document::encryption()` gives its permission flags and whether it was opened with the owner password, and `Document::may_annotate()` whether they allow annotating, which is for the host to honour. `Document::hit_tester()` takes an immutable snapshot of what is displayed, which can be queried from another thread while the document renders: its `hits(page, point, reach)` finds the annotations near a point, topmost first, measured against what each draws, and says whether the point is inside the area each marks. The C equivalents are `feuillet_set_layer`, `feuillet_save`, `feuillet_annotations`, `feuillet_hit_tester` with `feuillet_hits`, `feuillet_edit_status` and `feuillet_permissions`.
+
 ## JavaScript and TypeScript
 
 [Build and use the web module](web/README.md) for WebGPU, Canvas 2D and workers. The generated ES module, Wasm file and type declarations live together in `web/pkg`.

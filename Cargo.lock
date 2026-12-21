@@ -31,7 +31,7 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "ee2b2e91eb5db869ce567ad25f44ac14e1e3d1017d9866214b4314c108909860"
 dependencies = [
  "cfg-if",
- "getrandom",
+ "getrandom 0.4.4",
  "once_cell",
  "serde",
  "version_check",
@@ -369,6 +369,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "crossbeam-channel"
+version = "0.5.17"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "98b0cc327b5bc766e7fda9c9260cc0fa81b43a8e240440422dff70788e3f9ef1"
+dependencies = [
+ "crossbeam-utils",
+]
+
+[[package]]
 name = "crossbeam-deque"
 version = "0.8.8"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -620,6 +629,20 @@ dependencies = [
 
 [[package]]
 name = "getrandom"
+version = "0.3.4"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "899def5c37c4fd7b2664648c28120ecec138e4d395b459e5ca34f9cce2dd77fd"
+dependencies = [
+ "cfg-if",
+ "js-sys",
+ "libc",
+ "r-efi 5.3.0",
+ "wasip2",
+ "wasm-bindgen",
+]
+
+[[package]]
+name = "getrandom"
 version = "0.4.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5f75376cdd048a779756122d303fbc591883b726d51683b0d6f681990d188f3f"
@@ -627,7 +650,7 @@ dependencies = [
  "cfg-if",
  "js-sys",
  "libc",
- "r-efi",
+ "r-efi 7.2.0",
  "wasm-bindgen",
 ]
 
@@ -739,8 +762,7 @@ dependencies = [
 [[package]]
 name = "hayro"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6bedb47ffdb2c83fcd15defb207cec51560fdc3bb00a69b971d367bb0756a4c5"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "ab_glyph_rasterizer",
  "bytemuck",
@@ -755,24 +777,31 @@ dependencies = [
 [[package]]
 name = "hayro-ccitt"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7386a71562102ab9cdf8c0d48b30112f0fcd44660539c6b671a1d48a91c58833"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 
 [[package]]
 name = "hayro-cmap"
 version = "0.1.2"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "06be914cba56425c59b792fcfbb8af6ffa1e9c75c8bdb0fbca56037459c182e3"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "brotli",
  "hayro-postscript",
 ]
 
 [[package]]
+name = "hayro-edit"
+version = "0.1.0"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
+dependencies = [
+ "getrandom 0.3.4",
+ "hayro-syntax",
+ "kurbo",
+]
+
+[[package]]
 name = "hayro-font"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "7280853684e279fa21a972f6d7da39df7a4833a055c27fa5af95412b721a6c08"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -787,8 +816,7 @@ dependencies = [
 [[package]]
 name = "hayro-interpret"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "dfbe7770c59913e595be4ac3b3b05b1330d3dd9a36506f79aa38f6d42bf87d5b"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "bitflags 2.13.2",
  "hayro-cmap",
@@ -805,8 +833,7 @@ dependencies = [
 [[package]]
 name = "hayro-jbig2"
 version = "0.5.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "6401fb0161ebf988b07b23e5b65589f130b3aa4cc812d474af5792729f468af6"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "fearless_simd",
  "hayro-ccitt",
@@ -815,8 +842,7 @@ dependencies = [
 [[package]]
 name = "hayro-jpeg2000"
 version = "0.6.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "a290bb5f51468fc428edf8099674e85ce10fdf5257d9b3cc144a3b7eb94f1776"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "fearless_simd",
 ]
@@ -824,14 +850,12 @@ dependencies = [
 [[package]]
 name = "hayro-postscript"
 version = "0.2.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "bc2d80da85f31c3fdc0366431f44cfd645a9da1e242ed1f4a61f213d9765660f"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 
 [[package]]
 name = "hayro-syntax"
 version = "0.10.0"
-source = "registry+https://github.com/rust-lang/crates.io-index"
-checksum = "c55fe29b7de834c2dd0f248c06ac6f2d67e6943ddfecfc409bdba7d58fdc4f9e"
+source = "git+https://github.com/maxz411/hayro?rev=31b7d4c33ba62a831633705a8164a6dc466dc2e4#31b7d4c33ba62a831633705a8164a6dc466dc2e4"
 dependencies = [
  "hayro-ccitt",
  "hayro-jbig2",
@@ -924,7 +948,7 @@ version = "0.1.35"
 source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "1c00acbd29eabad4a2392fa0e921c874934dbbf4194312ad20f04a0ed67a3cb3"
 dependencies = [
- "getrandom",
+ "getrandom 0.4.4",
  "libc",
 ]
 
@@ -980,13 +1004,16 @@ version = "0.1.0"
 dependencies = [
  "bytemuck",
  "hayro",
+ "hayro-edit",
  "hayro-interpret",
  "png",
  "pollster",
  "rayon",
+ "rustc-hash 2.1.4",
  "thiserror 2.0.21",
  "vello",
  "vello_common",
+ "vello_cpu",
  "wasm-bindgen",
  "wasm-bindgen-futures",
  "web-sys",
@@ -1506,6 +1533,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "ordered-channel"
+version = "1.2.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "95be4d57809897b5a7539fc15a7dfe0e84141bc3dfaa2e9b1b27caa90acf61ab"
+dependencies = [
+ "crossbeam-channel",
+]
+
+[[package]]
 name = "ordered-float"
 version = "5.5.1"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -1771,6 +1807,12 @@ checksum = "1fbf4db142a473a8d80c26bbf18454ed458bf8d26c8219c331daecfdbd079001"
 dependencies = [
  "proc-macro2",
 ]
+
+[[package]]
+name = "r-efi"
+version = "5.3.0"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "69cdb34c158ceb288df11e18b4bd39de994f6657d83847bdffdbd7f346754b0f"
 
 [[package]]
 name = "r-efi"
@@ -2236,6 +2278,15 @@ dependencies = [
 ]
 
 [[package]]
+name = "thread_local"
+version = "1.1.10"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ad99c4c6d32803332c548b1af0540b357b3f5fc0be8f6c6bfe8b2e6ae784070"
+dependencies = [
+ "cfg-if",
+]
+
+[[package]]
 name = "tiny-skia"
 version = "0.11.4"
 source = "registry+https://github.com/rust-lang/crates.io-index"
@@ -2382,11 +2433,15 @@ source = "registry+https://github.com/rust-lang/crates.io-index"
 checksum = "5d6b3db720c5d3aa8783cb1c042d8a77142df70bd0f742dc9005f6d6efe33ebf"
 dependencies = [
  "bytemuck",
+ "crossbeam-channel",
  "fearless_simd",
  "fearless_simd_macros",
  "glifo",
  "hashbrown 0.17.2",
+ "ordered-channel",
  "png",
+ "rayon",
+ "thread_local",
  "vello_common",
 ]
 
@@ -2431,6 +2486,15 @@ checksum = "b42e295b7452c4604982280d8586001fcad9b8b201cac67bca9771e7a7475403"
 dependencies = [
  "same-file",
  "winapi-util",
+]
+
+[[package]]
+name = "wasip2"
+version = "1.0.4+wasi-0.2.12"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "b67efb37e106e55ce722a510d6b5f9c17f083e5fc79afc2badeb12cc313d9487"
+dependencies = [
+ "wit-bindgen",
 ]
 
 [[package]]
@@ -3075,6 +3139,12 @@ checksum = "8c3b93199df0ab874cdf0c6a94f0a0dc3423fe41f1cafb62b8bd7b1deb277aef"
 dependencies = [
  "memchr",
 ]
+
+[[package]]
+name = "wit-bindgen"
+version = "0.57.1"
+source = "registry+https://github.com/rust-lang/crates.io-index"
+checksum = "1ebf944e87a7c253233ad6766e082e3cd714b5d03812acc24c318f549614536e"
 
 [[package]]
 name = "x11-dl"
