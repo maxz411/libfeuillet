@@ -6,15 +6,20 @@ use std::sync::{Arc, Mutex};
 
 use crate::build::{Drawing, Page as BuiltPage};
 use crate::coverage::{Coverage, GlyphCache};
-use hayro::vello_cpu::{RenderContext, RenderSettings, Resources};
+use hayro::vello_cpu::{RenderContext, RenderSettings, Resources as VelloResources};
 use hayro_interpret::font::HintingCache;
 use hayro_interpret::hayro_syntax::Pdf;
+use hayro_interpret::hayro_syntax::content::TypedIter;
 use hayro_interpret::hayro_syntax::content::ops::TypedInstruction;
-use hayro_interpret::hayro_syntax::page::Page;
+use hayro_interpret::hayro_syntax::object::dict::keys::{FORM, RESOURCES, SUBTYPE, XOBJECT};
+use hayro_interpret::hayro_syntax::object::{Dict, Name, Stream};
+use hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro_interpret::{InterpreterCache, RenderContent};
-use rustc_hash::FxHashMap;
+use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_SNAPSHOT_PAGES: usize = 24;
+const MAX_RENDER_CACHE_CALLS: usize = 256;
+const MAX_FORM_SCAN_DEPTH: usize = 16;
 
 /// Quick byte check to avoid parsing a complex page into `build::Page` only to
 /// discard it on an image, shading, pattern, or ExtGState operator.
@@ -24,40 +29,77 @@ fn stream_has_complex_ops(bytes: &[u8]) -> bool {
         .any(|w| matches!(w, b"Do" | b"gs" | b"sh" | b"BI" | b"Tr"))
 }
 
-fn stream_has_stroked_text(page: &Page<'_>) -> bool {
-    if let Some(bytes) = page.page_stream()
-        && !bytes.windows(2).any(|w| w == b"Tr" || w == b"Do")
-    {
-        return false;
-    }
-    let resources = page.resources();
-    let mut ops = page.typed_operations();
+fn scan_ops_for_stroked_text<'a>(
+    mut ops: TypedIter<'_>,
+    res_stack: &mut Vec<Dict<'a>>,
+    page_resources: &Resources<'a>,
+    depth: usize,
+) -> bool {
     while let Some(op) = ops.next() {
         match op {
             TypedInstruction::TextRenderingMode(r) if matches!(r.0.as_i64(), 1 | 2 | 5 | 6) => {
                 return true;
             }
             TypedInstruction::XObject(x) => {
-                if let Some(stream) = resources.get_x_object(x.0)
-                    && stream
-                        .dict()
-                        .get::<hayro_interpret::hayro_syntax::object::Name<'_>>(
-                            hayro_interpret::hayro_syntax::object::dict::keys::SUBTYPE,
-                        )
-                        .is_some_and(|n| {
-                            n.as_ref() == hayro_interpret::hayro_syntax::object::dict::keys::FORM
-                        })
-                    && stream
-                        .decoded()
-                        .is_ok_and(|d| d.windows(2).any(|w| w == b"Tr"))
+                let Some(stream) = res_stack
+                    .iter()
+                    .rev()
+                    .find_map(|res| {
+                        res.get::<Dict<'_>>(XOBJECT)
+                            .and_then(|xobjs| xobjs.get::<Stream<'_>>(x.0.as_ref()))
+                    })
+                    .or_else(|| page_resources.get_x_object(x.0))
+                else {
+                    continue;
+                };
+                if stream
+                    .dict()
+                    .get::<Name<'_>>(SUBTYPE)
+                    .is_some_and(|n| n.as_ref() == FORM)
                 {
-                    return true;
+                    if depth >= MAX_FORM_SCAN_DEPTH {
+                        return true;
+                    }
+                    let Ok(decoded) = stream.decoded() else {
+                        return true;
+                    };
+                    if !decoded.windows(2).any(|w| w == b"Tr" || w == b"Do") {
+                        continue;
+                    }
+                    let pushed = if let Some(res) = stream.dict().get::<Dict<'_>>(RESOURCES) {
+                        res_stack.push(res);
+                        true
+                    } else {
+                        false
+                    };
+                    let found = scan_ops_for_stroked_text(
+                        TypedIter::new(&decoded),
+                        res_stack,
+                        page_resources,
+                        depth + 1,
+                    );
+                    if pushed {
+                        res_stack.pop();
+                    }
+                    if found {
+                        return true;
+                    }
                 }
             }
             _ => {}
         }
     }
     false
+}
+
+fn stream_has_stroked_text(page: &Page<'_>) -> bool {
+    if let Some(bytes) = page.page_stream()
+        && !bytes.windows(2).any(|w| w == b"Tr" || w == b"Do")
+    {
+        return false;
+    }
+    let mut res_stack = Vec::new();
+    scan_ops_for_stroked_text(page.typed_operations(), &mut res_stack, page.resources(), 0)
 }
 
 /// A `hayro::RenderCache`, `InterpreterCache`, and parsed simple-page cache
@@ -67,7 +109,10 @@ fn stream_has_stroked_text(page: &Page<'_>) -> bool {
 /// before `pdf` and dropped first.
 pub(crate) struct OwnedSourceCache {
     render: hayro::RenderCache<'static>,
+    rendered_pages: FxHashSet<usize>,
+    render_calls: usize,
     interpreter: InterpreterCache<'static>,
+    interpreted_pages: FxHashSet<usize>,
     hinting: HintingCache,
     snapshot_pages: FxHashMap<usize, Drawing>,
     snapshot_glyphs: GlyphCache,
@@ -86,13 +131,22 @@ impl OwnedSourceCache {
     pub(crate) fn new(pdf: Arc<Pdf>) -> Self {
         Self {
             render: hayro::RenderCache::new(),
+            rendered_pages: FxHashSet::default(),
+            render_calls: 0,
             interpreter: InterpreterCache::new(),
+            interpreted_pages: FxHashSet::default(),
             hinting: HintingCache::new(),
             snapshot_pages: FxHashMap::default(),
             snapshot_glyphs: GlyphCache::default(),
             snapshot_coverage: Coverage::default(),
             pdf,
         }
+    }
+
+    fn rotate_interpreter(&mut self) {
+        self.interpreter = InterpreterCache::new();
+        self.interpreted_pages.clear();
+        self.hinting = HintingCache::new();
     }
 
     /// Look up or parse the base page (`RenderContent::PAGE`) for snapshot
@@ -113,6 +167,9 @@ impl OwnedSourceCache {
         if !self.snapshot_pages.contains_key(&index) {
             if self.snapshot_pages.len() >= MAX_SNAPSHOT_PAGES {
                 self.snapshot_pages.clear();
+                self.snapshot_glyphs.clear();
+                self.snapshot_coverage = Coverage::default();
+                self.rotate_interpreter();
             }
             // SAFETY: `self.pdf` is heap-stable behind `Arc` and dropped after
             // `self.interpreter`.
@@ -123,6 +180,7 @@ impl OwnedSourceCache {
                     stroked_text: stream_has_stroked_text(page),
                 }
             } else {
+                self.interpreted_pages.insert(index);
                 BuiltPage::read_content(pdf, index, &self.interpreter, RenderContent::PAGE)
             };
             self.snapshot_pages.insert(index, drawing);
@@ -148,6 +206,16 @@ impl OwnedSourceCache {
         index: usize,
         f: impl for<'a> FnOnce(&'a Page<'a>, &hayro::RenderCache<'a>) -> R,
     ) -> R {
+        if self.render_calls >= MAX_RENDER_CACHE_CALLS
+            || (!self.rendered_pages.contains(&index)
+                && self.rendered_pages.len() >= MAX_SNAPSHOT_PAGES)
+        {
+            self.render = hayro::RenderCache::new();
+            self.rendered_pages.clear();
+            self.render_calls = 0;
+        }
+        self.rendered_pages.insert(index);
+        self.render_calls += 1;
         // SAFETY: `self.pdf` is behind an `Arc`, never moved or dropped while
         // `self` is alive, and `self.render` is dropped before `self.pdf`.
         let pdf: &'static Pdf = unsafe { &*Arc::as_ptr(&self.pdf) };
@@ -162,6 +230,12 @@ impl OwnedSourceCache {
         index: usize,
         f: impl for<'a> FnOnce(&'a Page<'a>, &InterpreterCache<'a>, &HintingCache) -> R,
     ) -> R {
+        if !self.interpreted_pages.contains(&index) {
+            if self.interpreted_pages.len() >= MAX_SNAPSHOT_PAGES {
+                self.rotate_interpreter();
+            }
+            self.interpreted_pages.insert(index);
+        }
         // SAFETY: as in `with_render`.
         let pdf: &'static Pdf = unsafe { &*Arc::as_ptr(&self.pdf) };
         let page: &'static Page<'static> = &pdf.pages()[index];
@@ -221,7 +295,7 @@ impl Drop for SourceCacheGuard<'_> {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.take()
             && let Ok(mut pool) = self.pool.pool.lock()
-            && pool.len() < 4
+            && pool.len() < 2
         {
             pool.push(cache);
         }
@@ -250,6 +324,7 @@ const MAX_SNAPSHOT_CACHE_ENTRIES: usize = 16;
 struct SnapshotLru {
     entries: VecDeque<(SnapshotKey, Arc<BaseSnapshot>)>,
     recycled: Vec<Vec<u8>>,
+    /// Total allocated `capacity()` across both `entries` and `recycled`.
     bytes: usize,
 }
 
@@ -266,13 +341,19 @@ impl SnapshotCache {
         Some(value)
     }
 
-    /// Reuses an already-faulted evicted pixel buffer when available, avoiding
-    /// OS `vm_allocate` + page-fault overhead on consecutive cold snapshots.
+    /// Reuses an already-faulted evicted pixel buffer of comparable capacity,
+    /// avoiding OS `vm_allocate` + page-fault overhead on consecutive cold
+    /// snapshots without letting a small snapshot pin a much larger allocation.
     pub(crate) fn take_buffer(&self, len: usize) -> Vec<u8> {
+        let max_cap = len.saturating_mul(2).max(256 * 1024);
         if let Ok(mut lru) = self.0.lock()
-            && let Some(pos) = lru.recycled.iter().position(|b| b.capacity() >= len)
+            && let Some(pos) = lru
+                .recycled
+                .iter()
+                .position(|b| b.capacity() >= len && b.capacity() <= max_cap)
         {
             let mut buf = lru.recycled.swap_remove(pos);
+            lru.bytes = lru.bytes.saturating_sub(buf.capacity());
             buf.resize(len, 0);
             return buf;
         }
@@ -280,8 +361,8 @@ impl SnapshotCache {
     }
 
     pub(crate) fn insert(&self, key: SnapshotKey, value: Arc<BaseSnapshot>) {
-        let size = value.pixels.len();
-        if size > MAX_SNAPSHOT_CACHE_BYTES {
+        let cap = value.pixels.capacity();
+        if cap > MAX_SNAPSHOT_CACHE_BYTES {
             return;
         }
         let Ok(mut lru) = self.0.lock() else {
@@ -290,27 +371,39 @@ impl SnapshotCache {
         if let Some(pos) = lru.entries.iter().position(|(k, _)| *k == key)
             && let Some((_, old)) = lru.entries.remove(pos)
         {
-            lru.bytes = lru.bytes.saturating_sub(old.pixels.len());
-            recycle_buffer(&mut lru.recycled, old);
+            lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
+            recycle_buffer(&mut lru, old, cap);
         }
-        while (lru.bytes + size > MAX_SNAPSHOT_CACHE_BYTES
-            || lru.entries.len() >= MAX_SNAPSHOT_CACHE_ENTRIES)
+        while lru.bytes + cap > MAX_SNAPSHOT_CACHE_BYTES {
+            if let Some(buf) = lru.recycled.pop() {
+                lru.bytes = lru.bytes.saturating_sub(buf.capacity());
+            } else if let Some((_, old)) = lru.entries.pop_front() {
+                lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
+                recycle_buffer(&mut lru, old, cap);
+            } else {
+                break;
+            }
+        }
+        while lru.entries.len() >= MAX_SNAPSHOT_CACHE_ENTRIES
             && let Some((_, old)) = lru.entries.pop_front()
         {
-            lru.bytes = lru.bytes.saturating_sub(old.pixels.len());
-            recycle_buffer(&mut lru.recycled, old);
+            lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
+            recycle_buffer(&mut lru, old, cap);
         }
-        lru.bytes += size;
+        lru.bytes += cap;
         lru.entries.push_back((key, value));
     }
 }
 
-fn recycle_buffer(recycled: &mut Vec<Vec<u8>>, old: Arc<BaseSnapshot>) {
-    if recycled.len() < 2
+fn recycle_buffer(lru: &mut SnapshotLru, old: Arc<BaseSnapshot>, incoming_cap: usize) {
+    if lru.recycled.len() < 2
         && let Ok(base) = Arc::try_unwrap(old)
-        && base.pixels.capacity() <= 16 * 1024 * 1024
     {
-        recycled.push(base.pixels);
+        let cap = base.pixels.capacity();
+        if cap <= 16 * 1024 * 1024 && lru.bytes + incoming_cap + cap <= MAX_SNAPSHOT_CACHE_BYTES {
+            lru.bytes += cap;
+            lru.recycled.push(base.pixels);
+        }
     }
 }
 
@@ -318,7 +411,7 @@ fn recycle_buffer(recycled: &mut Vec<Vec<u8>>, old: Arc<BaseSnapshot>) {
 /// thread pools and reallocating internal buffers on every snapshot or frame.
 pub(crate) struct ReusableContext {
     pub ctx: RenderContext,
-    pub resources: Resources,
+    pub resources: VelloResources,
 }
 
 static MULTI_POOL: Mutex<Vec<ReusableContext>> = Mutex::new(Vec::new());
@@ -361,7 +454,7 @@ impl ContextGuard {
                 };
                 ReusableContext {
                     ctx: RenderContext::new_with(width, height, settings),
-                    resources: Resources::new(),
+                    resources: VelloResources::new(),
                 }
             });
         Self {
@@ -370,7 +463,7 @@ impl ContextGuard {
         }
     }
 
-    pub(crate) fn parts(&mut self) -> (&mut RenderContext, &mut Resources) {
+    pub(crate) fn parts(&mut self) -> (&mut RenderContext, &mut VelloResources) {
         let inner = self.inner.as_mut().unwrap();
         (&mut inner.ctx, &mut inner.resources)
     }
@@ -387,5 +480,69 @@ impl Drop for ContextGuard {
         {
             pool.push(inner);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn key(page: usize) -> SnapshotKey {
+        SnapshotKey {
+            page,
+            region: [0; 4],
+            edge: 1024,
+        }
+    }
+
+    #[test]
+    fn snapshot_cache_respects_capacity_budget_with_recycled_buffers() {
+        let cache = SnapshotCache::default();
+        let big_len = 10 * 1024 * 1024;
+        for page in 0..8 {
+            let pixels = cache.take_buffer(big_len);
+            cache.insert(
+                key(page),
+                Arc::new(BaseSnapshot {
+                    width: 1024,
+                    height: 2560,
+                    pixels,
+                }),
+            );
+            let lru = cache.0.lock().unwrap();
+            let actual: usize = lru
+                .entries
+                .iter()
+                .map(|(_, v)| v.pixels.capacity())
+                .chain(lru.recycled.iter().map(Vec::capacity))
+                .sum();
+            assert_eq!(lru.bytes, actual);
+            assert!(actual <= MAX_SNAPSHOT_CACHE_BYTES);
+        }
+
+        // A small snapshot must not grab a 10 MiB recycled buffer and pin it.
+        let small = cache.take_buffer(40 * 1024);
+        assert!(small.capacity() <= 256 * 1024);
+
+        // Even if someone inserts an oversized-capacity Vec, capacity is charged.
+        let mut oversized = Vec::with_capacity(12 * 1024 * 1024);
+        oversized.resize(40 * 1024, 0);
+        cache.insert(
+            key(99),
+            Arc::new(BaseSnapshot {
+                width: 100,
+                height: 100,
+                pixels: oversized,
+            }),
+        );
+        let lru = cache.0.lock().unwrap();
+        let actual: usize = lru
+            .entries
+            .iter()
+            .map(|(_, v)| v.pixels.capacity())
+            .chain(lru.recycled.iter().map(Vec::capacity))
+            .sum();
+        assert_eq!(lru.bytes, actual);
+        assert!(actual <= MAX_SNAPSHOT_CACHE_BYTES);
     }
 }

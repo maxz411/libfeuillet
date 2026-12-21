@@ -17,6 +17,8 @@ use vello_common::{
     strip_generator::{StripGenerator, StripStorage},
 };
 
+use std::sync::atomic::{AtomicU64, Ordering};
+
 pub(crate) const SOLID: u32 = u32::MAX;
 
 pub(crate) const ROWS: usize = 128;
@@ -24,7 +26,14 @@ pub(crate) const ROWS: usize = 128;
 const SUBPIXEL_X: f64 = 4.0;
 const MAX_CACHED_GLYPH: f64 = 128.0;
 const MAX_HINTED_OUTLINES: usize = 4096;
+const MAX_UNHINTED_OUTLINES: usize = 4096;
 const MAX_CACHED_BASES: usize = 4096;
+
+static NEXT_GLYPH_GEN: AtomicU64 = AtomicU64::new(1);
+
+fn next_glyph_gen() -> u64 {
+    NEXT_GLYPH_GEN.fetch_add(1, Ordering::Relaxed)
+}
 
 // The host may be waiting for the interpreter from every thread of its
 // own Rayon pool. Never schedule the interpreter's work back onto that pool.
@@ -308,7 +317,7 @@ impl Band {
             return;
         }
         let (w, h) = self.size;
-        let cx0 = u32::from(clip.bbox.x0).min(w);
+        let cx0 = u32::from(clip.bbox.x0 & !3).min(w);
         let cx1 = u32::from(clip.bbox.x1).min(w);
         let cy0 = u32::from(clip.bbox.y0 & !3).min(h);
         let cy1 = u32::from(clip.bbox.y1.next_multiple_of(4)).min(h);
@@ -329,7 +338,7 @@ impl Band {
         }
 
         let bw = (cx1 - cx0) as usize;
-        let bh_strips = ((cy1 - cy0) / 4) as usize;
+        let bh_strips = (cy1 - cy0).div_ceil(4) as usize;
         let stride = bw * 4;
         let mask = &mut self.mask;
         mask.clear();
@@ -346,25 +355,27 @@ impl Band {
             tile_bounds,
             mask,
             |mask, s| {
-                let x0 = u32::from(s.x0());
+                let raw_x0 = u32::from(s.x0());
+                let x0 = raw_x0.max(cx0);
                 let x1 = u32::from(s.x1()).min(cx1);
-                if x0 >= x1 {
+                let y = u32::from(s.y());
+                if x0 >= x1 || y < cy0 || y >= cy1 {
                     return;
                 }
-                let y = u32::from(s.y());
                 let dst = &mut mask[pos(x0, y)..pos(x1, y)];
-                let alpha = &clip.alphas[s.alpha_idx as usize..][..dst.len()];
+                let skip = (x0 - raw_x0) as usize * 4;
+                let alpha = &clip.alphas[s.alpha_idx as usize + skip..][..dst.len()];
                 for (v, &a) in dst.iter_mut().zip(alpha) {
                     *v = f32::from(a) * (1.0 / 255.0);
                 }
             },
             |mask, s| {
-                let x0 = u32::from(s.x0());
+                let x0 = u32::from(s.x0()).max(cx0);
                 let x1 = u32::from(s.x1()).min(cx1);
-                if x0 >= x1 {
+                let y = u32::from(s.y());
+                if x0 >= x1 || y < cy0 || y >= cy1 {
                     return;
                 }
-                let y = u32::from(s.y());
                 mask[pos(x0, y)..pos(x1, y)].fill(1.);
             },
         );
@@ -747,6 +758,9 @@ pub(crate) struct GlyphCache {
     base_map: FxHashMap<BaseGlyphKey, u32>,
     base_table: Vec<BaseGlyph>,
     glyph_table: Vec<CachedGlyph>,
+    /// Incremented whenever any outline map is cleared so `Rasterizer`s
+    /// never skip re-populating outlines after eviction.
+    generation: u64,
 }
 
 impl Default for GlyphCache {
@@ -758,11 +772,21 @@ impl Default for GlyphCache {
             base_map: FxHashMap::default(),
             base_table: Vec::new(),
             glyph_table: Vec::new(),
+            generation: next_glyph_gen(),
         }
     }
 }
 
 impl GlyphCache {
+    pub(crate) fn clear(&mut self) {
+        self.hinting = HintingCache::new();
+        self.unhinted.clear();
+        self.hinted.clear();
+        self.base_map.clear();
+        self.base_table.clear();
+        self.glyph_table.clear();
+        self.generation = next_glyph_gen();
+    }
     fn ensure_outline(&mut self, page: &Page, index: usize, ppem_bits: u32) {
         let gkey = page.glyph_keys[index];
         if ppem_bits != 0 {
@@ -810,6 +834,7 @@ impl GlyphCache {
 #[derive(Default)]
 pub(crate) struct Rasterizer {
     fitted_zoom: f64,
+    fitted_generation: u64,
 }
 
 enum Draw<'a> {
@@ -818,7 +843,6 @@ enum Draw<'a> {
         ix: i32,
         iy_tile: i32,
         color: u32,
-        bounds: Rect,
     },
     PendingGlyph {
         base_id: u32,
@@ -826,7 +850,6 @@ enum Draw<'a> {
         ix: i32,
         iy_tile: i32,
         color: u32,
-        bounds: Rect,
     },
     Glyph {
         glyph_key: u128,
@@ -866,25 +889,24 @@ impl Rasterizer {
         hint: bool,
     ) {
         let key_zoom = if hint { zoom } else { -zoom };
-        if key_zoom == self.fitted_zoom && !glyphs.unhinted.is_empty() {
-            // Fast path: if cache wasn't cleared since we last fitted this page,
-            // verify the first glyph is still present.
-            if page.glyph_keys.first().is_none_or(|k| {
-                glyphs.unhinted.contains_key(k)
-                    || (hint && glyphs.hinted.keys().any(|(gk, _)| gk == k))
-            }) {
-                return;
-            }
+        if key_zoom == self.fitted_zoom && self.fitted_generation == glyphs.generation {
+            return;
         }
-        self.fitted_zoom = key_zoom;
         if glyphs.hinted.len() > MAX_HINTED_OUTLINES {
             glyphs.hinted.clear();
+            glyphs.generation = next_glyph_gen();
+        }
+        if glyphs.unhinted.len() > MAX_UNHINTED_OUTLINES {
+            glyphs.unhinted.clear();
+            glyphs.generation = next_glyph_gen();
         }
         if glyphs.base_table.len() > MAX_CACHED_BASES {
             glyphs.base_map.clear();
             glyphs.base_table.clear();
             glyphs.glyph_table.clear();
         }
+        self.fitted_zoom = key_zoom;
+        self.fitted_generation = glyphs.generation;
         for op in &page.ops {
             if let Op::Glyph {
                 index,
@@ -982,7 +1004,11 @@ impl Rasterizer {
                     };
                     let glyph_transform = Affine::new([a, b, c, d, e, baseline]);
                     let bounds = glyph_transform.transform_rect_bbox(outline.bounds);
-                    if bounds.intersect(dirty_viewport).is_zero_area() {
+                    if bounds
+                        .inflate(0.5, 0.5)
+                        .intersect(dirty_viewport)
+                        .is_zero_area()
+                    {
                         continue;
                     }
                     if bounds.width() <= MAX_CACHED_GLYPH && bounds.height() <= MAX_CACHED_GLYPH {
@@ -993,6 +1019,21 @@ impl Rasterizer {
                         let sy_steps = (rel_f * sub_y_f).round() as i64;
                         let iy = sy_steps.div_euclid(i64::from(sub_y_steps)) as i32;
                         let sub_y = sy_steps.rem_euclid(i64::from(sub_y_steps)) as u8;
+                        let qe = sx_steps as f64 / SUBPIXEL_X;
+                        let qf = sy_steps as f64 / sub_y_f + f64::from(band_y_mod4);
+                        let qbounds = Rect::new(
+                            bounds.x0 + (qe - e),
+                            bounds.y0 + (qf - baseline),
+                            bounds.x1 + (qe - e),
+                            bounds.y1 + (qf - baseline),
+                        );
+                        if qbounds
+                            .inflate(1e-4, 1e-4)
+                            .intersect(dirty_viewport)
+                            .is_zero_area()
+                        {
+                            continue;
+                        }
                         let iy_tile = iy.div_euclid(4) * 4;
                         let y_phase = iy.rem_euclid(4) as u8;
                         let base_key = BaseGlyphKey {
@@ -1012,7 +1053,6 @@ impl Rasterizer {
                                     ix,
                                     iy_tile,
                                     color: *rgba,
-                                    bounds,
                                 });
                             } else {
                                 draws.push(Draw::PendingGlyph {
@@ -1021,7 +1061,6 @@ impl Rasterizer {
                                     ix,
                                     iy_tile,
                                     color: *rgba,
-                                    bounds,
                                 });
                             }
                         } else {
@@ -1036,10 +1075,12 @@ impl Rasterizer {
                                 ix,
                                 iy_tile,
                                 color: *rgba,
-                                bounds,
                             });
                         }
                     } else {
+                        if bounds.intersect(dirty_viewport).is_zero_area() {
+                            continue;
+                        }
                         draws.push(Draw::Glyph {
                             glyph_key: gkey,
                             ppem_bits: pb,
@@ -1170,7 +1211,6 @@ impl Rasterizer {
                 ix,
                 iy_tile,
                 color,
-                bounds,
             } = *draw
             {
                 let base = &mut glyphs.base_table[base_id as usize];
@@ -1186,7 +1226,6 @@ impl Rasterizer {
                     ix,
                     iy_tile,
                     color,
-                    bounds,
                 };
             }
         }
@@ -1263,20 +1302,21 @@ impl Rasterizer {
                         ix,
                         iy_tile,
                         color,
-                        bounds,
                     } => {
-                        if bounds.y1 <= y || bounds.y0 >= bottom {
-                            continue;
-                        }
                         let g = &glyph_table[glyph_id as usize];
                         if g.runs.is_empty() {
                             continue;
                         }
                         let local_iy = iy_tile - band_tile_y;
+                        let local_y0 = local_iy + g.min_dy;
+                        let local_y1 = local_iy + g.max_dy_end;
+                        if local_y1 <= 0 || local_y0 >= h_i32 {
+                            continue;
+                        }
                         let run_x0 = ix + g.min_dx;
                         let run_x1 = ix + g.max_dx_end;
-                        let run_y0 = band.top + local_iy + g.min_dy;
-                        let run_y1 = band.top + local_iy + g.max_dy_end;
+                        let run_y0 = band.top + local_y0;
+                        let run_y1 = band.top + local_y1;
                         let inside_paper = f64::from(run_x0) >= paper.x0
                             && f64::from(run_x1) <= paper.x1
                             && f64::from(run_y0) >= paper.y0
@@ -1438,5 +1478,94 @@ impl Rasterizer {
             return;
         }
         out.bands.iter_mut().for_each(draw_band);
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::build::Drawing;
+    use hayro_interpret::InterpreterCache;
+    use hayro_interpret::hayro_syntax::Pdf;
+    use std::sync::Arc;
+
+    fn two_page_text_pdf() -> Pdf {
+        let p0 = "BT /F 12 Tf 20 700 Td (ABCDEFGHIJKLMNOPQRSTUVWXYZ0123456789) Tj ET";
+        let p1 = "BT /F 12 Tf 20 700 Td (abcdefghijklmnopqrstuvwxyz0123456789!@#$%^&*()) Tj ET";
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 400 800] /Resources << /Font << /F 5 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!("<< /Length {} >>\nstream\n{p0}\nendstream", p0.len()),
+            format!("<< /Length {} >>\nstream\n{p1}\nendstream", p1.len()),
+        ];
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        pdf.push_str(&format!(
+            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            pdf.len()
+        ));
+        Pdf::new(Arc::new(pdf.into_bytes())).unwrap()
+    }
+
+    #[test]
+    fn evicting_hinted_outlines_does_not_panic_on_revisit() {
+        let pdf = two_page_text_pdf();
+        let icache = InterpreterCache::new();
+        let Drawing::Simple(mut p0) = crate::build::Page::read_content(
+            &pdf,
+            0,
+            &icache,
+            hayro_interpret::RenderContent::PAGE,
+        ) else {
+            panic!("expected simple page 0");
+        };
+        let Drawing::Simple(mut p1) = crate::build::Page::read_content(
+            &pdf,
+            1,
+            &icache,
+            hayro_interpret::RenderContent::PAGE,
+        ) else {
+            panic!("expected simple page 1");
+        };
+        let mut glyphs = GlyphCache::default();
+        let mut cov = Coverage::default();
+        let paper = Rect::new(0., 0., 400., 800.);
+
+        // Fit page 0 with hinting at zoom 2.0: all horizontal glyphs land in
+        // `glyphs.hinted` (not `glyphs.unhinted`). Then also insert ONLY the
+        // first glyph into `glyphs.unhinted` so a buggy fast path that only
+        // checks `page.glyph_keys.first()` would skip refitting after eviction.
+        cov.reset_snapshot(400, 800);
+        p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, 2.0);
+        assert!(cov.bands.iter().any(|b| !b.runs.is_empty()));
+        glyphs.ensure_outline(&p0.0, 0, 0);
+        assert!(glyphs.unhinted.contains_key(&p0.0.glyph_keys[0]));
+        assert!(
+            p0.0.glyph_keys
+                .iter()
+                .skip(1)
+                .any(|k| !glyphs.unhinted.contains_key(k))
+        );
+
+        // Drive `glyphs.hinted` past MAX_HINTED_OUTLINES so eviction fires.
+        for step in 0..130 {
+            let z = 1.0 + step as f64 * 0.03;
+            p1.1.fit_with_hinting(&p1.0, &mut glyphs, z, true);
+        }
+        assert!(glyphs.hinted.len() <= MAX_HINTED_OUTLINES);
+
+        // Revisiting page 0 at its previously fitted zoom must re-populate any
+        // evicted hinted outlines instead of panicking in `get_outline`.
+        cov.reset_snapshot(400, 800);
+        p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, 2.0);
+        assert!(cov.bands.iter().any(|b| !b.runs.is_empty()));
     }
 }

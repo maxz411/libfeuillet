@@ -205,6 +205,16 @@ impl AppendArena {
         self.write_in_place(&bytes)
     }
 
+    /// The offset the next [`Self::append_with`] writes at if `releasing` of
+    /// the live tail views are dropped first and nothing else changes.
+    pub(crate) fn next_offset(&self, releasing: usize) -> usize {
+        if self.slab.tail_views.load(Ordering::Acquire) <= releasing {
+            self.slab.base_len
+        } else {
+            self.end
+        }
+    }
+
     fn try_reclaim(&mut self) -> bool {
         // `Acquire` synchronizes with `ArenaView::drop`'s `Release` decrement,
         // ensuring all prior reads of `[base_len, cap)` happen-before any write

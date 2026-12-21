@@ -184,32 +184,32 @@ impl Document {
     /// doesn't apply, returns the reason and leaves the document as it was.
     pub fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
         let layer = Arc::new(self.user_layer(edits)?);
-        let previous = std::mem::replace(&mut self.layer, layer);
-        if let Err(error) = self.show_layer() {
-            self.layer = previous;
-            self.show_layer()
-                .expect("the previous layer applied to the same file");
-            return Err(error);
+        if layer.edits.is_empty() {
+            self.pdf = self.source.clone();
+            self.layer = layer;
+            return Ok(());
         }
-        Ok(())
-    }
+        // Write the update while the PDF shown is still there, so a layer that
+        // doesn't apply leaves the document, and hit-testing, as they were.
+        // It's written for where the arena puts it once that PDF is released;
+        // the PDF shown pins the arena's tail until then.
+        let releasing = !self.layer.edits.is_empty() && Arc::strong_count(&self.pdf) == 1;
+        let offset = self.arena.next_offset(usize::from(releasing));
+        let mut ready = Some(layer.update(&self.source, offset, None)?);
 
-    /// Rebuilds `pdf` from the opened bytes and `layer`.
-    fn show_layer(&mut self) -> Result<(), EditError> {
         // Drop the PDF shown, and everything read from it, first: its view of
         // the arena would keep the arena from reusing the tail it holds.
         self.pdf = self.source.clone();
-        if self.layer.edits.is_empty() {
-            return Ok(());
-        }
+        self.layer = Arc::default();
         let mut error = None;
-        let view = self.arena.append_with(|offset| {
-            self.layer
-                .update(&self.source, offset, None)
-                .unwrap_or_else(|e| {
-                    error = Some(e);
-                    Vec::new()
-                })
+        let view = self.arena.append_with(|at| match ready.take() {
+            Some(bytes) if at == offset => bytes,
+            // Another holder let go of the shown PDF meanwhile, or the update
+            // didn't fit: write it again for where it goes.
+            _ => layer.update(&self.source, at, None).unwrap_or_else(|e| {
+                error = Some(e);
+                Vec::new()
+            }),
         });
         if let Some(error) = error {
             return Err(error);
@@ -219,6 +219,7 @@ impl Document {
             None => Pdf::new(view),
         };
         self.pdf = Arc::new(pdf.map_err(|_| EditError::Damaged)?);
+        self.layer = layer;
         Ok(())
     }
 
