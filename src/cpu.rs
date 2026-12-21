@@ -11,7 +11,7 @@ use hayro::vello_cpu::{
     peniko::{self, ImageAlphaType, ImageQuality, ImageSampler},
 };
 use hayro_interpret::hayro_syntax::object::dict::keys::{
-    ANNOTS, AP, AS, EXT_G_STATE, F, N, PATTERN, RECT, RESOURCES, XOBJECT,
+    ANNOTS, AP, AS, EXT_G_STATE, F, GROUP, N, PATTERN, RECT, RESOURCES, XOBJECT,
 };
 use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Rect as PdfRect, Stream};
 use hayro_interpret::hayro_syntax::page::Page;
@@ -369,6 +369,29 @@ fn appearance_stream<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
     }
 }
 
+/// Conservative check for whether an annotation appearance stream may read the
+/// page backdrop (e.g. Multiply blend modes, transparency groups, XObjects,
+/// shadings, or patterns), including through inherited page resources.
+fn stream_may_read_backdrop(stream: &Stream<'_>) -> bool {
+    if stream.dict().get::<Dict<'_>>(GROUP).is_some() {
+        return true;
+    }
+    if let Some(res) = stream.dict().get::<Dict<'_>>(RESOURCES)
+        && (res.get::<Dict<'_>>(EXT_G_STATE).is_some()
+            || res.get::<Dict<'_>>(XOBJECT).is_some()
+            || res.get::<Dict<'_>>(PATTERN).is_some())
+    {
+        return true;
+    }
+    let Ok(decoded) = stream.decoded() else {
+        return true;
+    };
+    decoded
+        .windows(2)
+        .any(|w| matches!(w, b"gs" | b"Do" | b"sh"))
+        || decoded.windows(3).any(|w| matches!(w, b"scn" | b"SCN"))
+}
+
 /// Compute the pixel bounding box of all visible annotations with an appearance
 /// stream on `page`, and whether any of them may read the page backdrop
 /// (e.g. Multiply highlights, transparency groups, XObjects, or patterns).
@@ -405,12 +428,7 @@ fn annotation_dirty_bounds(
             Some(acc) => acc.union(clipped),
             None => clipped,
         });
-        if !needs_backdrop
-            && let Some(res) = stream.dict().get::<Dict<'_>>(RESOURCES)
-            && (res.get::<Dict<'_>>(EXT_G_STATE).is_some()
-                || res.get::<Dict<'_>>(XOBJECT).is_some()
-                || res.get::<Dict<'_>>(PATTERN).is_some())
-        {
+        if !needs_backdrop && stream_may_read_backdrop(&stream) {
             needs_backdrop = true;
         }
     }
@@ -771,5 +789,211 @@ mod tests {
     fn document_stays_send_and_sync() {
         fn assert_send_sync<T: Send + Sync>() {}
         assert_send_sync::<Document>();
+    }
+
+    fn build_test_pdf(objects: &[String]) -> Vec<u8> {
+        let mut pdf = "%PDF-1.7\n".to_string();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        pdf.push_str(&format!(
+            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            pdf.len()
+        ));
+        pdf.into_bytes()
+    }
+
+    fn render_direct(doc: &Document, page_index: usize, edge: u16, glyph_caching: bool) -> Vec<u8> {
+        let page = &doc.pdf.pages()[page_index];
+        let bounds = doc.page_size(page_index).to_rect();
+        let scale = f64::from(edge) / bounds.width().max(bounds.height());
+        let width = (bounds.width() * scale).round().max(1.) as u16;
+        let height = (bounds.height() * scale).round().max(1.) as u16;
+        let mut ctx = hayro::vello_cpu::RenderContext::new(width, height);
+        let transform = Affine::scale(scale) * page.initial_transform(true).to_kurbo();
+        hayro::render_into(
+            page,
+            &hayro::RenderCache::new(),
+            &Default::default(),
+            &hayro::RenderSettings {
+                hinting: false,
+                glyph_caching,
+                ..Default::default()
+            },
+            &mut ctx,
+            transform,
+        );
+        ctx.flush();
+        let mut out = vec![0u8; usize::from(width) * usize::from(height) * 4];
+        ctx.render_with(
+            PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut out)).unwrap(),
+            &mut hayro::vello_cpu::Resources::new(),
+            RasterizerSettings {
+                target_init: TargetInit::Clear(Color::WHITE),
+                ..Default::default()
+            },
+        );
+        out
+    }
+
+    #[test]
+    fn partial_snapshot_band_nonrectangular_clip_does_not_panic() {
+        // 100x101 page with a triangular clip reaching the bottom row (y=100 in
+        // screen space = y=0 in PDF space).
+        let content = "q 0 0 m 100 0 l 100 101 l h W n 0.8 0.1 0.2 rg 0 0 100 101 re f Q\n";
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 100 101] >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ]);
+        let doc = Document::new(bytes).unwrap();
+        let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 101).unwrap();
+        assert_eq!((snap.width, snap.height), (100, 101));
+        assert_eq!(snap.pixels.len(), 100 * 101 * 4);
+        // Bottom row (row 100) must contain the clipped red fill and match direct render.
+        let direct = render_direct(&doc, 0, 101, false);
+        let row100 = &snap.pixels[100 * 100 * 4..];
+        assert!(
+            row100
+                .as_chunks::<4>()
+                .0
+                .iter()
+                .any(|p| p[0] > 180 && p[1] < 80)
+        );
+        let max_diff = snap
+            .pixels
+            .iter()
+            .zip(&direct)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 2, "max channel diff was {max_diff}");
+    }
+
+    #[test]
+    fn snapshot_annotation_with_inherited_multiply_blends_with_page() {
+        // Page has a blue fill and defines /ExtGState /GM (Multiply) in page
+        // resources. The annotation appearance stream has NO /Resources of its
+        // own and inherits /GM from the page.
+        let page_content = "0.2 0.4 0.8 rg 0 0 200 200 re f\n";
+        let ap_content = "q /GM gs 1 1 0 rg 0 0 100 100 re f Q\n";
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 200] /Resources << /ExtGState << /GM << /BM /Multiply >> >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 4 0 R /Annots [5 0 R] >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{page_content}\nendstream",
+                page_content.len()
+            ),
+            "<< /Type /Annot /Subtype /Square /Rect [50 50 150 150] /AP << /N 6 0 R >> >>".into(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 100 100] /Length {} >>\nstream\n{ap_content}\nendstream",
+                ap_content.len()
+            ),
+        ]);
+        let doc = Document::new(bytes).unwrap();
+        let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 200).unwrap();
+        let direct = render_direct(&doc, 0, 200, false);
+        // Center pixel (100, 100): blue (0.2, 0.4, 0.8) multiplied by yellow (1, 1, 0)
+        // must be dark green ~(51, 102, 0), NOT opaque yellow (255, 255, 0).
+        let center = &snap.pixels[(100 * 200 + 100) * 4..][..4];
+        assert!(center[0] < 80 && center[1] > 80 && center[1] < 130 && center[2] < 10);
+        let max_diff = snap
+            .pixels
+            .iter()
+            .zip(&direct)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+    }
+
+    #[test]
+    fn unhinted_glyph_near_band_boundary_is_not_culled() {
+        // Snapshot uses 128px bands and sub_y_steps = 2 (rounds baseline to nearest
+        // 0.5 px, up to -0.25 px upward). Place a glyph 'H' across several fractional
+        // offsets right below y = 128 so one starts around y = 128.10 while its
+        // quantized baseline shifts up into row 127 (band 0).
+        let mut content = String::from("0 g BT /F 20 Tf\n");
+        for i in 0..10 {
+            let x = 10.0 + i as f64 * 18.0;
+            // In a 260pt tall page, PDF y = 260 - screen_y.
+            // Helvetica 'H' cap height is ~0.718 * 20 = 14.36pt.
+            // Screen top = baseline - 14.36. For top ≈ 128.10, baseline ≈ 142.46 -> PDF y ≈ 117.54.
+            let pdf_y = 117.20 + i as f64 * 0.08;
+            content.push_str(&format!("1 0 0 1 {x:.2} {pdf_y:.2} Tm (H) Tj\n"));
+        }
+        content.push_str("ET\n");
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 260] /Resources << /Font << /F 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ]);
+        let doc = Document::new(bytes).unwrap();
+        // Full 260px snapshot splits bands at y = 128.
+        let full = doc.snapshot(0, doc.page_size(0).to_rect(), 260).unwrap();
+        // Single-band cropped snapshot covering y = 64..192 has NO band split at y = 128.
+        let crop = doc
+            .snapshot(0, Rect::new(0.0, 64.0, 200.0, 192.0), 200)
+            .unwrap();
+        assert_eq!(crop.height, 128);
+        // Row 127 in `full` corresponds to row 63 in `crop` (64 + 63 = 127).
+        let full_row127 = &full.pixels[127 * 200 * 4..128 * 200 * 4];
+        let crop_row127 = &crop.pixels[63 * 200 * 4..64 * 200 * 4];
+        assert!(
+            full_row127.as_chunks::<4>().0.iter().any(|p| p[0] < 255),
+            "expected glyph coverage on row 127"
+        );
+        assert_eq!(full_row127, crop_row127);
+    }
+
+    #[test]
+    fn complex_snapshot_nested_form_stroked_text_matches_direct() {
+        // Page -> Form A (/FA Do) -> Form B (/FB Do) with fill-and-stroke text (2 Tr)
+        // at a fractional baseline.
+        let page_content = "q /FA Do Q\n";
+        let form_a = "q /FB Do Q\n";
+        let form_b = "0 g 1 0 0 RG 1.2 w BT /F 24 Tf 2 Tr 20 100.37 Td (Stroked!) Tj ET\n";
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 240 200] /Resources << /XObject << /FA 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 7 0 R >>".into(),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 240 200] /Resources << /XObject << /FB 5 0 R >> >> /Length {} >>\nstream\n{form_a}\nendstream",
+                form_a.len()
+            ),
+            format!(
+                "<< /Type /XObject /Subtype /Form /BBox [0 0 240 200] /Resources << /Font << /F 6 0 R >> >> /Length {} >>\nstream\n{form_b}\nendstream",
+                form_b.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{page_content}\nendstream",
+                page_content.len()
+            ),
+        ]);
+        let doc = Document::new(bytes).unwrap();
+        let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 360).unwrap();
+        let direct = render_direct(&doc, 0, 360, false);
+        let max_diff = snap
+            .pixels
+            .iter()
+            .zip(&direct)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff was {max_diff}");
     }
 }
