@@ -20,7 +20,13 @@ pub struct Builder<'a> {
     styles: HashMap<String, Arc<Style>>,
     ids: HashSet<Arc<str>>,
     counters: Vec<Counter>,
+    /// How many elements deep the node being built is.
+    depth: usize,
 }
+
+/// How deep elements nest in the tree built; the text of deeper ones joins
+/// the element at this depth, so laying out never recurses further.
+const MAX_DEPTH: usize = 64;
 
 /// A list's item numbering.
 struct Counter {
@@ -46,6 +52,7 @@ impl<'a> Builder<'a> {
             styles: HashMap::new(),
             ids: HashSet::new(),
             counters: vec![Counter { next: 1, step: 1 }],
+            depth: 0,
         }
     }
 
@@ -231,6 +238,35 @@ impl<'a> Builder<'a> {
     }
 
     fn element(&mut self, id: Id, parent: &Computed, out: &mut Vec<Node>) {
+        if self.depth >= MAX_DEPTH {
+            self.flat_text(id, out);
+            return;
+        }
+        self.depth += 1;
+        self.element_within_depth(id, parent, out);
+        self.depth -= 1;
+    }
+
+    /// The text under an element nested too deep, without its elements.
+    fn flat_text(&self, id: Id, out: &mut Vec<Node>) {
+        for node in self.dom.descendants(id) {
+            let Data::Text(t) = &self.dom.nodes[node].data else {
+                continue;
+            };
+            let shown = self.dom.nodes[node]
+                .parent
+                .and_then(|parent| self.dom.element(parent))
+                .is_none_or(|e| !DROPPED.contains(&e.local()));
+            if shown {
+                out.push(Node::Text(Text {
+                    text: t.text.clone(),
+                    source: t.start..t.end,
+                }));
+            }
+        }
+    }
+
+    fn element_within_depth(&mut self, id: Id, parent: &Computed, out: &mut Vec<Node>) {
         let e = self.dom.element(id).expect("an element");
         let local = e.local();
         if e.name.ns == ns!(svg) {

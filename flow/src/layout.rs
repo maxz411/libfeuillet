@@ -135,12 +135,22 @@ impl Context<'_> {
 
     /// An image's displayed size, by its style, shrunk to `available`
     /// points wide and the page's height.
-    fn image_size(&self, style: &Style, natural: (u32, u32), available: f64) -> (f64, f64) {
+    /// A picture's size in `available` points of width. A block picture's
+    /// box already has its `width` and `max-width` (`boxed`): an explicit
+    /// width fills the box.
+    fn image_size(
+        &self,
+        style: &Style,
+        natural: (u32, u32),
+        available: f64,
+        boxed: bool,
+    ) -> (f64, f64) {
         let natural_width = f64::from(natural.0) * self.scale;
         let natural_height = f64::from(natural.1) * self.scale;
         let ratio = natural_height / natural_width;
         let width = match style.width {
             Length::Auto => None,
+            _ if boxed => Some(available),
             length => Some(self.length(length, available)),
         };
         let height = match style.height {
@@ -153,7 +163,9 @@ impl Context<'_> {
             (None, Some(height)) => (height / ratio, height),
             (Some(width), Some(height)) => (width, height),
         };
-        if let Length::Px(_) | Length::Percent(_) = style.max_width {
+        if let Length::Px(_) | Length::Percent(_) = style.max_width
+            && !boxed
+        {
             let max = self.length(style.max_width, available);
             if width > max {
                 height *= max / width;
@@ -222,6 +234,8 @@ pub(crate) struct Builder {
     leading: Option<Margin>,
     /// The first line's baseline, for a table cell's baseline alignment.
     first_baseline: Option<f64>,
+    /// The link of the `<a>` the blocks being laid out are inside.
+    link: Option<Arc<Target>>,
 }
 
 struct OpenBox {
@@ -388,7 +402,7 @@ impl Builder {
         width: f64,
         style: &Arc<Style>,
     ) {
-        let mut paragraph = Paragraph::new(style.clone(), width);
+        let mut paragraph = Paragraph::new(style.clone(), width, self.link.clone());
         for node in nodes {
             self.node(cx, node, &mut paragraph, 0, x, width);
         }
@@ -429,7 +443,7 @@ impl Builder {
                     }
                     Body::Image(image) => match cx.image(&image.source) {
                         Some(raster) => {
-                            let (w, h) = cx.image_size(style, raster.size(), width);
+                            let (w, h) = cx.image_size(style, raster.size(), width, false);
                             paragraph.push_box(
                                 w,
                                 h,
@@ -454,16 +468,20 @@ impl Builder {
                         ),
                         None => {
                             let span = paragraph.open_source_span(span);
-                            paragraph.push_text(&math.tex, element.source..element.source, span)
+                            paragraph.push_text(&math.tex, element.source..element.source + 1, span)
                         }
                     },
                 }
             }
             Node::Element(element) => {
                 // A block inside a paragraph ends it; the paragraph resumes
-                // after the block with the same open spans.
+                // after the block with the same open spans, and the block
+                // is inside their link.
                 self.paragraph(cx, paragraph, x);
+                let link = paragraph.spans[span as usize].link.clone();
+                let outer = std::mem::replace(&mut self.link, link);
                 self.block(cx, element, x, width);
+                self.link = outer;
             }
         }
     }
@@ -541,6 +559,17 @@ impl Builder {
 
     /// Lays out a block-level element.
     pub fn block(&mut self, cx: &mut Context, element: &Element, x: f64, available: f64) {
+        let outer = element
+            .link
+            .clone()
+            .map(|link| self.link.replace(Arc::new(link)));
+        self.block_inside_link(cx, element, x, available);
+        if let Some(outer) = outer {
+            self.link = outer;
+        }
+    }
+
+    fn block_inside_link(&mut self, cx: &mut Context, element: &Element, x: f64, available: f64) {
         if let Display::Table { collapse } = element.display {
             self.table(cx, element, x, available, collapse);
             return;
@@ -573,7 +602,7 @@ impl Builder {
             Body::Image(image) => match cx.image(&image.source) {
                 Some(raster) => {
                     self.flush_margin();
-                    let (w, h) = cx.image_size(style, raster.size(), content_width);
+                    let (w, h) = cx.image_size(style, raster.size(), content_width, true);
                     let left = match style.text_align {
                         TextAlign::Center => (content_width - w) / 2.,
                         TextAlign::Right => content_width - w,
@@ -585,6 +614,8 @@ impl Builder {
                         Rect::new(content_x + left, self.y, content_x + left + w, self.y + h);
                     let slice = self.push_slice(rect.y0, rect.y1);
                     let mut item = image_item(raster, rect, &image.alt, slice);
+                    item.links
+                        .extend(self.link.iter().map(|link| (rect, (**link).clone())));
                     self.draw_markers(
                         cx,
                         &mut item,
@@ -601,7 +632,8 @@ impl Builder {
                     self.y = rect.y1;
                 }
                 None => {
-                    let mut paragraph = Paragraph::new(style.clone(), content_width);
+                    let mut paragraph =
+                        Paragraph::new(style.clone(), content_width, self.link.clone());
                     paragraph.push_text(&image.alt, element.source..element.source, 0);
                     self.paragraph(cx, &mut paragraph, content_x);
                 }
@@ -642,6 +674,8 @@ impl Builder {
                         image_area: 0.,
                     };
                     item.lines.retain(|line| !line.text.is_empty());
+                    item.links
+                        .extend(self.link.iter().map(|link| (rect, (**link).clone())));
                     self.draw_markers(cx, &mut item, rect.y0 + laid.height);
                     self.flow.items.push(item);
                     self.flow.anchors.push(Anchor {
@@ -654,9 +688,10 @@ impl Builder {
                     self.y = rect.y1;
                 }
                 None => {
-                    let mut paragraph = Paragraph::new(style.clone(), content_width);
+                    let mut paragraph =
+                        Paragraph::new(style.clone(), content_width, self.link.clone());
                     let span = paragraph.open_source_span(0);
-                    paragraph.push_text(&math.tex, element.source..element.source, span);
+                    paragraph.push_text(&math.tex, element.source..element.source + 1, span);
                     self.paragraph(cx, &mut paragraph, content_x);
                 }
             },
@@ -692,7 +727,7 @@ impl Builder {
         let space = (open.width - inset_left - inset_right).max(1.);
 
         // Collapsed borders: each grid edge drawn once, the wider winning.
-        let edges = collapse.then(|| grid.collapsed_edges(cx, style));
+        let edges = collapse.then(|| Edges::new(&grid, cx, style));
 
         // Column widths from the cells' minimum and maximum content widths.
         let mut min = vec![0f64; grid.columns];
@@ -784,6 +819,7 @@ impl Builder {
             let width = column_x[cell.column + cell.columns] - column_x[cell.column];
             let content_width = (width - insets[1] - insets[3]).max(1.);
             let mut builder = Builder::new();
+            builder.link = self.link.clone();
             if let Body::Children(nodes) = &cell.element.body {
                 builder.children(cx, nodes, 0., content_width, &cell.element.style);
             }
@@ -892,7 +928,7 @@ impl Builder {
                 CellAlign::Baseline => baselines[cell.row].map_or(0., |row| row - baseline),
             };
             let borders = match &edges {
-                Some(edges) => edges.cell_borders(cell, &grid),
+                Some(edges) => edges.cell_borders(cell),
                 None => [0, 1, 2, 3].map(|side| {
                     let border = cell_style.border[side];
                     (cx.px(border.width), color(border.color))
@@ -923,12 +959,15 @@ impl Builder {
                     y: y0,
                 });
             }
-            self.flow.absorb(
-                flow,
-                x0 + insets[3],
-                y0 + insets[0] + shift,
-                row_slices[cell.row],
-            );
+            // A cell spanning rows puts each line in the row it is in, so
+            // a page break between the rows splits it.
+            let rows = cell.row..last_row.max(cell.row + 1);
+            let slice_of = |y: f64| {
+                let row = rows.start + row_y[rows.clone()].partition_point(|&top| top <= y + 0.01);
+                row_slices[row.saturating_sub(1).max(rows.start)]
+            };
+            self.flow
+                .absorb(flow, x0 + insets[3], y0 + insets[0] + shift, slice_of);
         }
         self.y = row_y[grid.rows.len()];
         if let Some(index) = open.decoration {
@@ -961,8 +1000,9 @@ impl Builder {
     pub fn chunk(cx: &mut Context, nodes: &[Node], spine: &Spine) -> Chunk {
         let mut builder = Builder::new();
         builder.children(cx, nodes, spine.x, spine.width, &spine.style);
-        builder.settle();
+        builder.flow.items.sort_by_key(|item| item.slice);
         Chunk {
+            pending: std::mem::take(&mut builder.fragments),
             leading: builder.leading,
             trailing: builder.margin,
             gap: builder.gap,
@@ -1040,6 +1080,8 @@ pub(crate) struct Chunk {
     trailing: Margin,
     gap: Gap,
     y: f64,
+    /// Ids after its last content, which mark the next chunk's start.
+    pending: Vec<(Arc<str>, f64)>,
 }
 
 /// Stacks stretches laid out separately, collapsing the margins between
@@ -1049,12 +1091,15 @@ pub(crate) fn join(chunks: Vec<Chunk>, spine: &Spine) -> Flow {
     let mut y = 0.;
     let mut trailing = spine.margin;
     let mut gap = Gap::Auto;
-    let mut first = true;
+    // Ids waiting for content, as when laying out in one go: they mark
+    // the next content's first slice.
+    let mut pending = spine.fragments.clone();
     for chunk in chunks {
         let Some(leading) = chunk.leading else {
             trailing.positive = trailing.positive.max(chunk.trailing.positive);
             trailing.negative = trailing.negative.min(chunk.trailing.negative);
             gap = gap.max(chunk.gap);
+            pending.extend(chunk.pending);
             continue;
         };
         let offset = {
@@ -1064,21 +1109,24 @@ pub(crate) fn join(chunks: Vec<Chunk>, spine: &Spine) -> Flow {
             };
             y + collapsed.total() - leading.total()
         };
-        if first {
-            for (id, x) in &spine.fragments {
-                flow.fragments.push(Fragment {
-                    id: id.clone(),
-                    slice: 0,
-                    x: *x,
-                    y: offset + leading.total(),
-                });
-            }
+        let slice = flow.slices.len();
+        for (id, x) in pending.drain(..) {
+            flow.fragments.push(Fragment {
+                id,
+                slice,
+                x,
+                y: offset + leading.total(),
+            });
         }
-        first = false;
         flow.append(chunk.flow, offset, gap);
         y = offset + chunk.y;
         trailing = chunk.trailing;
         gap = chunk.gap;
+        pending = chunk.pending;
+    }
+    let slice = flow.slices.len().saturating_sub(1);
+    for (id, x) in pending {
+        flow.fragments.push(Fragment { id, slice, x, y });
     }
     flow
 }
@@ -1213,7 +1261,7 @@ fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &m
             }
         }
         Marker::Text(text) => {
-            let mut paragraph = Paragraph::new(pending.style.clone(), f64::MAX);
+            let mut paragraph = Paragraph::new(pending.style.clone(), f64::MAX, None);
             let style = Style {
                 white_space: WhiteSpace::Pre,
                 text_indent: Length::Px(0.),
@@ -1282,7 +1330,7 @@ struct Paragraph {
 }
 
 impl Paragraph {
-    fn new(style: Arc<Style>, width: f64) -> Self {
+    fn new(style: Arc<Style>, width: f64, link: Option<Arc<Target>>) -> Self {
         // A block's `vertical-align` places it in a table row, not its text.
         let root = if style.vertical_align == VerticalAlign::Baseline {
             style.clone()
@@ -1295,7 +1343,7 @@ impl Paragraph {
         Self {
             spans: vec![Span {
                 style: root,
-                link: None,
+                link,
                 backgrounds: Vec::new(),
             }],
             style,
@@ -1965,8 +2013,9 @@ struct Grid<'a> {
     rows: Vec<&'a Element>,
     cells: Vec<GridCell<'a>>,
     columns: usize,
-    /// The cell covering each slot, row by row.
-    owners: Vec<Vec<Option<usize>>>,
+    /// The cell covering each slot, row by row, each row only as long as
+    /// its last covered slot.
+    owners: Vec<Vec<Option<u32>>>,
 }
 
 struct GridCell<'a> {
@@ -1976,6 +2025,12 @@ struct GridCell<'a> {
     rows: usize,
     columns: usize,
 }
+
+/// The most columns a table has, as HTML caps `colspan`; cells past it
+/// are left out.
+const MAX_COLUMNS: usize = 1000;
+/// The most slots `rowspan`s may cover in all; past it, cells span one row.
+const MAX_SLOTS: usize = 1 << 21;
 
 impl<'a> Grid<'a> {
     fn new(children: &'a [Node]) -> Self {
@@ -1988,8 +2043,9 @@ impl<'a> Grid<'a> {
                 _ => None,
             })
             .collect();
-        let mut owners: Vec<Vec<Option<usize>>> = vec![Vec::new(); rows.len()];
+        let mut owners: Vec<Vec<Option<u32>>> = vec![Vec::new(); rows.len()];
         let mut cells = Vec::new();
+        let mut slots = 0;
         for (row_index, row) in rows.iter().enumerate() {
             let Body::Children(children) = &row.body else {
                 continue;
@@ -2008,8 +2064,18 @@ impl<'a> Grid<'a> {
                 while owners[row_index].get(column).is_some_and(Option::is_some) {
                     column += 1;
                 }
-                let spanned_rows = spanned_rows.min(rows.len() - row_index);
-                let index = cells.len();
+                if column >= MAX_COLUMNS {
+                    break;
+                }
+                let columns = columns.min(MAX_COLUMNS - column);
+                let mut spanned_rows = spanned_rows.min(rows.len() - row_index);
+                if spanned_rows > 1 {
+                    slots += spanned_rows * (column + columns);
+                    if slots > MAX_SLOTS {
+                        spanned_rows = 1;
+                    }
+                }
+                let index = cells.len() as u32;
                 for slot_row in owners.iter_mut().skip(row_index).take(spanned_rows) {
                     if slot_row.len() < column + columns {
                         slot_row.resize(column + columns, None);
@@ -2029,9 +2095,6 @@ impl<'a> Grid<'a> {
             }
         }
         let columns = owners.iter().map(Vec::len).max().unwrap_or(0);
-        for row in &mut owners {
-            row.resize(columns, None);
-        }
         Self {
             rows,
             cells,
@@ -2040,119 +2103,124 @@ impl<'a> Grid<'a> {
         }
     }
 
-    fn collapsed_edges(&self, cx: &Context, table: &Style) -> Edges {
-        let border = |style: &Style, side: usize| {
-            let border = style.border[side];
-            (cx.px(border.width), color(border.color))
-        };
-        let wider = |a: (f64, Color), b: (f64, Color)| if b.0 > a.0 { b } else { a };
-        let rows = self.rows.len();
-        // Horizontal edges: above each row (and below the last), per column.
-        let mut horizontal = vec![vec![(0., Color::TRANSPARENT); self.columns]; rows + 1];
-        let mut vertical = vec![vec![(0., Color::TRANSPARENT); self.columns + 1]; rows];
-        for row in 0..=rows {
-            for column in 0..self.columns {
-                let above = (row > 0)
-                    .then(|| self.owners[row - 1][column])
-                    .flatten()
-                    .map(|cell| border(&self.cells[cell].element.style, 2));
-                let below = (row < rows)
-                    .then(|| self.owners[row][column])
-                    .flatten()
-                    .map(|cell| border(&self.cells[cell].element.style, 0));
-                let same = row > 0
-                    && row < rows
-                    && self.owners[row - 1][column].is_some()
-                    && self.owners[row - 1][column] == self.owners[row][column];
-                horizontal[row][column] = if same {
-                    (0., Color::TRANSPARENT)
-                } else {
-                    let outer = (row == 0)
-                        .then(|| border(table, 0))
-                        .or_else(|| (row == rows).then(|| border(table, 2)));
-                    [above, below, outer]
-                        .into_iter()
-                        .flatten()
-                        .reduce(wider)
-                        .unwrap_or((0., Color::TRANSPARENT))
-                };
-            }
-        }
-        for row in 0..rows {
-            for column in 0..=self.columns {
-                let left = (column > 0)
-                    .then(|| self.owners[row][column - 1])
-                    .flatten()
-                    .map(|cell| border(&self.cells[cell].element.style, 1));
-                let right = (column < self.columns)
-                    .then(|| self.owners[row][column])
-                    .flatten()
-                    .map(|cell| border(&self.cells[cell].element.style, 3));
-                let same = column > 0
-                    && column < self.columns
-                    && self.owners[row][column - 1].is_some()
-                    && self.owners[row][column - 1] == self.owners[row][column];
-                vertical[row][column] = if same {
-                    (0., Color::TRANSPARENT)
-                } else {
-                    let outer = (column == 0)
-                        .then(|| border(table, 3))
-                        .or_else(|| (column == self.columns).then(|| border(table, 1)));
-                    [left, right, outer]
-                        .into_iter()
-                        .flatten()
-                        .reduce(wider)
-                        .unwrap_or((0., Color::TRANSPARENT))
-                };
-            }
-        }
-        Edges {
-            horizontal,
-            vertical,
-        }
+    /// The cell covering a slot, if any.
+    fn owner(&self, row: usize, column: usize) -> Option<usize> {
+        self.owners
+            .get(row)?
+            .get(column)
+            .copied()
+            .flatten()
+            .map(|cell| cell as usize)
     }
 }
 
-struct Edges {
-    horizontal: Vec<Vec<(f64, Color)>>,
-    vertical: Vec<Vec<(f64, Color)>>,
+/// Collapsed borders: each grid edge drawn once, the wider winning, worked
+/// out for the edges a cell asks about.
+struct Edges<'g, 'a> {
+    grid: &'g Grid<'a>,
+    /// The table's own borders, top, right, bottom, left.
+    table: [(f64, Color); 4],
+    scale: f64,
 }
 
-impl Edges {
-    /// The borders a cell draws: its top and left edges always, its right
-    /// and bottom ones at the table's edge, so each edge is drawn once.
-    fn cell_borders(&self, cell: &GridCell, grid: &Grid) -> [(f64, Color); 4] {
-        let none = (0., Color::TRANSPARENT);
+impl<'g, 'a> Edges<'g, 'a> {
+    fn new(grid: &'g Grid<'a>, cx: &Context, table: &Style) -> Self {
+        Self {
+            grid,
+            table: [0, 1, 2, 3].map(|side| {
+                let border = table.border[side];
+                (cx.px(border.width), color(border.color))
+            }),
+            scale: cx.scale,
+        }
+    }
+
+    fn border(&self, cell: usize, side: usize) -> (f64, Color) {
+        let border = self.grid.cells[cell].element.style.border[side];
+        (f64::from(border.width) * self.scale, color(border.color))
+    }
+
+    fn wider(a: (f64, Color), b: (f64, Color)) -> (f64, Color) {
+        if b.0 > a.0 { b } else { a }
+    }
+
+    /// The edge above `row` (below the last row at `rows`) at `column`.
+    fn horizontal(&self, row: usize, column: usize) -> (f64, Color) {
+        let rows = self.grid.rows.len();
+        let up = (row > 0)
+            .then(|| self.grid.owner(row - 1, column))
+            .flatten();
+        let down = (row < rows).then(|| self.grid.owner(row, column)).flatten();
+        if up.is_some() && up == down {
+            return (0., Color::TRANSPARENT);
+        }
+        let outer = (row == 0)
+            .then_some(self.table[0])
+            .or_else(|| (row == rows).then_some(self.table[2]));
+        [
+            up.map(|cell| self.border(cell, 2)),
+            down.map(|cell| self.border(cell, 0)),
+            outer,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(Self::wider)
+        .unwrap_or((0., Color::TRANSPARENT))
+    }
+
+    /// The edge left of `column` (right of the last at `columns`) in `row`.
+    fn vertical(&self, row: usize, column: usize) -> (f64, Color) {
+        let columns = self.grid.columns;
+        let left = (column > 0)
+            .then(|| self.grid.owner(row, column - 1))
+            .flatten();
+        let right = (column < columns)
+            .then(|| self.grid.owner(row, column))
+            .flatten();
+        if left.is_some() && left == right {
+            return (0., Color::TRANSPARENT);
+        }
+        let outer = (column == 0)
+            .then_some(self.table[3])
+            .or_else(|| (column == columns).then_some(self.table[1]));
+        [
+            left.map(|cell| self.border(cell, 1)),
+            right.map(|cell| self.border(cell, 3)),
+            outer,
+        ]
+        .into_iter()
+        .flatten()
+        .reduce(Self::wider)
+        .unwrap_or((0., Color::TRANSPARENT))
+    }
+
+    /// The widest of a cell's edges on each side, top, right, bottom, left.
+    fn around(&self, cell: &GridCell) -> [(f64, Color); 4] {
         let last_row = cell.row + cell.rows;
         let last_column = cell.column + cell.columns;
         let widest = |edges: &mut dyn Iterator<Item = (f64, Color)>| {
-            edges.fold(none, |a, b| if b.0 > a.0 { b } else { a })
+            edges.fold((0., Color::TRANSPARENT), Self::wider)
         };
-        let top = widest(
-            &mut self.horizontal[cell.row][cell.column..last_column]
-                .iter()
-                .copied(),
-        );
-        let left = widest(
-            &mut self.vertical[cell.row..last_row]
-                .iter()
-                .map(|row| row[cell.column]),
-        );
-        let bottom = if last_row == grid.rows.len() {
-            widest(
-                &mut self.horizontal[last_row][cell.column..last_column]
-                    .iter()
-                    .copied(),
-            )
+        [
+            widest(&mut (cell.column..last_column).map(|c| self.horizontal(cell.row, c))),
+            widest(&mut (cell.row..last_row).map(|r| self.vertical(r, last_column))),
+            widest(&mut (cell.column..last_column).map(|c| self.horizontal(last_row, c))),
+            widest(&mut (cell.row..last_row).map(|r| self.vertical(r, cell.column))),
+        ]
+    }
+
+    /// The borders a cell draws: its top and left edges always, its right
+    /// and bottom ones at the table's edge, so each edge is drawn once.
+    fn cell_borders(&self, cell: &GridCell) -> [(f64, Color); 4] {
+        let none = (0., Color::TRANSPARENT);
+        let [top, right, bottom, left] = self.around(cell);
+        let bottom = if cell.row + cell.rows == self.grid.rows.len() {
+            bottom
         } else {
             none
         };
-        let right = if last_column == grid.columns {
-            widest(
-                &mut self.vertical[cell.row..last_row]
-                    .iter()
-                    .map(|row| row[last_column]),
-            )
+        let right = if cell.column + cell.columns == self.grid.columns {
+            right
         } else {
             none
         };
@@ -2161,28 +2229,10 @@ impl Edges {
 
     /// Half of each edge around a cell: the part inside it.
     fn half(&self, cell: &GridCell) -> [f64; 4] {
-        let last_row = cell.row + cell.rows;
-        let last_column = cell.column + cell.columns;
-        let max = |edges: &mut dyn Iterator<Item = f64>| edges.fold(0f64, f64::max);
-        [
-            max(&mut self.horizontal[cell.row][cell.column..last_column]
-                .iter()
-                .map(|e| e.0)),
-            max(&mut self.vertical[cell.row..last_row]
-                .iter()
-                .map(|row| row[last_column].0)),
-            max(&mut self.horizontal[last_row][cell.column..last_column]
-                .iter()
-                .map(|e| e.0)),
-            max(&mut self.vertical[cell.row..last_row]
-                .iter()
-                .map(|row| row[cell.column].0)),
-        ]
-        .map(|width| width / 2.)
+        self.around(cell).map(|(width, _)| width / 2.)
     }
 }
 
-/// The space between a cell's edge and its content: borders and padding.
 fn cell_insets(cx: &Context, cell: &GridCell, edges: Option<&Edges>, space: f64) -> [f64; 4] {
     let style = &cell.element.style;
     let borders = match edges {
@@ -2203,7 +2253,7 @@ fn intrinsic_cell(cx: &mut Context, element: &Element, space: f64) -> (f64, f64)
 /// The minimum and maximum content widths of a block's children.
 fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -> (f64, f64) {
     let mut result = (0f64, 0f64);
-    let mut paragraph = Paragraph::new(style.clone(), f64::MAX);
+    let mut paragraph = Paragraph::new(style.clone(), f64::MAX, None);
     let mut blocks = Vec::new();
     for node in nodes {
         gather_inline(cx, node, &mut paragraph, 0, &mut blocks);
@@ -2225,7 +2275,7 @@ fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -
         let (low, high) = match (&element.body, &element.display) {
             (Body::Image(image), _) => match cx.image(&image.source) {
                 Some(raster) => {
-                    let (w, _) = cx.image_size(child, raster.size(), f64::MAX);
+                    let (w, _) = cx.image_size(child, raster.size(), f64::MAX, false);
                     let low = if matches!(child.width, Length::Percent(_)) {
                         0.
                     } else {
@@ -2255,7 +2305,7 @@ fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -
                 (laid.width, laid.width)
             }
             (Body::Math(math), _) => {
-                let mut paragraph = Paragraph::new(child.clone(), f64::MAX);
+                let mut paragraph = Paragraph::new(child.clone(), f64::MAX, None);
                 let span = paragraph.open_source_span(0);
                 paragraph.push_text(&math.tex, 0..0, span);
                 paragraph.build(cx).map_or((0., 0.), |layout| {
@@ -2298,7 +2348,7 @@ fn gather_inline<'a>(
                 }
                 Body::Image(image) => match cx.image(&image.source) {
                     Some(raster) => {
-                        let (w, h) = cx.image_size(&element.style, raster.size(), f64::MAX);
+                        let (w, h) = cx.image_size(&element.style, raster.size(), f64::MAX, false);
                         paragraph.push_box(
                             w,
                             h,

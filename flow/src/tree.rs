@@ -35,7 +35,10 @@
 use std::ops::Range;
 use std::sync::Arc;
 
-/// One section: a Markdown file, or one EPUB spine item.
+/// One section: a Markdown file, or one EPUB spine item. Laying out
+/// recurses through the tree, so a front end keeps it shallow (EPUB and
+/// Markdown nest elements at most 64 deep, joining deeper content to the
+/// element at that depth).
 #[derive(Clone, Debug, Default)]
 pub struct Section {
     /// The section's block-level content, as the children of an anonymous

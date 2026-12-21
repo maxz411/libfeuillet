@@ -787,11 +787,17 @@ fn a_long_section_laid_out_in_stretches_matches_one_laid_out_whole() {
             node
         })
         .collect();
-    // A block with a background holding everything is laid out in one go;
-    // plain wrappers are seen through and their content split.
-    let painted = style(|s| s.background = Some([250, 250, 250, 255]));
+    // A block with a border (too thin to see) holding everything is laid
+    // out in one go; plain wrappers are seen through and their content
+    // split. (A background wouldn't do: the page's canvas takes it.)
+    let bordered = style(|s| {
+        s.border[0] = feuillet_flow::tree::Border {
+            width: 0.01,
+            color: [0, 0, 0, 0],
+        }
+    });
     let whole = lay_out(
-        book(vec![vec![element(Display::Block, painted, nodes.clone())]]),
+        book(vec![vec![element(Display::Block, bordered, nodes.clone())]]),
         &options(),
     );
     let split = lay_out(book(vec![vec![block(vec![block(nodes)])]]), &options());

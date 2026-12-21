@@ -352,7 +352,7 @@ fn fallback(cx: &mut Context, c: char) -> Option<Found> {
         white_space: WhiteSpace::Pre,
         ..Style::default()
     };
-    let mut paragraph = Paragraph::new(Arc::new(style), f64::MAX);
+    let mut paragraph = Paragraph::new(Arc::new(style), f64::MAX, None);
     paragraph.push_text(c.encode_utf8(&mut [0; 4]), 0..0, 0);
     let layout = paragraph.build(cx)?;
     let line = layout.lines().next()?;

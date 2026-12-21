@@ -20,7 +20,7 @@ simplecss = "0.2.2"
 wuff = "0.2.10"
 sha1 = "0.10.7"
 # Protection is checked on the archive before rbook reads the package, and
-# images' headers are read from it without inflating whole entries.
+# entries are read from it (images' headers without inflating all of them).
 zip = { version = "9.5.1", default-features = false, features = ["deflate-flate2-zlib-rs"] }
 # META-INF/encryption.xml.
 quick-xml = "0.42"

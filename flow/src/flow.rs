@@ -100,14 +100,18 @@ pub(crate) struct PageRange {
 const EPSILON: f64 = 0.01;
 
 impl Flow {
-    /// Moves another flow's content into this one at an offset, all of it in
-    /// the slice `slice`.
-    pub fn absorb(&mut self, other: Flow, dx: f64, dy: f64, slice: usize) {
+    /// Moves another flow's content into this one at an offset, each piece
+    /// in the slice `slice_of` gives for its top once moved; a slice grows
+    /// to hold its items, so a page that shows a line shows all of it.
+    pub fn absorb(&mut self, other: Flow, dx: f64, dy: f64, slice_of: impl Fn(f64) -> usize) {
         let shift = Affine::translate((dx, dy));
         for mut item in other.items {
-            item.slice = slice;
             item.top += dy;
             item.bottom += dy;
+            item.slice = slice_of(item.top);
+            if let Some(slice) = self.slices.get_mut(item.slice) {
+                slice.bottom = slice.bottom.max(item.bottom);
+            }
             for op in &mut item.ops {
                 translate(op, shift);
             }
@@ -126,15 +130,15 @@ impl Flow {
             self.decorations.push(decoration);
         }
         for mut anchor in other.anchors {
-            anchor.slice = slice;
             anchor.x += dx;
             anchor.y += dy;
+            anchor.slice = slice_of(anchor.y);
             self.anchors.push(anchor);
         }
         for mut fragment in other.fragments {
-            fragment.slice = slice;
             fragment.x += dx;
             fragment.y += dy;
+            fragment.slice = slice_of(fragment.y);
             self.fragments.push(fragment);
         }
     }
@@ -201,7 +205,20 @@ impl Flow {
         // The section's first page keeps the top margin of its content.
         let mut start = slices[0].top.min(0.);
         let mut first = 0;
+        // The lowest bottom of a run of slices: a negative margin can pull a
+        // later slice above an earlier one.
+        let bottom = |run: Range<usize>| {
+            slices[run]
+                .iter()
+                .map(|slice| slice.bottom)
+                .fold(f64::NEG_INFINITY, f64::max)
+        };
         while first < slices.len() {
+            // Space before a slice that would leave a whole page empty (a huge
+            // margin) is skipped, not paged through.
+            if slices[first].top > start + height {
+                start = slices[first].top;
+            }
             let limit = start + height + EPSILON;
             let cut_before = start > slices[first].top + EPSILON;
             let mut end = first;
@@ -214,7 +231,7 @@ impl Flow {
             if end == slices.len() {
                 pages.push(PageRange {
                     start,
-                    end: slices[end - 1].bottom,
+                    end: bottom(first..end),
                     slices: first..end,
                     clip: cut_before,
                 });
@@ -231,11 +248,17 @@ impl Flow {
                     clip: true,
                 });
                 start += height;
+                // The rest of the slice starts at its next drawn item; empty
+                // space before it is skipped.
                 let rest = self
                     .items_in(&(first..first + 1))
                     .iter()
-                    .any(|item| item.bottom > start + EPSILON && item.top < item.bottom);
-                if !rest {
+                    .filter(|item| item.bottom > start + EPSILON && item.top < item.bottom)
+                    .map(|item| item.top)
+                    .reduce(f64::min);
+                if let Some(top) = rest {
+                    start = start.max(top);
+                } else {
                     first += 1;
                     match slices.get(first) {
                         Some(slice) => start = slice.top,
@@ -259,7 +282,7 @@ impl Flow {
             };
             pages.push(PageRange {
                 start,
-                end: slices[next - 1].bottom,
+                end: bottom(first..next),
                 slices: first..next,
                 clip: cut_before,
             });

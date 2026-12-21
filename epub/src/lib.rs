@@ -65,9 +65,7 @@ use fonts::Obfuscation;
 
 /// An opened book. Keeps the archive's bytes and reads from them on demand.
 pub struct Epub {
-    archive: rbook::Epub,
-    /// The same archive, for reading the start of an entry without
-    /// inflating all of it.
+    /// The archive, read by entry names decoded once from their hrefs.
     zip: zip::ZipArchive<Cursor<ArcBytes>>,
     title: Option<String>,
     book: Book,
@@ -141,7 +139,7 @@ impl Epub {
                     .map_err(|_| error)
             })
             .map_err(|e| OpenError::Damaged(e.to_string()))?;
-        let read = |path: &str| archive.read_resource_bytes(format!("/{path}")).ok();
+        let read = |path: &str| read_entry(&zip, path, usize::MAX);
 
         let metadata = archive.metadata();
         let title = metadata.title().map(|t| t.value().trim().to_string());
@@ -184,7 +182,7 @@ impl Epub {
                 continue;
             }
             let path = path::archive_path(item.href().as_str());
-            if !archive.contains_resource(format!("/{path}").as_str()) {
+            if zip.index_for_name(&path).is_none() {
                 continue;
             }
             let properties = entry.properties();
@@ -242,7 +240,6 @@ impl Epub {
             .unwrap_or_default();
 
         Ok(Self {
-            archive,
             zip,
             title: title.filter(|t| !t.is_empty()),
             book,
@@ -257,20 +254,7 @@ impl Epub {
     }
 
     fn read(&self, path: &str) -> Option<Vec<u8>> {
-        self.archive.read_resource_bytes(format!("/{path}")).ok()
-    }
-
-    /// The first `len` bytes of an entry (all of it if shorter), inflating
-    /// no more than that.
-    fn read_prefix(&self, path: &str, len: usize) -> Option<Vec<u8>> {
-        let mut zip = self.zip.clone();
-        let Ok(entry) = zip.by_name(path) else {
-            // Names the archive spells differently: read it as rbook does.
-            return self.read(path);
-        };
-        let mut out = Vec::with_capacity(len.min(entry.size() as usize));
-        std::io::Read::read_to_end(&mut std::io::Read::take(entry, len as u64), &mut out).ok()?;
-        Some(out)
+        read_entry(&self.zip, path, usize::MAX)
     }
 
     /// The stylesheets that apply to a document, in cascade order with
@@ -545,7 +529,7 @@ impl Content for Epub {
         if source.starts_with("data:") {
             return self.resource(source);
         }
-        self.read_prefix(source, len).map(Into::into)
+        read_entry(&self.zip, source, len).map(Into::into)
     }
 
     fn fonts(&self) -> Vec<FontFace> {
@@ -557,7 +541,19 @@ impl Content for Epub {
     }
 }
 
-/// Lets rbook read the shared bytes without copying them.
+/// The first `len` bytes of the entry at `path` (all of it if shorter),
+/// inflating no more than that. `path` is decoded, as the archive names
+/// its entries. Each call reads through its own copy of the archive, so
+/// threads don't wait on each other.
+fn read_entry(zip: &zip::ZipArchive<Cursor<ArcBytes>>, path: &str, len: usize) -> Option<Vec<u8>> {
+    let mut zip = zip.clone();
+    let entry = zip.by_name(path).ok()?;
+    let mut out = Vec::with_capacity(len.min(entry.size().min(64 << 20) as usize));
+    std::io::Read::read_to_end(&mut std::io::Read::take(entry, len as u64), &mut out).ok()?;
+    Some(out)
+}
+
+/// Lets rbook and the zip reader share the book's bytes without copying.
 #[derive(Clone)]
 struct ArcBytes(Arc<[u8]>);
 

@@ -951,3 +951,65 @@ fn local_books() {
     }
     eprintln!("opened {opened}, failed {failed}, {exact} of {runs} text runs match their bytes");
 }
+
+#[test]
+fn unusual_stylesheets_and_nesting_are_bounded() {
+    // A stylesheet cut off after non-ASCII text, and @media nested deep.
+    let cut = "p { color: red } p::before { content: \"\u{e9}\u{e9}\"";
+    let nested = "@media screen {".repeat(10_000) + "p { color: blue }";
+    for css in [cut, &nested, "@font-face { src: url(\u{e9}"] {
+        let book = chapter(css, "<p>Text</p>");
+        assert_eq!(text(&book.section(0).nodes), "Text");
+    }
+    // Deep nesting keeps its text in a shallow tree. (html5ever's scope
+    // checks make parsing it quadratic, so this stays modest.)
+    let body = "<div>".repeat(4_000) + "deep words" + &"</div>".repeat(4_000);
+    let book = chapter("", &body);
+    let section = book.section(0);
+    fn depth(nodes: &[Node]) -> usize {
+        nodes
+            .iter()
+            .map(|node| match node {
+                Node::Element(e) => 1 + depth(children(e)),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    assert!(depth(&section.nodes) <= 65, "{}", depth(&section.nodes));
+    assert!(text(&section.nodes).contains("deep words"));
+}
+
+#[test]
+fn an_entry_name_with_a_percent_sign_is_read_by_one_decoded_name() {
+    // The href `plate%2520a.png` names the entry `plate%20a.png`.
+    let opf = opf(
+        "",
+        r#"<item id="c1" href="c%2520one.xhtml" media-type="application/xhtml+xml"/>
+           <item id="img" href="plate%2520a.png" media-type="image/png"/>"#,
+        r#"<itemref idref="c1"/>"#,
+    );
+    let c1 = xhtml(
+        "",
+        r#"<p>Plate</p><img src="plate%2520a.png" alt="A plate"/>"#,
+    );
+    let book = Epub::open(zip(&[
+        ("META-INF/container.xml", CONTAINER.as_bytes()),
+        ("OEBPS/content.opf", opf.as_bytes()),
+        ("OEBPS/c%20one.xhtml", c1.as_bytes()),
+        ("OEBPS/plate%20a.png", PNG),
+    ]))
+    .unwrap();
+    assert_eq!(book.section_count(), 1);
+    let section = book.section(0);
+    let source = elements(&section.nodes)
+        .into_iter()
+        .find_map(|e| match &e.body {
+            Body::Image(i) => Some(i.source.clone()),
+            _ => None,
+        })
+        .expect("the picture");
+    assert_eq!(&*source, "OEBPS/plate%20a.png");
+    assert_eq!(book.resource(&source).as_deref(), Some(PNG));
+    assert_eq!(book.resource_prefix(&source, 8).as_deref(), Some(&PNG[..8]));
+}

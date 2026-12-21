@@ -76,7 +76,13 @@ struct Frame {
     link: Option<Target>,
     source: u32,
     children: Vec<Node>,
+    /// Opened past [`MAX_DEPTH`]: its children join its parent's.
+    flat: bool,
 }
+
+/// How deep elements nest in the tree built, so laying out never recurses
+/// further; content nested deeper joins the element at this depth.
+const MAX_DEPTH: usize = 64;
 
 impl Frame {
     fn new(kind: Kind, display: Display, style: Arc<Style>, source: u32) -> Self {
@@ -88,6 +94,7 @@ impl Frame {
             link: None,
             source,
             children: Vec::new(),
+            flat: false,
         }
     }
 }
@@ -163,7 +170,10 @@ impl<'a> Builder<'a> {
     }
 
     fn push(&mut self, kind: Kind, display: Display, style: Arc<Style>, source: u32) {
-        self.stack.push(Frame::new(kind, display, style, source));
+        let mut frame = Frame::new(kind, display, style, source);
+        // Frames above a flat one are flat too, so this counts the others.
+        frame.flat = self.stack.len() >= MAX_DEPTH;
+        self.stack.push(frame);
     }
 
     fn push_node(&mut self, node: Node) {
@@ -497,6 +507,10 @@ impl<'a> Builder<'a> {
             }
             Kind::Html { header: true, .. } => frame.display = Display::TableRow { header: true },
             _ => {}
+        }
+        if frame.flat {
+            self.top().children.extend(frame.children);
+            return;
         }
         let element = Element {
             display: frame.display,
@@ -968,11 +982,13 @@ fn target(destination: &str) -> Target {
 /// absolute path or a drive, which isn't fetched.
 fn local_path(destination: &str) -> Option<String> {
     let end = destination.find(['?', '#']).unwrap_or(destination.len());
-    let path = &destination[..end];
+    // Checked once decoded: `%2F` is a slash to the host.
+    let path = html::percent_decode(&destination[..end]);
     if path.is_empty() || path.starts_with(['/', '\\']) {
         return None;
     }
     if let Some(colon) = path.find(':') {
+        // A scheme, or a drive letter.
         let scheme = &path[..colon];
         let is_scheme = scheme
             .chars()
@@ -985,7 +1001,7 @@ fn local_path(destination: &str) -> Option<String> {
             return None;
         }
     }
-    Some(html::percent_decode(path))
+    Some(path)
 }
 
 /// An HTML `width` or `height`: pixels, or a percentage.

@@ -22,6 +22,13 @@ pub enum Item<'a> {
 /// Splits a stylesheet into ordinary rules, `@font-face` blocks and
 /// `@import`s, entering `@media` blocks whose query applies.
 pub fn split<'a>(text: &'a str, out: &mut Vec<Item<'a>>) {
+    split_nested(text, out, 0);
+}
+
+/// How deep `@media` blocks are entered; deeper ones are skipped.
+const MEDIA_DEPTH: usize = 32;
+
+fn split_nested<'a>(text: &'a str, out: &mut Vec<Item<'a>>, depth: usize) {
     let bytes = text.as_bytes();
     let mut i = 0;
     while i < bytes.len() {
@@ -50,10 +57,12 @@ pub fn split<'a>(text: &'a str, out: &mut Vec<Item<'a>>) {
             let prelude = text[name_end..stop].trim();
             if stop < bytes.len() && bytes[stop] == b'{' {
                 let end = block_end(bytes, stop);
-                let body = &text[stop + 1..end.saturating_sub(1).max(stop + 1)];
+                let body = block_body(text, stop, end);
                 match name.as_str() {
                     "font-face" => out.push(Item::FontFace(body)),
-                    "media" if media_applies(prelude) => split(body, out),
+                    "media" if depth < MEDIA_DEPTH && media_applies(prelude) => {
+                        split_nested(body, out, depth + 1);
+                    }
                     _ => {}
                 }
                 i = end;
@@ -152,6 +161,18 @@ fn block_end(bytes: &[u8], open: usize) -> usize {
     bytes.len()
 }
 
+/// What lies between the `{` at `open` and the block's end, as
+/// [`block_end`] found it: without the closing `}`, or to the end of the
+/// text if the block is never closed.
+fn block_body(text: &str, open: usize, end: usize) -> &str {
+    let close = if text.as_bytes()[..end].ends_with(b"}") && end > open + 1 {
+        end - 1
+    } else {
+        end
+    };
+    &text[open + 1..close]
+}
+
 /// Whether a media query list applies: empty, or one of its queries is
 /// `all` or `screen`.
 pub fn media_applies(query: &str) -> bool {
@@ -238,7 +259,7 @@ pub fn rule_parts(rule: &str) -> Option<(Vec<&str>, &str)> {
         return None;
     }
     let end = block_end(bytes, open);
-    let body = &rule[open + 1..end.saturating_sub(1).max(open + 1)];
+    let body = block_body(rule, open, end);
     let selectors = split_top(&rule[..open], b',')
         .into_iter()
         .map(str::trim)

@@ -360,6 +360,14 @@ impl Source for FlowSource {
         let pages = &self.sections[section];
         let range = &pages.pages[local];
         let y = y.clamp(0., pages.size.height);
+        if pages.fixed {
+            // A fixed-layout page is a picture of a page: how far down it,
+            // as for the other fixed-page formats.
+            return Location {
+                section: section as u32,
+                offset: Location::on_page(0, y, pages.size.height).offset,
+            };
+        }
         let column_y = y - pages.origin.y + range.start;
         let on_page = pages
             .flow
@@ -367,17 +375,21 @@ impl Source for FlowSource {
             .iter()
             .enumerate()
             .filter(|(index, _)| pages.anchor_pages[*index] == local);
-        let mut last = None;
+        // The highest anchor at or below the point, else the lowest above
+        // it: a table row's cells hold anchors at the same heights, one cell
+        // after another.
+        let mut below: Option<&crate::flow::Anchor> = None;
+        let mut last: Option<&crate::flow::Anchor> = None;
         for (_, anchor) in on_page {
             if anchor.y >= column_y - 0.01 {
-                return Location {
-                    section: section as u32,
-                    offset: anchor.start,
-                };
+                if below.is_none_or(|best| anchor.y < best.y) {
+                    below = Some(anchor);
+                }
+            } else if last.is_none_or(|best| anchor.y >= best.y) {
+                last = Some(anchor);
             }
-            last = Some(anchor);
         }
-        let offset = match last {
+        let offset = match below.or(last) {
             Some(anchor) => anchor.start,
             // A page with nothing to locate: the last anchor before it.
             None => pages
@@ -401,6 +413,13 @@ impl Source for FlowSource {
         let Some(pages) = self.sections.get(index) else {
             return self.end();
         };
+        if pages.fixed && !pages.pages.is_empty() {
+            let down = f64::from(location.offset.min(65535)) / 65536.;
+            return Destination {
+                page: self.starts[index],
+                point: Some(Point::new(0., down * pages.size.height)),
+            };
+        }
         let anchors = &pages.flow.anchors;
         if anchors.is_empty() {
             return Destination {

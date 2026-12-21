@@ -239,7 +239,8 @@ fn reads_relative_images_and_never_remote_ones() {
     };
     let source = "![A *plot*](img/my%20plot.png?v=2) ![remote](https://x.org/a.png) \
                   ![abs](/etc/a.png) ![drive](C:/a.png) ![data](data:image/png;base64,AA) \
-                  ![again](img/my%20plot.png) ![gone](missing.png) <img src=\"b.png\" width=\"40\">\n";
+                  ![again](img/my%20plot.png) ![gone](missing.png) <img src=\"b.png\" width=\"40\"> \
+                  ![encoded](%2Fetc%2Fa.png) ![unc](%5C%5Cserver/a.png) ![scheme](%68ttp://x.org/a.png)\n";
     let markdown = Markdown::parse(source.as_bytes(), Some(&folder));
     assert_eq!(
         *folder.asked.borrow(),
@@ -253,7 +254,7 @@ fn reads_relative_images_and_never_remote_ones() {
             _ => None,
         })
         .collect();
-    assert_eq!(images.len(), 8);
+    assert_eq!(images.len(), 11);
     assert_eq!(&*images[0].0.source, "img/my%20plot.png?v=2");
     assert_eq!(images[0].0.alt, "A plot");
     assert_eq!(images[0].1, 0);
@@ -501,4 +502,23 @@ fn odd_input_never_panics() {
             assert!(text.source.end as usize <= source.len());
         }
     }
+}
+
+#[test]
+fn deep_html_nests_no_deeper_than_the_limit() {
+    let source = "<div>".repeat(20_000) + "deep words" + &"</div>".repeat(20_000) + "\n";
+    let markdown = parse(&source);
+    let section = markdown.section(0);
+    fn depth(nodes: &[Node]) -> usize {
+        nodes
+            .iter()
+            .map(|node| match node {
+                Node::Element(element) => 1 + depth(children(element)),
+                _ => 0,
+            })
+            .max()
+            .unwrap_or(0)
+    }
+    assert!(depth(&section.nodes) <= 65, "{}", depth(&section.nodes));
+    assert!(plain(&section.nodes).contains("deep words"));
 }
