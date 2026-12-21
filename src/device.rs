@@ -814,7 +814,11 @@ impl<'a> Device<'a> for SceneDevice<'_, 'a> {
         };
         // Hayro may deliver the fill and the stroke in separate callbacks. Fit both
         // to the same outline and baseline, independent of which paint was requested.
-        let fit = glyph_run.writing_mode() == WritingMode::Horizontal;
+        // A text clip takes the unfitted outlines, so text that also clips (which
+        // hayro can't tell apart from text that strokes) isn't fitted either: its
+        // fill would drift from what its clip lets through.
+        let fit = glyph_run.writing_mode() == WritingMode::Horizontal
+            && !glyph_run.is_stroked_or_clipped();
         // Fast path: solid-color filled outline run with normal blend and no soft mask.
         if fill
             && stroke_props.is_none()
