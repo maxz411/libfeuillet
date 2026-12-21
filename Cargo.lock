@@ -644,10 +644,12 @@ dependencies = [
  "feuillet-flow",
  "feuillet-page",
  "html5ever",
+ "quick-xml 0.42.0",
  "rbook",
  "sha1",
  "simplecss",
  "wuff",
+ "zip",
 ]
 
 [[package]]
