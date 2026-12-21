@@ -563,31 +563,147 @@ fn annotations_two_pages_list_are_left_out_and_left_alone() {
     }
 }
 
-/// Page 0 is ordinary; page 1's /Annots lists the page itself, so an update
-/// that adds to it rewrites an object the page still lists as untouched.
-fn self_listing_bytes() -> Vec<u8> {
-    let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
-    ];
+/// A PDF of `objects`, numbered from 1, with a classic cross-reference
+/// table whose entry for each object `entry` may override.
+fn build(objects: &[String], entry: impl Fn(usize) -> Option<&'static str>) -> Vec<u8> {
     let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_string();
+    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        match entry(i + 1) {
+            Some(line) => xref.push_str(line),
+            None => xref.push_str(&format!("{:010} 00000 n \n", pdf.len())),
+        }
         pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
     }
     pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        objects.len() + 1,
         pdf.len()
     ));
     pdf.into_bytes()
 }
 
+/// A note over the user-space rectangle at `x`, `y`, drawn by `form`.
+fn file_note(x: u32, y: u32, form: usize) -> String {
+    format!(
+        "<< /Type /Annot /Subtype /Text /Rect [{x} {y} {} {}] /F 4 /AP << /N {form} 0 R >> >>",
+        x + 20,
+        y + 20
+    )
+}
+
+fn form() -> String {
+    let square = "0 0 1 rg 0 0 20 20 re f";
+    format!(
+        "<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length {} >>\nstream\n{square}\nendstream",
+        square.len()
+    )
+}
+
+#[test]
+fn a_repair_only_an_edit_needs_changes_nothing_displayed() {
+    // Page 0 lists notes 5 and 6, but the cross-reference table marks 6
+    // free: hayro shows only 5. The catalog's metadata stream takes its
+    // /Length from object 8, whose offset leads nowhere. Only writing reads
+    // the metadata, and reading it has hayro rebuild the table, which
+    // finds 6.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R /Metadata 7 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [5 0 R 6 0 R] >>".into(),
+        form(),
+        file_note(20, 150, 4),
+        file_note(120, 150, 4),
+        "<< /Type /Metadata /Length 8 0 R >>\nstream\n<x/>\nendstream".into(),
+        "4".into(),
+    ];
+    let bytes = build(&objects, |i| match i {
+        6 => Some("0000000000 00001 f \n"),
+        8 => Some("0000000003 00000 n \n"),
+        _ => None,
+    });
+    let mut doc = Document::new(bytes).unwrap();
+    let shown = pixels(&doc, 0);
+    let add = [Edit::Add {
+        page: 0,
+        annotation: note(100., 100.),
+    }];
+    assert_eq!(doc.set_layer(&add), Err(EditError::Damaged));
+    assert!(hits(&doc, 0, (130., 40.), 0.).is_empty());
+    assert_eq!(
+        only(&hits(&doc, 0, (30., 40.), 0.)),
+        (Kind::Text, Some(ObjectIdentifier::new(5, 0)), None)
+    );
+    assert_eq!(pixels(&doc, 0), shown);
+    assert_eq!(doc.edit_error(), Some(EditError::Damaged));
+    assert_eq!(doc.save(&add, 0), Err(EditError::Damaged));
+}
+
+#[test]
+fn a_file_repaired_to_display_it_takes_no_more_edits() {
+    // Page 1's content has an offset that leads nowhere: drawing it has
+    // hayro rebuild its reading of the file, which editing never needs to.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Contents 5 0 R >>".into(),
+        "<< /Length 0 >>\nstream\n\nendstream".into(),
+    ];
+    let bytes = build(&objects, |i| (i == 5).then_some("0000000003 00000 n \n"));
+    let mut doc = Document::new(bytes).unwrap();
+    let add = [Edit::Add {
+        page: 0,
+        annotation: note(100., 100.),
+    }];
+    assert_eq!(doc.set_layer(&add), Ok(()));
+    pixels(&doc, 1);
+    assert_eq!(doc.edit_error(), Some(EditError::Damaged));
+    assert_eq!(doc.set_layer(&add), Err(EditError::Damaged));
+    assert_eq!(doc.save(&add, 0), Err(EditError::Damaged));
+}
+
+#[test]
+fn a_replaced_annotation_listed_twice_moves_everywhere() {
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R 4 0 R] >>".into(),
+        file_note(20, 150, 5),
+        form(),
+    ];
+    let mut doc = Document::new(build(&objects, |_| None)).unwrap();
+    let object = ObjectIdentifier::new(4, 0);
+    assert_eq!(hits(&doc, 0, (30., 40.), 0.).len(), 2);
+    doc.set_layer(&[Edit::Replace {
+        page: 0,
+        object,
+        annotation: note(100., 100.),
+    }])
+    .unwrap();
+    assert!(hits(&doc, 0, (30., 40.), 0.).is_empty());
+    let moved = hits(&doc, 0, (110., 110.), 0.);
+    assert_eq!(moved.len(), 2);
+    assert!(
+        moved
+            .iter()
+            .all(|h| h.object == Some(object) && h.edit == Some(0))
+    );
+}
+
 #[test]
 fn a_layer_that_does_not_verify_changes_nothing() {
-    let mut doc = Document::new(self_listing_bytes()).unwrap();
+    // Page 1 starts at x = 2^29, where an f32 steps by 64: a note there
+    // writes, but its appearance reads back zero wide, so the renderer
+    // wouldn't draw it.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [536870912 0 536871112 200] >>".into(),
+    ];
+    let bytes = build(&objects, |_| None);
+    let mut doc = Document::new(bytes.clone()).unwrap();
     let add = |page| Edit::Add {
         page,
         annotation: note(10., 150.),
@@ -597,11 +713,22 @@ fn a_layer_that_does_not_verify_changes_nothing() {
     let shown = doc.snapshot(0, area, 100).unwrap().pixels;
 
     // The writer writes this layer; reading it back is what refuses it.
-    let source = hayro_interpret::hayro_syntax::Pdf::new(self_listing_bytes()).unwrap();
+    let source = hayro_interpret::hayro_syntax::Pdf::new(bytes).unwrap();
+    let editable = hayro_edit::check(&source).unwrap();
     let layer = hayro_edit::Layer {
-        edits: vec![add(0), add(1)],
+        edits: vec![
+            add(0),
+            Edit::Add {
+                page: 1,
+                annotation: Annotation {
+                    rect: Rect::new(536_870_922., 10., 536_870_942., 30.),
+                    ..note(0., 0.)
+                },
+            },
+        ],
     };
-    assert!(layer.write(&source, 10_000, None).is_ok());
+    let len = source.data().as_ref().len();
+    assert!(layer.write(&source, &editable, len, None).is_ok());
     assert_eq!(doc.set_layer(&[add(0), add(1)]), Err(EditError::Damaged));
     assert_eq!(doc.save(&[add(1)], 0), Err(EditError::Damaged));
 
@@ -610,4 +737,6 @@ fn a_layer_that_does_not_verify_changes_nothing() {
         (Kind::Text, None, Some(0))
     );
     assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
+    // Only that layer was refused.
+    assert_eq!(doc.edit_error(), None);
 }
