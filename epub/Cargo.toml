@@ -23,3 +23,7 @@ sha1 = "0.10.7"
 zip = { version = "9.5.1", default-features = false }
 # META-INF/encryption.xml.
 quick-xml = "0.42"
+
+[dev-dependencies]
+# The local-books check lays books out with the fonts a native host has.
+feuillet-flow = { path = "../flow", features = ["system-fonts"] }

@@ -884,7 +884,8 @@ fn survives_malformed_markup() {
 }
 
 /// Opens every book listed (one path a line) in the file `FEUILLET_EPUBS`
-/// names and checks each text run against the bytes it points at:
+/// names, checks each text run against the bytes it points at, and lays the
+/// book out, timing the whole open:
 /// `cargo test -p feuillet-epub --release -- --ignored local_books`.
 #[test]
 #[ignore]
@@ -897,6 +898,16 @@ fn local_books() {
         let Ok(bytes) = std::fs::read(path) else {
             continue;
         };
+        let start = std::time::Instant::now();
+        let laid = Epub::open(bytes.clone().into()).map(|book| {
+            feuillet_flow::layout(Arc::new(book), &Default::default(), &[]).page_count()
+        });
+        if let Ok(pages) = laid {
+            eprintln!(
+                "{pages:6} pages in {:7.1} ms: {path}",
+                start.elapsed().as_secs_f64() * 1e3
+            );
+        }
         let book = match Epub::open(bytes.into()) {
             Ok(book) => book,
             Err(e) => {
