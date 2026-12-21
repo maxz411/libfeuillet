@@ -871,8 +871,9 @@ impl Renderer {
 
     /// Render a region directly into a caller-owned pixel buffer (e.g. a locked
     /// IOSurface) without allocating an intermediate full-page image on
-    /// unannotated pages. Writes only the first `width * 4` bytes of each row
-    /// and leaves trailing stride padding bytes untouched.
+    /// unannotated pages. Preserves trailing stride padding bytes
+    /// `[width * 4, stride)` on return (including on cancellation) and never
+    /// writes past `height * stride`.
     ///
     /// On [`SnapshotError::Cancelled`], pixel contents in `target` (within the
     /// rendered `width * 4` bytes per row) are unspecified and internal caches
@@ -1067,6 +1068,52 @@ fn laid_render_direct(
     }
 }
 
+struct PaddingGuard<'a> {
+    dst: &'a mut [u8],
+    row_bytes: usize,
+    stride: usize,
+    saved: Vec<u8>,
+}
+
+impl<'a> PaddingGuard<'a> {
+    fn save(dst: &'a mut [u8], row_bytes: usize, stride: usize, height: usize) -> Self {
+        let pad = stride - row_bytes;
+        let mut saved = Vec::new();
+        if pad > 0 {
+            saved.reserve_exact(pad * height);
+            for row in dst.chunks_exact(stride).take(height) {
+                saved.extend_from_slice(&row[row_bytes..]);
+            }
+        }
+        Self {
+            dst,
+            row_bytes,
+            stride,
+            saved,
+        }
+    }
+
+    fn dst_mut(&mut self) -> &mut [u8] {
+        self.dst
+    }
+}
+
+impl Drop for PaddingGuard<'_> {
+    fn drop(&mut self) {
+        let pad = self.stride - self.row_bytes;
+        if pad == 0 {
+            return;
+        }
+        for (row, saved_row) in self
+            .dst
+            .chunks_exact_mut(self.stride)
+            .zip(self.saved.chunks_exact(pad))
+        {
+            row[self.row_bytes..].copy_from_slice(saved_row);
+        }
+    }
+}
+
 #[allow(clippy::too_many_arguments)]
 fn render_vello_into(
     ctx: &mut hayro::vello_cpu::RenderContext,
@@ -1083,46 +1130,27 @@ fn render_vello_into(
     let stride_px = stride / 4;
     let bgra = format == PixelFormat::Bgra8;
     if let Ok(stride_u16) = u16::try_from(stride_px) {
-        let target_init = if stride_px == w {
-            TargetInit::Clear(Color::WHITE)
-        } else {
+        {
             // `TargetInit::Clear` clears the whole `stride_u16`-wide pixmap
-            // including row padding; fill only the `width` pixels per row and
-            // composite with `SrcOver` so trailing stride bytes stay untouched.
-            let dst_pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst);
-            #[cfg(not(target_arch = "wasm32"))]
-            {
-                use rayon::prelude::*;
-                if h > ROWS
-                    && let Some(pool) = crate::coverage::POOL.as_ref()
-                {
-                    pool.install(|| {
-                        dst_pixels
-                            .par_chunks_mut(stride_px * ROWS)
-                            .for_each(|chunk| {
-                                fill_white_rows(chunk, w, stride_px);
-                            });
-                    });
-                } else {
-                    fill_white_rows(dst_pixels, w, stride_px);
-                }
-            }
-            #[cfg(target_arch = "wasm32")]
-            {
-                fill_white_rows(dst_pixels, w, stride_px);
-            }
-            TargetInit::SrcOver
-        };
-        let pixmap = PixmapMut::new(stride_u16, height, bytemuck::cast_slice_mut(dst))
+            // including row padding; save and restore each row's trailing
+            // padding via a drop guard so bytes past `width * 4` are preserved
+            // on every exit path, including cancellation and panics.
+            let mut guard = PaddingGuard::save(dst, w * 4, stride, h);
+            let pixmap = PixmapMut::new(
+                stride_u16,
+                height,
+                bytemuck::cast_slice_mut(guard.dst_mut()),
+            )
             .ok_or(SnapshotError::Invalid)?;
-        ctx.render_with(
-            pixmap,
-            resources,
-            RasterizerSettings {
-                target_init,
-                ..Default::default()
-            },
-        );
+            ctx.render_with(
+                pixmap,
+                resources,
+                RasterizerSettings {
+                    target_init: TargetInit::Clear(Color::WHITE),
+                    ..Default::default()
+                },
+            );
+        }
         if is_cancelled(cancel) {
             return Err(SnapshotError::Cancelled);
         }
@@ -2046,5 +2074,53 @@ mod tests {
             max_diff_cpu <= 1,
             "CpuViewer max channel diff was {max_diff_cpu}"
         );
+    }
+
+    #[test]
+    fn render_vello_into_restores_padding_when_cancelled() {
+        let width: u16 = 63;
+        let height: u16 = 47;
+        let row_bytes = usize::from(width) * 4;
+        let stride = row_bytes + 68;
+        let mut ctx = hayro::vello_cpu::RenderContext::new(width, height);
+        let mut resources = hayro::vello_cpu::Resources::new();
+        ctx.set_paint(Color::from_rgb8(20, 80, 160));
+        ctx.fill_rect(&Rect::new(0.0, 0.0, f64::from(width), f64::from(height)));
+        ctx.flush();
+
+        let mut dst = vec![0u8; stride * usize::from(height)];
+        for y in 0..usize::from(height) {
+            for (i, b) in dst[y * stride + row_bytes..(y + 1) * stride]
+                .iter_mut()
+                .enumerate()
+            {
+                *b = ((y.wrapping_mul(37) ^ i.wrapping_mul(13) ^ 0x5A) & 0xFF) as u8;
+            }
+        }
+
+        let token = CancelToken::new();
+        token.cancel();
+        let err = render_vello_into(
+            &mut ctx,
+            &mut resources,
+            width,
+            height,
+            &mut dst,
+            stride,
+            PixelFormat::Bgra8,
+            Some(&token),
+        )
+        .unwrap_err();
+        assert_eq!(err, SnapshotError::Cancelled);
+
+        for y in 0..usize::from(height) {
+            for (i, &b) in dst[y * stride + row_bytes..(y + 1) * stride]
+                .iter()
+                .enumerate()
+            {
+                let expected = ((y.wrapping_mul(37) ^ i.wrapping_mul(13) ^ 0x5A) & 0xFF) as u8;
+                assert_eq!(b, expected, "padding byte clobbered at row={y} offset={i}");
+            }
+        }
     }
 }
