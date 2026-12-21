@@ -66,6 +66,9 @@ use fonts::Obfuscation;
 /// An opened book. Keeps the archive's bytes and reads from them on demand.
 pub struct Epub {
     archive: rbook::Epub,
+    /// The same archive, for reading the start of an entry without
+    /// inflating all of it.
+    zip: zip::ZipArchive<Cursor<ArcBytes>>,
     title: Option<String>,
     book: Book,
     contents: Vec<Heading>,
@@ -127,7 +130,6 @@ impl Epub {
                 obfuscated.insert(path::normalize("", &path::percent_decode(&uri)), kind);
             }
         }
-        drop(zip);
 
         // A book whose navigation is unreadable still opens, without an
         // outline.
@@ -241,6 +243,7 @@ impl Epub {
 
         Ok(Self {
             archive,
+            zip,
             title: title.filter(|t| !t.is_empty()),
             book,
             contents,
@@ -255,6 +258,19 @@ impl Epub {
 
     fn read(&self, path: &str) -> Option<Vec<u8>> {
         self.archive.read_resource_bytes(format!("/{path}")).ok()
+    }
+
+    /// The first `len` bytes of an entry (all of it if shorter), inflating
+    /// no more than that.
+    fn read_prefix(&self, path: &str, len: usize) -> Option<Vec<u8>> {
+        let mut zip = self.zip.clone();
+        let Ok(entry) = zip.by_name(path) else {
+            // Names the archive spells differently: read it as rbook does.
+            return self.read(path);
+        };
+        let mut out = Vec::with_capacity(len.min(entry.size() as usize));
+        std::io::Read::read_to_end(&mut std::io::Read::take(entry, len as u64), &mut out).ok()?;
+        Some(out)
     }
 
     /// The stylesheets that apply to a document, in cascade order with
@@ -525,6 +541,13 @@ impl Content for Epub {
         self.read(source).map(Into::into)
     }
 
+    fn resource_prefix(&self, source: &str, len: usize) -> Option<Arc<[u8]>> {
+        if source.starts_with("data:") {
+            return self.resource(source);
+        }
+        self.read_prefix(source, len).map(Into::into)
+    }
+
     fn fonts(&self) -> Vec<FontFace> {
         self.fonts.get_or_init(|| self.load_fonts()).clone()
     }
@@ -535,6 +558,7 @@ impl Content for Epub {
 }
 
 /// Lets rbook read the shared bytes without copying them.
+#[derive(Clone)]
 struct ArcBytes(Arc<[u8]>);
 
 impl AsRef<[u8]> for ArcBytes {

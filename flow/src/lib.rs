@@ -45,9 +45,21 @@ pub trait Content: Send + Sync {
     fn section(&self, index: usize) -> Arc<Section>;
 
     /// The encoded bytes of the file an [`Image`](tree::Image) names, or
-    /// `None` if it is missing. The layout decodes them when the page is
-    /// drawn and asks again after dropping them.
+    /// `None` if it is missing. The layout calls it only to decode a picture
+    /// for a page being drawn, and asks again after dropping the pixels.
     fn resource(&self, source: &str) -> Option<Arc<[u8]>>;
+
+    /// The start of the file an [`Image`](tree::Image) names: at least its
+    /// first `len` bytes, or all of it if it is shorter, or `None` if it is
+    /// missing. Laying out reads only this, to learn a picture's size from
+    /// its header, asking again for more if the header runs past `len`.
+    /// Returning more than `len` bytes is fine; the default returns all of
+    /// [`Content::resource`], right for bytes already in memory. A
+    /// compressed archive should decompress only what it is asked for.
+    fn resource_prefix(&self, source: &str, len: usize) -> Option<Arc<[u8]>> {
+        let _ = len;
+        self.resource(source)
+    }
 
     /// The fonts the document embeds, as plain OpenType or TrueType files
     /// (already taken out of WOFF and deobfuscated). Called once per layout.
@@ -102,11 +114,37 @@ pub fn layout(
     options: &LayoutOptions,
     fonts: &[FontData],
 ) -> Arc<dyn Source> {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static DOCUMENTS: AtomicU64 = AtomicU64::new(0);
+    lay_out(
+        content,
+        options,
+        fonts,
+        DOCUMENTS.fetch_add(1, Ordering::Relaxed),
+    )
+}
+
+/// Lays a document out; `document` names it for as long as the process
+/// runs, the same for its relayouts, so its decoded pictures can be found
+/// again by their path.
+pub(crate) fn lay_out(
+    content: Arc<dyn Content>,
+    options: &LayoutOptions,
+    fonts: &[FontData],
+    document: u64,
+) -> Arc<dyn Source> {
     let options = options.normalized();
     let fonts_setup = fonts::Fonts::new(&content.fonts(), fonts);
     let count = content.section_count().max(1);
     let lay_out = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>), index: usize| {
-        lay_out_section(&content, &options, &mut state.0, &mut state.1, index)
+        lay_out_section(
+            &content,
+            &options,
+            &mut state.0,
+            &mut state.1,
+            index,
+            document,
+        )
     };
     let new_state = || (fonts_setup.clone(), parley::LayoutContext::new());
     #[cfg(not(target_arch = "wasm32"))]
@@ -127,6 +165,7 @@ pub fn layout(
         options,
         fonts.to_vec(),
         sections,
+        document,
     ))
 }
 
@@ -150,6 +189,7 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
     let scale = cx.scale;
     let max_height = cx.max_height;
     let canvas = cx.canvas;
+    let document = cx.document;
     let content = cx.content;
     let fonts = &*cx.fonts;
     let chunk = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>),
@@ -163,6 +203,7 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
             images: Default::default(),
             glyphs: Default::default(),
             canvas,
+            document,
         };
         layout::Builder::chunk(&mut cx, &nodes[range], spine)
     };
@@ -191,6 +232,7 @@ fn lay_out_section(
     fonts: &mut fonts::Fonts,
     layout_context: &mut parley::LayoutContext<u32>,
     index: usize,
+    document: u64,
 ) -> source::SectionPages {
     use feuillet_page::kurbo::{Point, Size};
     let section = if index < content.section_count() {
@@ -226,6 +268,7 @@ fn lay_out_section(
         images: Default::default(),
         glyphs: Default::default(),
         canvas: 0,
+        document,
     };
     let background = layout::canvas(&section.nodes).map(|(element, background)| {
         cx.canvas = std::ptr::from_ref(element) as usize;

@@ -633,6 +633,12 @@ fn builds_the_tree() {
         .unwrap();
     assert_eq!(svg.style.width, Length::Percent(100.));
     assert_eq!(book.resource("OEBPS/images/a.png").as_deref(), Some(PNG));
+    // Laying out reads only the start of a picture.
+    assert_eq!(
+        book.resource_prefix("OEBPS/images/a.png", 8).as_deref(),
+        Some(&PNG[..8])
+    );
+    assert_eq!(book.resource_prefix("OEBPS/images/gone.png", 8), None);
     assert_eq!(
         book.resource("data:image/png;base64,iVBORw0KGgo=")
             .as_deref(),

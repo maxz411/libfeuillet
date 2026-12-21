@@ -550,6 +550,65 @@ fn cells_sit_in_their_row_as_their_alignment_says() {
 }
 
 #[test]
+fn laying_out_reads_only_image_headers() {
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    /// A book that counts whole reads and serves headers on their own.
+    struct Counting(Book, AtomicUsize);
+    impl feuillet_flow::Content for Counting {
+        fn format(&self) -> feuillet_page::Format {
+            self.0.format()
+        }
+        fn section_count(&self) -> usize {
+            self.0.section_count()
+        }
+        fn section(&self, index: usize) -> Arc<feuillet_flow::tree::Section> {
+            self.0.section(index)
+        }
+        fn resource(&self, source: &str) -> Option<Arc<[u8]>> {
+            self.1.fetch_add(1, Ordering::Relaxed);
+            self.0.resource(source)
+        }
+        fn resource_prefix(&self, source: &str, len: usize) -> Option<Arc<[u8]>> {
+            let bytes = self.0.resource(source)?;
+            Some(bytes[..len.min(bytes.len())].into())
+        }
+    }
+    let mut book = book(vec![vec![image("a.png", "A", Display::Block, 0)]]);
+    book.resources.insert("a.png".into(), png(64, 32).into());
+    let content = Arc::new(Counting(book, AtomicUsize::new(0)));
+    let source = feuillet_flow::layout(content.clone(), &options(), &[font()]);
+    let reads = || content.1.load(Ordering::Relaxed);
+    assert_eq!(reads(), 0, "laying out read a whole picture");
+    let draw = |source: &dyn feuillet_page::Source| {
+        for op in source.drawing(0).ops {
+            if let Op::Image(image) = op {
+                let region = feuillet_page::PixelRect {
+                    x: 0,
+                    y: 0,
+                    width: 64,
+                    height: 32,
+                };
+                assert_eq!(
+                    image.raster.render(region, 1, &mut Vec::new()),
+                    Some((64, 32))
+                );
+                return;
+            }
+        }
+        panic!("no picture drawn");
+    };
+    draw(&*source);
+    assert_eq!(reads(), 1);
+    // A relayout finds the decoded pixels again.
+    let bigger = feuillet_page::LayoutOptions {
+        font_size: 16.,
+        ..options()
+    };
+    draw(&*source.relaid(&bigger).unwrap());
+    assert_eq!(reads(), 1);
+}
+
+#[test]
 fn images_scale_to_fit_and_never_split() {
     let mut book = book(vec![vec![
         paragraph(&words(120, 1), 0),
