@@ -28,6 +28,7 @@ const MAX_CACHED_GLYPH: f64 = 128.0;
 const MAX_HINTED_OUTLINES: usize = 4096;
 const MAX_UNHINTED_OUTLINES: usize = 4096;
 const MAX_CACHED_BASES: usize = 4096;
+const MAX_GLYPH_RASTER_BYTES: usize = 24 * 1024 * 1024;
 
 static NEXT_GLYPH_GEN: AtomicU64 = AtomicU64::new(1);
 
@@ -60,6 +61,13 @@ pub(crate) struct Coverage {
 }
 
 impl Coverage {
+    /// Whether the viewport background should clear to paper white (only valid
+    /// when a single simple page covers more than half the viewport and its
+    /// coverage paints the surrounding gray margins).
+    pub fn white_clear(&self) -> bool {
+        self.white && self.complex.is_empty()
+    }
+
     /// Drop cached band state while retaining existing band allocations.
     pub fn invalidate(&mut self) {
         self.previous = None;
@@ -512,6 +520,12 @@ impl CachedGlyph {
             max_dy_end,
         }
     }
+
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>()
+            + self.runs.capacity() * std::mem::size_of::<CachedRun>()
+            + self.alphas.capacity()
+    }
 }
 
 struct BaseGlyph {
@@ -525,6 +539,12 @@ struct BaseGlyph {
     grid: Vec<u32>,
     /// Cached `glyph_table` indices for `y_phase` 0..4 (`u32::MAX` = not built).
     phases: [u32; 4],
+}
+
+impl BaseGlyph {
+    fn bytes(&self) -> usize {
+        std::mem::size_of::<Self>() + self.grid.capacity() * std::mem::size_of::<u32>()
+    }
 }
 
 fn rasterize_base(
@@ -758,6 +778,7 @@ pub(crate) struct GlyphCache {
     base_map: FxHashMap<BaseGlyphKey, u32>,
     base_table: Vec<BaseGlyph>,
     glyph_table: Vec<CachedGlyph>,
+    raster_bytes: usize,
     /// Incremented whenever any outline map is cleared so `Rasterizer`s
     /// never skip re-populating outlines after eviction.
     generation: u64,
@@ -772,19 +793,25 @@ impl Default for GlyphCache {
             base_map: FxHashMap::default(),
             base_table: Vec::new(),
             glyph_table: Vec::new(),
+            raster_bytes: 0,
             generation: next_glyph_gen(),
         }
     }
 }
 
 impl GlyphCache {
+    fn clear_rasters(&mut self) {
+        self.base_map.clear();
+        self.base_table.clear();
+        self.glyph_table.clear();
+        self.raster_bytes = 0;
+    }
+
     pub(crate) fn clear(&mut self) {
         self.hinting = HintingCache::new();
         self.unhinted.clear();
         self.hinted.clear();
-        self.base_map.clear();
-        self.base_table.clear();
-        self.glyph_table.clear();
+        self.clear_rasters();
         self.generation = next_glyph_gen();
     }
     fn ensure_outline(&mut self, page: &Page, index: usize, ppem_bits: u32) {
@@ -894,16 +921,17 @@ impl Rasterizer {
         }
         if glyphs.hinted.len() > MAX_HINTED_OUTLINES {
             glyphs.hinted.clear();
+            glyphs.hinting = HintingCache::new();
             glyphs.generation = next_glyph_gen();
         }
         if glyphs.unhinted.len() > MAX_UNHINTED_OUTLINES {
             glyphs.unhinted.clear();
             glyphs.generation = next_glyph_gen();
         }
-        if glyphs.base_table.len() > MAX_CACHED_BASES {
-            glyphs.base_map.clear();
-            glyphs.base_table.clear();
-            glyphs.glyph_table.clear();
+        if glyphs.base_table.len() > MAX_CACHED_BASES
+            || glyphs.raster_bytes >= MAX_GLYPH_RASTER_BYTES * 3 / 4
+        {
+            glyphs.clear_rasters();
         }
         self.fitted_zoom = key_zoom;
         self.fitted_generation = glyphs.generation;
@@ -974,11 +1002,18 @@ impl Rasterizer {
         let sub_y_f = f64::from(sub_y_steps);
 
         self.fit_with_hinting(page, glyphs, zoom, hint);
+        if glyphs.base_table.len() >= MAX_CACHED_BASES
+            || glyphs.raster_bytes >= MAX_GLYPH_RASTER_BYTES
+        {
+            glyphs.clear_rasters();
+        }
         let mut draws = Vec::with_capacity(page.ops.len().min(4096));
         let mut clip_starts: Vec<usize> = Vec::new();
         let mut missing_keys: Vec<BaseGlyphKey> = Vec::new();
         let mut missing_map: FxHashMap<BaseGlyphKey, u32> = FxHashMap::default();
         let existing_bases = glyphs.base_table.len() as u32;
+        let mut projected_bytes = glyphs.raster_bytes;
+        let mut budget_hit = false;
 
         for op in &page.ops {
             match op {
@@ -1045,8 +1080,8 @@ impl Rasterizer {
                             sub_y_steps,
                         };
                         if let Some(&base_id) = glyphs.base_map.get(&base_key) {
-                            let phase_id =
-                                glyphs.base_table[base_id as usize].phases[y_phase as usize];
+                            let base = &glyphs.base_table[base_id as usize];
+                            let phase_id = base.phases[y_phase as usize];
                             if phase_id != u32::MAX {
                                 draws.push(Draw::CachedGlyph {
                                     glyph_id: phase_id,
@@ -1055,6 +1090,37 @@ impl Rasterizer {
                                     color: *rgba,
                                 });
                             } else {
+                                let est = base.grid.len() * 4 + 256;
+                                if projected_bytes + est <= MAX_GLYPH_RASTER_BYTES {
+                                    projected_bytes += est;
+                                    draws.push(Draw::PendingGlyph {
+                                        base_id,
+                                        y_phase,
+                                        ix,
+                                        iy_tile,
+                                        color: *rgba,
+                                    });
+                                } else {
+                                    budget_hit = true;
+                                    draws.push(Draw::Glyph {
+                                        glyph_key: gkey,
+                                        ppem_bits: pb,
+                                        transform: glyph_transform,
+                                        color: *color,
+                                        bounds,
+                                    });
+                                }
+                            }
+                        } else if let Some(&base_id) = missing_map.get(&base_key) {
+                            let est = if y_phase == 0 {
+                                0
+                            } else {
+                                (bounds.width().ceil() as usize + 4)
+                                    * (bounds.height().ceil() as usize + 4)
+                                    + 256
+                            };
+                            if projected_bytes + est <= MAX_GLYPH_RASTER_BYTES {
+                                projected_bytes += est;
                                 draws.push(Draw::PendingGlyph {
                                     base_id,
                                     y_phase,
@@ -1062,20 +1128,44 @@ impl Rasterizer {
                                     iy_tile,
                                     color: *rgba,
                                 });
+                            } else {
+                                budget_hit = true;
+                                draws.push(Draw::Glyph {
+                                    glyph_key: gkey,
+                                    ppem_bits: pb,
+                                    transform: glyph_transform,
+                                    color: *color,
+                                    bounds,
+                                });
                             }
                         } else {
-                            let base_id = *missing_map.entry(base_key).or_insert_with(|| {
-                                let id = existing_bases + missing_keys.len() as u32;
+                            let cells = (bounds.width().ceil() as usize + 4)
+                                * (bounds.height().ceil() as usize + 4);
+                            let est = cells * 2 + if y_phase == 0 { 512 } else { cells + 768 };
+                            if (existing_bases as usize + missing_keys.len()) < MAX_CACHED_BASES
+                                && projected_bytes + est <= MAX_GLYPH_RASTER_BYTES
+                            {
+                                let base_id = existing_bases + missing_keys.len() as u32;
+                                missing_map.insert(base_key, base_id);
                                 missing_keys.push(base_key);
-                                id
-                            });
-                            draws.push(Draw::PendingGlyph {
-                                base_id,
-                                y_phase,
-                                ix,
-                                iy_tile,
-                                color: *rgba,
-                            });
+                                projected_bytes += est;
+                                draws.push(Draw::PendingGlyph {
+                                    base_id,
+                                    y_phase,
+                                    ix,
+                                    iy_tile,
+                                    color: *rgba,
+                                });
+                            } else {
+                                budget_hit = true;
+                                draws.push(Draw::Glyph {
+                                    glyph_key: gkey,
+                                    ppem_bits: pb,
+                                    transform: glyph_transform,
+                                    color: *color,
+                                    bounds,
+                                });
+                            }
                         }
                     } else {
                         if bounds.intersect(dirty_viewport).is_zero_area() {
@@ -1194,6 +1284,7 @@ impl Rasterizer {
             };
 
             for (key, (mut base, phase0)) in missing_keys.into_iter().zip(built) {
+                glyphs.raster_bytes += base.bytes() + phase0.bytes();
                 let phase0_id = glyphs.glyph_table.len() as u32;
                 glyphs.glyph_table.push(phase0);
                 base.phases[0] = phase0_id;
@@ -1217,6 +1308,7 @@ impl Rasterizer {
                 let mut glyph_id = base.phases[y_phase as usize];
                 if glyph_id == u32::MAX {
                     let shifted = shift_phase(base, y_phase);
+                    glyphs.raster_bytes += shifted.bytes();
                     glyph_id = glyphs.glyph_table.len() as u32;
                     glyphs.glyph_table.push(shifted);
                     base.phases[y_phase as usize] = glyph_id;
@@ -1475,9 +1567,15 @@ impl Rasterizer {
             && let Some(pool) = POOL.as_ref()
         {
             pool.install(|| out.bands.par_iter_mut().for_each(draw_band));
-            return;
+        } else {
+            out.bands.iter_mut().for_each(draw_band);
         }
+        #[cfg(target_arch = "wasm32")]
         out.bands.iter_mut().for_each(draw_band);
+
+        if budget_hit || glyphs.raster_bytes > MAX_GLYPH_RASTER_BYTES {
+            glyphs.clear_rasters();
+        }
     }
 }
 
@@ -1567,5 +1665,77 @@ mod tests {
         cov.reset_snapshot(400, 800);
         p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, 2.0);
         assert!(cov.bands.iter().any(|b| !b.runs.is_empty()));
+    }
+
+    #[test]
+    fn large_glyph_rasters_stay_within_byte_budget() {
+        // Large ~110px glyphs rendered across many zoom levels must stay within
+        // `MAX_GLYPH_RASTER_BYTES` instead of growing unboundedly.
+        let mut content = String::from("0 g BT /F 96 Tf\n");
+        let chars = "ABCDEFGHIJKLMNOPQRSTUVWXYZabcdefghijklmnopqrstuvwxyz0123456789";
+        for (i, ch) in chars.chars().enumerate() {
+            let x = 10.0 + (i % 10) as f64 * 80.0;
+            let y = 700.0 - (i / 10) as f64 * 105.0 + (i as f64 * 0.37);
+            content.push_str(&format!("1 0 0 1 {x:.2} {y:.2} Tm ({ch}) Tj\n"));
+        }
+        content.push_str("ET\n");
+        let objects = [
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 900 800] /Resources << /Font << /F 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{content}\nendstream",
+                content.len()
+            ),
+        ];
+        let mut raw = "%PDF-1.7\n".to_string();
+        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
+        for (i, object) in objects.iter().enumerate() {
+            xref.push_str(&format!("{:010} 00000 n \n", raw.len()));
+            raw.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+        }
+        raw.push_str(&format!(
+            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+            objects.len() + 1,
+            raw.len()
+        ));
+        let pdf = Pdf::new(Arc::new(raw.into_bytes())).unwrap();
+        let icache = InterpreterCache::new();
+        let Drawing::Simple(mut p0) = crate::build::Page::read_content(
+            &pdf,
+            0,
+            &icache,
+            hayro_interpret::RenderContent::PAGE,
+        ) else {
+            panic!("expected simple page");
+        };
+        let mut glyphs = GlyphCache::default();
+        let mut cov = Coverage::default();
+
+        for step in 0..40 {
+            let zoom = 1.0 + step as f64 * 0.015;
+            let paper = Rect::new(0., 0., 900. * zoom, 800. * zoom);
+            cov.reset_snapshot(1024, 1024);
+            p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, zoom);
+            let actual: usize = glyphs
+                .base_table
+                .iter()
+                .map(BaseGlyph::bytes)
+                .sum::<usize>()
+                + glyphs
+                    .glyph_table
+                    .iter()
+                    .map(CachedGlyph::bytes)
+                    .sum::<usize>();
+            assert_eq!(glyphs.raster_bytes, actual);
+            assert!(
+                glyphs.raster_bytes <= MAX_GLYPH_RASTER_BYTES,
+                "raster_bytes={} exceeded budget {} at step {step}",
+                glyphs.raster_bytes,
+                MAX_GLYPH_RASTER_BYTES
+            );
+            assert!(cov.bands.iter().any(|b| !b.runs.is_empty()));
+        }
     }
 }

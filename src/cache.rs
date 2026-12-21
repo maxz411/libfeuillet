@@ -9,17 +9,15 @@ use crate::coverage::{Coverage, GlyphCache};
 use hayro::vello_cpu::{RenderContext, RenderSettings, Resources as VelloResources};
 use hayro_interpret::font::HintingCache;
 use hayro_interpret::hayro_syntax::Pdf;
-use hayro_interpret::hayro_syntax::content::TypedIter;
 use hayro_interpret::hayro_syntax::content::ops::TypedInstruction;
-use hayro_interpret::hayro_syntax::object::dict::keys::{FORM, RESOURCES, SUBTYPE, XOBJECT};
-use hayro_interpret::hayro_syntax::object::{Dict, Name, Stream};
-use hayro_interpret::hayro_syntax::page::{Page, Resources};
+use hayro_interpret::hayro_syntax::object::dict::keys::{IMAGE, PATTERN, SMASK, SUBTYPE, TYPE3};
+use hayro_interpret::hayro_syntax::object::{Dict, Name, Object};
+use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::{InterpreterCache, RenderContent};
 use rustc_hash::{FxHashMap, FxHashSet};
 
 const MAX_SNAPSHOT_PAGES: usize = 24;
 const MAX_RENDER_CACHE_CALLS: usize = 256;
-const MAX_FORM_SCAN_DEPTH: usize = 16;
 
 /// Quick byte check to avoid parsing a complex page into `build::Page` only to
 /// discard it on an image, shading, pattern, or ExtGState operator.
@@ -27,79 +25,84 @@ fn stream_has_complex_ops(bytes: &[u8]) -> bool {
     bytes
         .windows(2)
         .any(|w| matches!(w, b"Do" | b"gs" | b"sh" | b"BI" | b"Tr"))
+        || bytes.windows(3).any(|w| matches!(w, b"scn" | b"SCN"))
 }
 
-fn scan_ops_for_stroked_text<'a>(
-    mut ops: TypedIter<'_>,
-    res_stack: &mut Vec<Dict<'a>>,
-    page_resources: &Resources<'a>,
-    depth: usize,
-) -> bool {
+fn color_space_is_pattern(obj: Object<'_>) -> bool {
+    match obj {
+        Object::Name(n) => n.as_ref() == PATTERN,
+        Object::Array(arr) => arr
+            .iter::<Object<'_>>()
+            .next()
+            .is_some_and(|o| matches!(o, Object::Name(n) if n.as_ref() == PATTERN)),
+        _ => false,
+    }
+}
+
+/// Conservative check for whether a complex page's base content may draw
+/// stroked text. Returns `true` (disabling `glyph_caching`) on any stroked
+/// `Tr` mode or any construct that can execute nested content streams we do
+/// not inspect (Form XObjects, patterns, Type 3 fonts, soft masks, or unknown
+/// fallback operators).
+fn page_may_have_stroked_text(page: &Page<'_>) -> bool {
+    let resources = page.resources();
+    let mut ops = page.typed_operations();
     while let Some(op) = ops.next() {
         match op {
             TypedInstruction::TextRenderingMode(r) if matches!(r.0.as_i64(), 1 | 2 | 5 | 6) => {
                 return true;
             }
             TypedInstruction::XObject(x) => {
-                let Some(stream) = res_stack
-                    .iter()
-                    .rev()
-                    .find_map(|res| {
-                        res.get::<Dict<'_>>(XOBJECT)
-                            .and_then(|xobjs| xobjs.get::<Stream<'_>>(x.0.as_ref()))
-                    })
-                    .or_else(|| page_resources.get_x_object(x.0))
-                else {
-                    continue;
-                };
-                if stream
-                    .dict()
-                    .get::<Name<'_>>(SUBTYPE)
-                    .is_some_and(|n| n.as_ref() == FORM)
-                {
-                    if depth >= MAX_FORM_SCAN_DEPTH {
-                        return true;
-                    }
-                    let Ok(decoded) = stream.decoded() else {
-                        return true;
-                    };
-                    if !decoded.windows(2).any(|w| w == b"Tr" || w == b"Do") {
-                        continue;
-                    }
-                    let pushed = if let Some(res) = stream.dict().get::<Dict<'_>>(RESOURCES) {
-                        res_stack.push(res);
-                        true
-                    } else {
-                        false
-                    };
-                    let found = scan_ops_for_stroked_text(
-                        TypedIter::new(&decoded),
-                        res_stack,
-                        page_resources,
-                        depth + 1,
-                    );
-                    if pushed {
-                        res_stack.pop();
-                    }
-                    if found {
-                        return true;
-                    }
+                let is_image = resources
+                    .get_x_object(x.0)
+                    .and_then(|s| s.dict().get::<Name<'_>>(SUBTYPE))
+                    .is_some_and(|n| n.as_ref() == IMAGE);
+                if !is_image {
+                    return true;
                 }
+            }
+            TypedInstruction::SetGraphicsState(gs) => {
+                let Some(dict) = resources.get_ext_g_state(gs.0) else {
+                    return true;
+                };
+                if dict.get::<Dict<'_>>(SMASK).is_some() {
+                    return true;
+                }
+            }
+            TypedInstruction::TextFont(tf) => {
+                let is_non_type3 = resources
+                    .get_font(tf.0)
+                    .and_then(|f| f.get::<Name<'_>>(SUBTYPE))
+                    .is_some_and(|n| n.as_ref() != TYPE3);
+                if !is_non_type3 {
+                    return true;
+                }
+            }
+            TypedInstruction::StrokeColorNamed(_)
+            | TypedInstruction::NonStrokeColorNamed(_)
+            | TypedInstruction::Fallback(_) => {
+                return true;
+            }
+            TypedInstruction::ColorSpaceStroke(cs)
+                if cs.0.as_ref() == PATTERN
+                    || resources
+                        .get_color_space(cs.0)
+                        .is_some_and(color_space_is_pattern) =>
+            {
+                return true;
+            }
+            TypedInstruction::ColorSpaceNonStroke(cs)
+                if cs.0.as_ref() == PATTERN
+                    || resources
+                        .get_color_space(cs.0)
+                        .is_some_and(color_space_is_pattern) =>
+            {
+                return true;
             }
             _ => {}
         }
     }
     false
-}
-
-fn stream_has_stroked_text(page: &Page<'_>) -> bool {
-    if let Some(bytes) = page.page_stream()
-        && !bytes.windows(2).any(|w| w == b"Tr" || w == b"Do")
-    {
-        return false;
-    }
-    let mut res_stack = Vec::new();
-    scan_ops_for_stroked_text(page.typed_operations(), &mut res_stack, page.resources(), 0)
 }
 
 /// A `hayro::RenderCache`, `InterpreterCache`, and parsed simple-page cache
@@ -177,11 +180,16 @@ impl OwnedSourceCache {
             let page = &pdf.pages()[index];
             let drawing = if page.page_stream().is_some_and(stream_has_complex_ops) {
                 Drawing::Full {
-                    stroked_text: stream_has_stroked_text(page),
+                    stroked_text: page_may_have_stroked_text(page),
                 }
             } else {
                 self.interpreted_pages.insert(index);
-                BuiltPage::read_content(pdf, index, &self.interpreter, RenderContent::PAGE)
+                match BuiltPage::read_content(pdf, index, &self.interpreter, RenderContent::PAGE) {
+                    Drawing::Full { stroked_text } => Drawing::Full {
+                        stroked_text: stroked_text || page_may_have_stroked_text(page),
+                    },
+                    simple => simple,
+                }
             };
             self.snapshot_pages.insert(index, drawing);
         }
