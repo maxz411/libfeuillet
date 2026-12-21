@@ -19,3 +19,7 @@ simplecss = "0.2.2"
 # Embedded fonts: WOFF and WOFF2 to OpenType, and the key for obfuscated ones.
 wuff = "0.2.10"
 sha1 = "0.10.7"
+# Protection is checked on the archive before rbook reads the package.
+zip = { version = "9.5.1", default-features = false }
+# META-INF/encryption.xml.
+quick-xml = "0.42"
