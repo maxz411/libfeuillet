@@ -19,7 +19,7 @@ pub mod tree;
 use std::sync::Arc;
 
 use feuillet_page::peniko::FontData;
-use feuillet_page::{Format, LayoutOptions, Source};
+use feuillet_page::{Format, LayoutOptions, OpenError, Source};
 
 use tree::{Section, Target};
 
@@ -97,17 +97,6 @@ pub struct Heading {
     pub children: Vec<Heading>,
 }
 
-/// Whether `content` would have a face to set its text in: one it embeds,
-/// one of the host's `fonts`, or, with `system-fonts`, the system's.
-pub fn has_faces(content: &dyn Content, fonts: &[FontData]) -> bool {
-    fonts::Fonts::new(&content.fonts(), fonts)
-        .context
-        .collection
-        .family_names()
-        .next()
-        .is_some()
-}
-
 /// Lays a document out into pages.
 ///
 /// `fonts` are the host's own, used after the document's embedded fonts and
@@ -120,19 +109,31 @@ pub fn has_faces(content: &dyn Content, fonts: &[FontData]) -> bool {
 /// `content` out again. A [`Location`](feuillet_page::Location) names a
 /// section and a byte of its source, as [`tree::Text::source`] and
 /// [`tree::Element::source`] map them.
+///
+/// A document with text and no face to set it in, embedded, the host's or
+/// the system's, is [`OpenError::Unsupported`].
 pub fn layout(
     content: Arc<dyn Content>,
     options: &LayoutOptions,
     fonts: &[FontData],
-) -> Arc<dyn Source> {
+) -> Result<Arc<dyn Source>, OpenError> {
     use std::sync::atomic::{AtomicU64, Ordering};
     static DOCUMENTS: AtomicU64 = AtomicU64::new(0);
-    lay_out(
+    let fonts_setup = fonts::Fonts::new(&content.fonts(), fonts);
+    let faceless = fonts_setup.faceless.clone();
+    let source = lay_out(
         content,
         options,
         fonts,
+        fonts_setup,
         DOCUMENTS.fetch_add(1, Ordering::Relaxed),
-    )
+    );
+    if faceless.load(Ordering::Relaxed) {
+        return Err(OpenError::Unsupported(
+            "no fonts to set the text in: pass fonts, or build with system-fonts".into(),
+        ));
+    }
+    Ok(source)
 }
 
 /// Lays a document out; `document` names it for as long as the process
@@ -142,10 +143,10 @@ pub(crate) fn lay_out(
     content: Arc<dyn Content>,
     options: &LayoutOptions,
     fonts: &[FontData],
+    fonts_setup: fonts::Fonts,
     document: u64,
 ) -> Arc<dyn Source> {
     let options = options.normalized();
-    let fonts_setup = fonts::Fonts::new(&content.fonts(), fonts);
     let count = content.section_count().max(1);
     let lay_out = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>), index: usize| {
         lay_out_section(

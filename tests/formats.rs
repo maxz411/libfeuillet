@@ -485,7 +485,9 @@ fn caps_each_end_of_a_stroke() {
         }))],
     });
     let document = Document::from_source(Arc::new(page), Arc::from([].as_slice()));
-    let snap = document.snapshot(0, Rect::new(0., 0., 200., 100.), 200).unwrap();
+    let snap = document
+        .snapshot(0, Rect::new(0., 0., 200., 100.), 200)
+        .unwrap();
     let at = |x| pixel(&snap.pixels, 200, x, 50);
     assert!(near(at(45), [255, 255, 255]), "butt {:?}", at(45));
     assert!(near(at(155), [0, 0, 0]), "square {:?}", at(155));
@@ -737,8 +739,9 @@ fn reads_a_pdfs_links_and_outline() {
     );
 }
 
-/// An EPUB or Markdown file with no face to set its text in fails to open,
-/// rather than opening with all its text missing.
+/// An EPUB or Markdown file with text and no face to set it in fails to
+/// open, rather than opening with all its text missing; one with only
+/// pictures needs no face.
 #[cfg(feature = "markdown")]
 #[test]
 fn refuses_a_reflowed_book_with_no_fonts() {
@@ -768,5 +771,27 @@ fn refuses_a_reflowed_book_with_no_fonts() {
         ..options
     };
     let document = Document::open(b"# Notes\n\nText.\n".to_vec(), &options).unwrap();
+    assert!(inked(&document));
+    struct Picture;
+    impl feuillet::page::Resources for Picture {
+        fn read(&self, _: &str) -> Option<Vec<u8>> {
+            let mut out = Vec::new();
+            let mut encoder = png::Encoder::new(&mut out, 64, 64);
+            encoder.set_color(png::ColorType::Rgba);
+            encoder.set_depth(png::BitDepth::Eight);
+            let mut writer = encoder.write_header().unwrap();
+            writer
+                .write_image_data(&[40, 40, 40, 255].repeat(64 * 64))
+                .unwrap();
+            drop(writer);
+            Some(out)
+        }
+    }
+    let options = OpenOptions {
+        fonts: &[],
+        resources: Some(&Picture),
+        ..options
+    };
+    let document = Document::open(b"![](picture.png)\n".to_vec(), &options).unwrap();
     assert!(inked(&document));
 }

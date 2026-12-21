@@ -480,6 +480,7 @@ impl Source for FlowSource {
                 self.content.clone(),
                 options,
                 &self.host_fonts,
+                crate::fonts::Fonts::new(&self.content.fonts(), &self.host_fonts),
                 self.document,
             )
         })

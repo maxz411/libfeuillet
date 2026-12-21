@@ -188,8 +188,8 @@ impl<T> Viewport<T> {
             self.moving(|v| {
                 v.scroll.y = (page.y0 + y) * v.zoom;
                 if let Some(point) = to.point {
-                    let x = (page.x0 + point.x.clamp(0., page.width())) * v.zoom
-                        + v.logical_origin().x;
+                    let x =
+                        (page.x0 + point.x.clamp(0., page.width())) * v.zoom + v.logical_origin().x;
                     if !(0. ..f64::from(v.size.0)).contains(&x) {
                         v.scroll.x += x;
                     }

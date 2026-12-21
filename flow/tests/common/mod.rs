@@ -68,7 +68,7 @@ pub fn options() -> LayoutOptions {
 }
 
 pub fn lay_out(book: Book, options: &LayoutOptions) -> Arc<dyn Source> {
-    feuillet_flow::layout(Arc::new(book), options, &[font()])
+    feuillet_flow::layout(Arc::new(book), options, &[font()]).unwrap()
 }
 
 /// Text starting at source offset `at`.

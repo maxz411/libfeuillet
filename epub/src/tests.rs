@@ -905,8 +905,9 @@ fn local_books() {
             continue;
         };
         let start = std::time::Instant::now();
-        let laid = Epub::open(bytes.clone().into()).map(|book| {
-            feuillet_flow::layout(Arc::new(book), &Default::default(), &[]).page_count()
+        let laid = Epub::open(bytes.clone().into()).and_then(|book| {
+            feuillet_flow::layout(Arc::new(book), &Default::default(), &[])
+                .map(|source| source.page_count())
         });
         if let Ok(pages) = laid {
             eprintln!(

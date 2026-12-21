@@ -219,36 +219,22 @@ fn source(
         #[cfg(feature = "djvu")]
         Format::Djvu => crate::djvu::open(bytes),
         #[cfg(feature = "epub")]
-        Format::Epub => reflow(Arc::new(feuillet_epub::Epub::open(bytes)?), options),
+        Format::Epub => feuillet_flow::layout(
+            Arc::new(feuillet_epub::Epub::open(bytes)?),
+            &options.layout,
+            options.fonts,
+        ),
         #[cfg(feature = "markdown")]
-        Format::Markdown => reflow(
+        Format::Markdown => feuillet_flow::layout(
             Arc::new(feuillet_markdown::Markdown::parse(
                 &bytes,
                 options.resources,
             )),
-            options,
+            &options.layout,
+            options.fonts,
         ),
         format => Err(OpenError::Unsupported(format!("{format:?} isn't built in"))),
     }
-}
-
-/// Lays out an EPUB or Markdown document, refusing one whose text would
-/// have no face to be set in.
-#[cfg(any(feature = "epub", feature = "markdown"))]
-fn reflow(
-    content: Arc<dyn feuillet_flow::Content>,
-    options: &OpenOptions<'_>,
-) -> Result<Arc<dyn Source>, OpenError> {
-    if !feuillet_flow::has_faces(&*content, options.fonts) {
-        return Err(OpenError::Unsupported(
-            "no fonts to set the text in: pass fonts, or build with system-fonts".into(),
-        ));
-    }
-    Ok(feuillet_flow::layout(
-        content,
-        &options.layout,
-        options.fonts,
-    ))
 }
 
 #[cfg(test)]

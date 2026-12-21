@@ -576,7 +576,7 @@ fn laying_out_reads_only_image_headers() {
     let mut book = book(vec![vec![image("a.png", "A", Display::Block, 0)]]);
     book.resources.insert("a.png".into(), png(64, 32).into());
     let content = Arc::new(Counting(book, AtomicUsize::new(0)));
-    let source = feuillet_flow::layout(content.clone(), &options(), &[font()]);
+    let source = feuillet_flow::layout(content.clone(), &options(), &[font()]).unwrap();
     let reads = || content.1.load(Ordering::Relaxed);
     assert_eq!(reads(), 0, "laying out read a whole picture");
     let draw = |source: &dyn feuillet_page::Source| {

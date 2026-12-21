@@ -309,6 +309,12 @@ pub(crate) struct Piece {
     pixmap: OnceLock<Arc<Pixmap>>,
 }
 
+impl Piece {
+    fn bytes(&self) -> usize {
+        self.width as usize * self.height as usize * 4
+    }
+}
+
 /// Recently decoded pieces of pictures, by what they are a piece of.
 #[derive(Default)]
 struct Rasters(Mutex<RasterLru>);
@@ -326,6 +332,7 @@ struct PieceKey {
     region: PixelRect,
 }
 
+/// How much of the pictures decoded for earlier frames is kept.
 #[cfg(not(target_arch = "wasm32"))]
 const MAX_RASTER_BYTES: usize = 192 * 1024 * 1024;
 #[cfg(target_arch = "wasm32")]
@@ -359,44 +366,33 @@ impl Rasters {
         if area.is_zero_area() || !area.is_finite() {
             return Vec::new();
         }
-        // The coarsest power of two that still has a pixel per pixel shown,
-        // coarser only if what is shown wouldn't fit the cache.
+        // The coarsest power of two that still has a pixel per pixel shown:
+        // the transform alone decides it.
         let mut reduction = 1u32;
         while reduction < 1 << 12 && f64::from(reduction * 2) * shown <= 1. {
             reduction *= 2;
         }
-        let region = loop {
-            let cell = GRID * reduction;
-            let x0 = (area.x0.max(0.) as u32 / cell) * cell;
-            let y0 = (area.y0.max(0.) as u32 / cell) * cell;
-            let x1 = (area.x1.ceil() as u32)
-                .div_ceil(cell)
-                .saturating_mul(cell)
-                .min(width);
-            let y1 = (area.y1.ceil() as u32)
-                .div_ceil(cell)
-                .saturating_mul(cell)
-                .min(height);
-            let (w, h) = (x1.saturating_sub(x0), y1.saturating_sub(y0));
-            let bytes = w.div_ceil(reduction) as usize * h.div_ceil(reduction) as usize * 4;
-            if bytes <= MAX_RASTER_BYTES / 2 || reduction >= 1 << 12 {
-                break PixelRect {
-                    x: x0,
-                    y: y0,
-                    width: w,
-                    height: h,
-                };
-            }
-            reduction *= 2;
-        };
+        let cell = GRID * reduction;
+        let (x0, y0) = (
+            (area.x0.max(0.) as u32 / cell) * cell,
+            (area.y0.max(0.) as u32 / cell) * cell,
+        );
+        let x1 = (area.x1.ceil() as u32)
+            .div_ceil(cell)
+            .saturating_mul(cell)
+            .min(width);
+        let y1 = (area.y1.ceil() as u32)
+            .div_ceil(cell)
+            .saturating_mul(cell)
+            .min(height);
         // Cut on a grid of MAX_PIECE decoded pixels, a multiple of GRID.
         let tile = MAX_PIECE.saturating_mul(reduction);
-        let (x1, y1) = (region.x + region.width, region.y + region.height);
         let mut pieces = Vec::new();
-        let mut y = region.y;
+        let mut decoded = Vec::new();
+        let mut y = y0;
         while y < y1 {
             let bottom = ((y / tile).saturating_add(1)).saturating_mul(tile).min(y1);
-            let mut x = region.x;
+            let mut x = x0;
             while x < x1 {
                 let right = ((x / tile).saturating_add(1)).saturating_mul(tile).min(x1);
                 let part = PixelRect {
@@ -405,17 +401,41 @@ impl Rasters {
                     width: right - x,
                     height: bottom - y,
                 };
-                pieces.extend(self.piece(&**raster, reduction, part));
+                if let Some((piece, new)) = self.piece(&**raster, reduction, part) {
+                    if let Some(key) = new {
+                        decoded.push((key, piece.clone()));
+                    }
+                    pieces.push(piece);
+                }
                 x = right;
             }
             y = bottom;
         }
+        // The cap decides only which older pieces stay: never the ones this
+        // call draws.
+        if let Ok(mut lru) = self.0.lock() {
+            for (key, piece) in decoded {
+                lru.bytes += piece.bytes();
+                lru.pieces.push_back((key, piece));
+            }
+            while lru.bytes > MAX_RASTER_BYTES
+                && lru.pieces.len() > pieces.len()
+                && let Some((_, old)) = lru.pieces.pop_front()
+            {
+                lru.bytes -= old.bytes();
+            }
+        }
         pieces
     }
 
-    /// A region of a picture decoded at `reduction`, from the cache if it
-    /// was decoded lately.
-    fn piece(&self, raster: &dyn Raster, reduction: u32, region: PixelRect) -> Option<Arc<Piece>> {
+    /// A region of a picture decoded at `reduction`: from the cache if it was
+    /// decoded lately, or decoded now with the key to keep it under.
+    fn piece(
+        &self,
+        raster: &dyn Raster,
+        reduction: u32,
+        region: PixelRect,
+    ) -> Option<(Arc<Piece>, Option<PieceKey>)> {
         if region.width == 0 || region.height == 0 {
             return None;
         }
@@ -430,7 +450,7 @@ impl Rasters {
             let entry = lru.pieces.remove(i).unwrap();
             let piece = entry.1.clone();
             lru.pieces.push_back(entry);
-            return Some(piece);
+            return Some((piece, None));
         }
 
         let decoded = reduction.min(raster.max_reduction().max(1));
@@ -458,19 +478,7 @@ impl Rasters {
             height: h,
             pixmap: OnceLock::new(),
         });
-        let size = w as usize * h as usize * 4;
-        if let Ok(mut lru) = self.0.lock()
-            && size <= MAX_RASTER_BYTES / 2
-        {
-            while lru.bytes + size > MAX_RASTER_BYTES
-                && let Some((_, old)) = lru.pieces.pop_front()
-            {
-                lru.bytes -= old.width as usize * old.height as usize * 4;
-            }
-            lru.bytes += size;
-            lru.pieces.push_back((key, piece.clone()));
-        }
-        Some(piece)
+        Some((piece, Some(key)))
     }
 }
 
@@ -579,5 +587,53 @@ mod tests {
         );
         let at = |x: usize| pixels[(50 * 200 + x) * 4];
         assert_eq!((at(90), at(110)), (0, 255));
+    }
+
+    /// A picture that records the reductions it is decoded at.
+    struct Large(Mutex<Vec<u32>>);
+
+    impl Raster for Large {
+        fn size(&self) -> (u32, u32) {
+            (7000, 4000)
+        }
+        fn key(&self) -> u128 {
+            0x1a
+        }
+        fn max_reduction(&self) -> u32 {
+            1
+        }
+        fn render(
+            &self,
+            region: PixelRect,
+            reduction: u32,
+            out: &mut Vec<u8>,
+        ) -> Option<(u32, u32)> {
+            self.0.lock().unwrap().push(reduction);
+            let (w, h) = (
+                region.width.div_ceil(reduction),
+                region.height.div_ceil(reduction),
+            );
+            out.resize(w as usize * h as usize * 4, 255);
+            Some((w, h))
+        }
+    }
+
+    /// Shown pixel for pixel, a picture is decoded in full however much of
+    /// it is in view, even more than the cache keeps.
+    #[test]
+    fn decodes_at_the_shown_resolution_whatever_the_size() {
+        let large = Arc::new(Large(Mutex::default()));
+        let image = ImageOp {
+            raster: large.clone(),
+            transform: Affine::IDENTITY,
+        };
+        let rasters = Rasters::default();
+        let visible = Rect::new(0., 0., 7000., 4000.);
+        let pieces = rasters.pieces(&image, Affine::IDENTITY, visible);
+        let decoded: usize = pieces.iter().map(|p| p.bytes()).sum();
+        assert!(decoded > MAX_RASTER_BYTES / 2);
+        assert_eq!(decoded, 7000 * 4000 * 4);
+        assert!(large.0.lock().unwrap().iter().all(|&r| r == 1));
+        assert!(pieces.iter().all(|p| p.width.max(p.height) <= MAX_PIECE));
     }
 }
