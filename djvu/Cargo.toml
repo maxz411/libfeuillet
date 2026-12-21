@@ -1,0 +1,12 @@
+[package]
+name = "feuillet-djvu"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.92"
+description = "Pure Rust DjVu v3 decoder"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/maxz411/libfeuillet"
+keywords = ["djvu", "document", "decoder", "image", "wasm"]
+categories = ["multimedia::images", "parsing"]
+
+[dependencies]
