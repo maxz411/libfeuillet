@@ -756,4 +756,99 @@ fn render_into_preserves_stride_padding_sentinels_cold_and_cached() {
             .iter()
             .all(|&b| b == SENTINEL)
     );
+
+    // Cancelled renders (both pre-cancelled and cancelled concurrently mid-render)
+    // must also preserve every row's stride padding bytes and trailing guard bytes.
+    for page in [0, 1] {
+        for format in [PixelFormat::Rgba8, PixelFormat::Bgra8] {
+            let (w, h) = renderer.snapshot_dimensions(page, full, 101).unwrap();
+            let row_bytes = usize::from(w) * 4;
+            let stride = row_bytes + 108;
+            let trailing = 128;
+
+            let token = CancelToken::new();
+            token.cancel();
+            let mut buf = vec![SENTINEL; stride * usize::from(h) + trailing];
+            let mut target = RenderTarget {
+                pixels: &mut buf,
+                stride,
+                format,
+            };
+            let err = renderer
+                .render_into(page, full, 101, &mut target, Some(&token))
+                .unwrap_err();
+            assert_eq!(err, SnapshotError::Cancelled);
+            for y in 0..usize::from(h) {
+                assert!(
+                    buf[y * stride + row_bytes..(y + 1) * stride]
+                        .iter()
+                        .all(|&b| b == SENTINEL),
+                    "pre-cancelled stride padding clobbered on page={page} format={format:?} row={y}"
+                );
+            }
+            assert!(
+                buf[stride * usize::from(h)..]
+                    .iter()
+                    .all(|&b| b == SENTINEL),
+                "pre-cancelled trailing guard clobbered on page={page} format={format:?}"
+            );
+        }
+    }
+
+    // Complex page with concurrent cancellation mid-render at higher resolution
+    // so cancellation can hit during vello rasterization.
+    let (cw, ch) = renderer.snapshot_dimensions(1, full, 513).unwrap();
+    let crow_bytes = usize::from(cw) * 4;
+    let cstride = crow_bytes + 108;
+    let ctrailing = 128;
+    for delay_us in [0u64, 50, 200, 500, 1000] {
+        let token = CancelToken::new();
+        let cancel_handle = token.clone();
+        let canceller = std::thread::spawn(move || {
+            if delay_us > 0 {
+                std::thread::sleep(std::time::Duration::from_micros(delay_us));
+            }
+            cancel_handle.cancel();
+        });
+        let mut buf = vec![SENTINEL; cstride * usize::from(ch) + ctrailing];
+        // Stamp distinct per-row/per-byte pattern into padding to ensure restoration
+        // puts back the exact bytes, not just a constant.
+        for y in 0..usize::from(ch) {
+            for (i, b) in buf[y * cstride + crow_bytes..(y + 1) * cstride]
+                .iter_mut()
+                .enumerate()
+            {
+                *b = ((y.wrapping_mul(31) ^ i.wrapping_mul(17)) & 0xFF) as u8;
+            }
+        }
+        let mut target = RenderTarget {
+            pixels: &mut buf,
+            stride: cstride,
+            format: PixelFormat::Bgra8,
+        };
+        let res = renderer.render_into(1, full, 513, &mut target, Some(&token));
+        canceller.join().unwrap();
+        assert!(
+            matches!(res, Ok(_) | Err(SnapshotError::Cancelled)),
+            "unexpected render_into result: {res:?}"
+        );
+        for y in 0..usize::from(ch) {
+            for (i, &b) in buf[y * cstride + crow_bytes..(y + 1) * cstride]
+                .iter()
+                .enumerate()
+            {
+                let expected_byte = ((y.wrapping_mul(31) ^ i.wrapping_mul(17)) & 0xFF) as u8;
+                assert_eq!(
+                    b, expected_byte,
+                    "mid-render cancelled stride padding clobbered at row={y} byte={i} delay_us={delay_us}"
+                );
+            }
+        }
+        assert!(
+            buf[cstride * usize::from(ch)..]
+                .iter()
+                .all(|&b| b == SENTINEL),
+            "mid-render cancelled trailing guard clobbered delay_us={delay_us}"
+        );
+    }
 }
