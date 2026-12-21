@@ -1094,15 +1094,13 @@ fn at_least(width: f64, pixels_per_unit: f64, min_width: f64) -> f64 {
 }
 
 /// A display list's stroke as both renderers draw it, through `transform`
-/// to device pixels: never thinner than [`MIN_PATH_STROKE`].
+/// to device pixels: never thinner than [`MIN_PATH_STROKE`], and solid where
+/// [`stroke`] would be.
 pub(crate) fn listed_stroke(stroke: &Stroke, transform: Affine) -> Stroke {
-    let width = at_least(
-        stroke.width,
-        pixels_per_unit(transform, 1.),
-        MIN_PATH_STROKE,
-    );
+    let pixels_per_unit = pixels_per_unit(transform, 1.);
     Stroke {
-        width,
+        width: at_least(stroke.width, pixels_per_unit, MIN_PATH_STROKE),
+        dash_pattern: dashes(stroke.dash_pattern.iter().copied(), pixels_per_unit),
         ..stroke.clone()
     }
 }
@@ -1110,25 +1108,27 @@ pub(crate) fn listed_stroke(stroke: &Stroke, transform: Affine) -> Stroke {
 pub(crate) fn stroke(props: &StrokeProps, transform: Affine, min_width: f64, scale: f64) -> Stroke {
     let pixels_per_unit = pixels_per_unit(transform, scale);
     let width = at_least(f64::from(props.line_width), pixels_per_unit, min_width);
-    // A dash pattern far below a pixel is solid to the eye and endless to dash.
-    let period: f32 = props.dash_array.iter().map(|dash| dash.abs()).sum();
-    let dash_pattern = if f64::from(period) * pixels_per_unit >= 0.1 {
-        props
-            .dash_array
-            .iter()
-            .map(|dash| f64::from(*dash))
-            .collect()
-    } else {
-        Dashes::new()
-    };
     Stroke {
         width,
         join: props.line_join,
         miter_limit: f64::from(props.miter_limit),
         start_cap: props.line_cap,
         end_cap: props.line_cap,
-        dash_pattern,
+        dash_pattern: dashes(
+            props.dash_array.iter().map(|&d| f64::from(d)),
+            pixels_per_unit,
+        ),
         dash_offset: f64::from(props.dash_offset),
+    }
+}
+
+/// A dash pattern far below a pixel is solid to the eye and endless to dash.
+fn dashes(pattern: impl Iterator<Item = f64> + Clone, pixels_per_unit: f64) -> Dashes {
+    let period: f64 = pattern.clone().map(f64::abs).sum();
+    if period * pixels_per_unit >= 0.1 {
+        pattern.collect()
+    } else {
+        Dashes::new()
     }
 }
 
