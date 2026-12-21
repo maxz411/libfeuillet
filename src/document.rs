@@ -193,8 +193,10 @@ impl Document {
     /// displayed page points from the page's top left. An empty list shows the
     /// opened PDF again. The displayed layer is never saved: [`Document::save`]
     /// takes its own edits, so it can include things shown only here, such as
-    /// a stroke still being drawn. If the file can't be edited or an edit
-    /// doesn't apply, returns the reason and leaves the document as it was.
+    /// a stroke still being drawn. If the file can't be edited, an edit
+    /// doesn't apply, or the PDF with the layer doesn't read back as the
+    /// opened one with exactly these edits, returns the reason and leaves the
+    /// document, and hit-testing, as they were.
     pub fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
         let layer = Arc::new(self.user_layer(edits)?);
         if layer.edits.is_empty() {
@@ -203,44 +205,84 @@ impl Document {
             return Ok(());
         }
         // Write the update while the PDF shown is still there, so a layer that
-        // doesn't apply leaves the document, and hit-testing, as they were.
-        // It's written for where the arena puts it once that PDF is released;
-        // the PDF shown pins the arena's tail until then.
+        // doesn't apply leaves the document as it was. It's written for where
+        // the arena puts it once that PDF is released; the PDF shown pins the
+        // arena's tail until then.
         let releasing = !self.layer.edits.is_empty() && Arc::strong_count(&self.pdf) == 1;
         let offset = self.arena.next_offset(usize::from(releasing));
-        let mut ready = Some(layer.update(&self.source, offset, None)?);
+        let update = layer.write(&self.source, offset, None)?;
 
         // Drop the PDF shown, and everything read from it, first: its view of
         // the arena would keep the arena from reusing the tail it holds.
+        let previous = std::mem::take(&mut self.layer);
         self.pdf = self.source.clone();
-        self.layer = Arc::default();
+        match self.show(&layer, Some((offset, update))) {
+            Ok(pdf) => {
+                self.pdf = pdf;
+                self.layer = layer;
+                Ok(())
+            }
+            Err(error) => {
+                // The refused PDF is gone, so the previous layer's update goes
+                // where it did: written and verified again, as it was before.
+                if !previous.edits.is_empty()
+                    && let Ok(pdf) = self.show(&previous, None)
+                {
+                    self.pdf = pdf;
+                    self.layer = previous;
+                }
+                Err(error)
+            }
+        }
+    }
+
+    /// The PDF with `layer` over the arena, verified to read as the opened
+    /// PDF with exactly the layer's edits. `ready` is the layer's update if
+    /// it was already written, with the offset it was written for.
+    fn show(
+        &mut self,
+        layer: &Layer,
+        mut ready: Option<(usize, hayro_edit::Update)>,
+    ) -> Result<Arc<Pdf>, EditError> {
+        let mut written = None;
         let mut error = None;
-        let view = self.arena.append_with(|at| match ready.take() {
-            Some(bytes) if at == offset => bytes,
-            // Another holder let go of the shown PDF meanwhile, or the update
-            // didn't fit: write it again for where it goes.
-            _ => layer.update(&self.source, at, None).unwrap_or_else(|e| {
-                error = Some(e);
-                Vec::new()
-            }),
+        let view = self.arena.append_with(|at| {
+            let update = match ready.take() {
+                Some((offset, update)) if offset == at => Ok(update),
+                // Another holder let go of the shown PDF meanwhile, or the
+                // update didn't fit: write it again for where it goes.
+                _ => layer.write(&self.source, at, None),
+            };
+            match update {
+                Ok(hayro_edit::Update { bytes, expected }) => {
+                    written = Some(expected);
+                    bytes
+                }
+                Err(e) => {
+                    error = Some(e);
+                    Vec::new()
+                }
+            }
         });
         if let Some(error) = error {
             return Err(error);
         }
+        let expected = written.ok_or(EditError::Damaged)?;
         let pdf = match self.source.encryption() {
             Some(encryption) => Pdf::new_with_encryption(view, &encryption),
             None => Pdf::new(view),
-        };
-        self.pdf = Arc::new(pdf.map_err(|_| EditError::Damaged)?);
-        self.layer = layer;
-        Ok(())
+        }
+        .map_err(|_| EditError::Damaged)?;
+        expected.verify(&self.source, &pdf)?;
+        Ok(Arc::new(pdf))
     }
 
     /// The file to save: the opened bytes followed by one incremental update
     /// holding `edits` (in displayed page points, as for
     /// [`Document::set_layer`]), with `modified` (Unix seconds) as each written
-    /// annotation's `/M`. With no edits, the opened bytes. The displayed layer
-    /// is neither read nor changed.
+    /// annotation's `/M`, verified to read back as the opened file with
+    /// exactly these edits. With no edits, the opened bytes. The displayed
+    /// layer is neither read nor changed.
     pub fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
         self.user_layer(edits)?.apply(&self.source, Some(modified))
     }
