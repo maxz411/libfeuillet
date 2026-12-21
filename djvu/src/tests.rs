@@ -80,7 +80,7 @@ fn single_page_djvu_jb2_text_and_links() {
         ],
     ));
 
-    let doc = Document::open(&file).unwrap();
+    let doc = Document::open(file.as_slice()).unwrap();
     assert_eq!(doc.page_count(), 1);
     assert!(doc.outline().unwrap().is_none());
     let info = doc.page_info(0).unwrap();
@@ -191,7 +191,7 @@ fn bundled_djvm_lazy_open_shared_djbz_navm_and_incl() {
     );
 
     // Document::open must succeed lazily without touching page 1's bad Sjbz.
-    let doc = Document::open(&file).unwrap();
+    let doc = Document::open(file.as_slice()).unwrap();
     assert_eq!(doc.page_count(), 2);
 
     // Outline resolves both `#1` and `#p2.djvu`.
@@ -272,7 +272,7 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
     page_chunks.extend(fg_chunks);
 
     let file = att_djvu(&form(b"DJVU", &page_chunks));
-    let doc = Document::open(&file).unwrap();
+    let doc = Document::open(file.as_slice()).unwrap();
     let page = doc.page(0).unwrap();
 
     // Decode layers individually (caller-managed LRU pattern) and composite via free `render_region`.
@@ -358,7 +358,7 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
         b"BM44",
         &build_dc_iw44_chunks(b"BM44", 32, 32, true, Some(true), None, None, None),
     ));
-    let bright_doc = Document::open(&bright_gray).unwrap();
+    let bright_doc = Document::open(bright_gray.as_slice()).unwrap();
     let bright_bg = bright_doc
         .page(0)
         .unwrap()
@@ -367,7 +367,7 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
         .unwrap();
     assert!(!bright_bg.is_color());
     let bright_img = bright_doc.page(0).unwrap().render(1).unwrap();
-    let dark_img = Document::open(&dark_gray)
+    let dark_img = Document::open(dark_gray.as_slice())
         .unwrap()
         .page(0)
         .unwrap()
@@ -412,7 +412,7 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
         b"DJVU",
         &[info_chunk(32, 32, 300, 22, Rotation::Rot0), fgbz_sjbz, fgbz],
     ));
-    let fgbz_doc = Document::open(&fgbz_file).unwrap();
+    let fgbz_doc = Document::open(fgbz_file.as_slice()).unwrap();
     let fgbz_img = fgbz_doc.page(0).unwrap().render(1).unwrap();
     let p_red = ((9 * 32 + 5) * 4) as usize;
     let p_grn = ((9 * 32 + 17) * 4) as usize;
@@ -492,7 +492,7 @@ fn all_four_rotations_pixels_tiles_text_and_links() {
                 anta,
             ],
         ));
-        let doc = Document::open(&file).unwrap();
+        let doc = Document::open(file.as_slice()).unwrap();
         let info = doc.page_info(0).unwrap();
         assert_eq!(
             info.display_size(),
@@ -563,7 +563,7 @@ fn error_paths_and_limits() {
     let dirm_indirect = chunk(b"DIRM", &[0x01, 0x00, 0x01, 0x00, 0x00, 0x00]);
     let indirect_file = att_djvu(&form(b"DJVM", &[dirm_indirect]));
     assert!(matches!(
-        Document::open(&indirect_file),
+        Document::open(indirect_file.as_slice()),
         Err(Error::UnsupportedIndirectDocument)
     ));
 
@@ -576,7 +576,7 @@ fn error_paths_and_limits() {
                 chunk(bad_id, &[1, 2, 3, 4]),
             ],
         ));
-        let doc = Document::open(&f).unwrap();
+        let doc = Document::open(f.as_slice()).unwrap();
         assert!(
             matches!(
                 doc.page(0).unwrap().decode_layers(),
@@ -605,7 +605,7 @@ fn error_paths_and_limits() {
         ],
         None,
     );
-    let doc = Document::open(&cyc).unwrap();
+    let doc = Document::open(cyc.as_slice()).unwrap();
     assert!(matches!(
         doc.page(0).unwrap().decode_layers(),
         Err(Error::InvalidInclude(_))
@@ -621,7 +621,7 @@ fn error_paths_and_limits() {
         ..Limits::default()
     };
     assert!(matches!(
-        Document::open_with_limits(&f, tight),
+        Document::open_with_limits(f.as_slice(), tight),
         Err(Error::LimitExceeded(_))
     ));
 

@@ -33,6 +33,7 @@ pub mod fixtures;
 mod tests;
 
 use std::collections::HashMap;
+use std::ops::Range;
 use std::sync::{Arc, OnceLock};
 
 pub use anno::{Link, LinkArea, PageAnnotations};
@@ -81,41 +82,43 @@ impl Default for Limits {
     }
 }
 
-struct PageEntry<'a> {
+struct PageEntry {
     id: Option<String>,
     name: Option<String>,
     title: Option<String>,
     info: PageInfo,
-    /// Borrowed payload of this page's `FORM:DJVU` (after the 4-byte `DJVU` form ID).
-    form_data: &'a [u8],
+    /// Where the payload of this page's `FORM:DJVU` (after the 4-byte `DJVU` form ID) is in
+    /// the document's bytes.
+    form_data: Range<usize>,
 }
 
-struct SharedComponent<'a> {
-    form_data: &'a [u8],
+struct SharedComponent {
+    form_data: Range<usize>,
     /// Lazily decoded shared `Djbz` dictionary (resolved at most once per document).
     dict_cache: OnceLock<Result<Option<Arc<Jb2Dictionary>>>>,
 }
 
-/// An opened DjVu document borrowing its underlying byte slice.
+/// An opened DjVu document, holding its bytes.
 ///
 /// Opening parses only the `DIRM` directory and each page's 10-byte `INFO` chunk;
 /// no pixel or text streams are decoded until requested. `Document` is `Send + Sync`
 /// with no global state.
-pub struct Document<'a> {
+pub struct Document {
+    data: Arc<[u8]>,
     limits: Limits,
-    pages: Vec<PageEntry<'a>>,
-    shared: Vec<SharedComponent<'a>>,
+    pages: Vec<PageEntry>,
+    shared: Vec<SharedComponent>,
     shared_by_id: HashMap<String, usize>,
     page_by_id: HashMap<String, usize>,
-    navm_chunk: Option<&'a [u8]>,
+    navm_chunk: Option<Range<usize>>,
     shared_anno_indices: Vec<usize>,
 }
 
 // Compile-time assertion that `Document`, `Page`, and all layer types are `Send + Sync`.
 const _: fn() = || {
     fn assert_send_sync<T: Send + Sync>() {}
-    assert_send_sync::<Document<'static>>();
-    assert_send_sync::<Page<'static, 'static>>();
+    assert_send_sync::<Document>();
+    assert_send_sync::<Page<'static>>();
     assert_send_sync::<PageLayers>();
     assert_send_sync::<Jb2Mask>();
     assert_send_sync::<Jb2Dictionary>();
@@ -123,28 +126,31 @@ const _: fn() = || {
     assert_send_sync::<FgLayer>();
 };
 
-impl<'a> Document<'a> {
+impl Document {
     /// Opens a DjVu document from bytes using [`Limits::default()`].
     ///
     /// Parses only the document directory (`DIRM`) and each page's `INFO` chunk.
-    pub fn open(data: &'a [u8]) -> Result<Self> {
+    pub fn open(data: impl Into<Arc<[u8]>>) -> Result<Self> {
         Self::open_with_limits(data, Limits::default())
     }
 
     /// Opens a DjVu document from bytes with custom resource [`Limits`].
-    pub fn open_with_limits(data: &'a [u8], limits: Limits) -> Result<Self> {
-        let (form_type, body) = parse_root_form(data)?;
+    pub fn open_with_limits(data: impl Into<Arc<[u8]>>, limits: Limits) -> Result<Self> {
+        let data: Arc<[u8]> = data.into();
+        let (form_type, body) = parse_root_form(&data)?;
+        let form_data = range_in(&data, body);
         match &form_type {
             b"DJVU" => {
                 let info = extract_page_info(body, limits.max_page_pixels)?;
                 Ok(Self {
+                    data,
                     limits,
                     pages: vec![PageEntry {
                         id: None,
                         name: None,
                         title: None,
                         info,
-                        form_data: body,
+                        form_data: form_data.clone(),
                     }],
                     shared: Vec::new(),
                     shared_by_id: HashMap::new(),
@@ -153,18 +159,19 @@ impl<'a> Document<'a> {
                     shared_anno_indices: Vec::new(),
                 })
             }
-            b"DJVM" => Self::open_djvm(data, body, limits),
+            b"DJVM" => Self::open_djvm(data, limits),
             b"PM44" | b"BM44" => {
                 // Standalone IW44 photo/grayscale image (single page without INFO).
                 let info = extract_iw44_standalone_info(body, limits.max_page_pixels)?;
                 Ok(Self {
+                    data,
                     limits,
                     pages: vec![PageEntry {
                         id: None,
                         name: None,
                         title: None,
                         info,
-                        form_data: body,
+                        form_data: form_data.clone(),
                     }],
                     shared: Vec::new(),
                     shared_by_id: HashMap::new(),
@@ -180,7 +187,9 @@ impl<'a> Document<'a> {
         }
     }
 
-    fn open_djvm(file: &'a [u8], djvm_body: &'a [u8], limits: Limits) -> Result<Self> {
+    fn open_djvm(data: Arc<[u8]>, limits: Limits) -> Result<Self> {
+        let file = &data[..];
+        let (_, djvm_body) = parse_root_form(file)?;
         let mut iter = ChunkIter::new(djvm_body);
         let first = iter
             .next()
@@ -198,7 +207,7 @@ impl<'a> Document<'a> {
         for chunk_res in iter {
             let chunk = chunk_res?;
             if &chunk.id == b"NAVM" {
-                navm_chunk = Some(chunk.data);
+                navm_chunk = Some(range_in(file, chunk.data));
                 break;
             }
             if &chunk.id == b"FORM" {
@@ -241,7 +250,7 @@ impl<'a> Document<'a> {
                         name: entry.name,
                         title: entry.title,
                         info,
-                        form_data: comp_body,
+                        form_data: range_in(file, comp_body),
                     });
                 }
                 ComponentKind::Included | ComponentKind::SharedAnno => {
@@ -254,7 +263,7 @@ impl<'a> Document<'a> {
                         shared_anno_indices.push(sidx);
                     }
                     shared.push(SharedComponent {
-                        form_data: comp_body,
+                        form_data: range_in(file, comp_body),
                         dict_cache: OnceLock::new(),
                     });
                 }
@@ -265,6 +274,7 @@ impl<'a> Document<'a> {
         }
 
         Ok(Self {
+            data,
             limits,
             pages,
             shared,
@@ -297,7 +307,7 @@ impl<'a> Document<'a> {
     }
 
     /// Returns a lightweight handle to page `index` (0-based).
-    pub fn page(&self, index: usize) -> Result<Page<'_, 'a>> {
+    pub fn page(&self, index: usize) -> Result<Page<'_>> {
         let entry = self.pages.get(index).ok_or(Error::PageOutOfBounds {
             index,
             count: self.pages.len(),
@@ -311,7 +321,7 @@ impl<'a> Document<'a> {
 
     /// Parses and returns the document outline (`NAVM`), if present.
     pub fn outline(&self) -> Result<Option<Vec<OutlineItem>>> {
-        let Some(navm_data) = self.navm_chunk else {
+        let Some(navm_data) = self.navm_chunk.clone().map(|range| &self.data[range]) else {
             return Ok(None);
         };
         let items = navm::parse_navm(
@@ -391,7 +401,7 @@ impl<'a> Document<'a> {
             let mut parent_dict: Option<Arc<Jb2Dictionary>> = None;
             let mut djbz_data: Option<&[u8]> = None;
 
-            for chunk_res in ChunkIter::new(comp.form_data) {
+            for chunk_res in ChunkIter::new(self.form(&comp.form_data)) {
                 let chunk = chunk_res?;
                 match &chunk.id {
                     b"INCL" => {
@@ -429,7 +439,7 @@ impl<'a> Document<'a> {
         sidx: usize,
         depth: usize,
         visited: &mut Vec<usize>,
-        out: &mut Vec<(&'a [u8], bool)>,
+        out: &mut Vec<(&'b [u8], bool)>,
     ) -> Result<()> {
         if depth > self.limits.max_incl_depth {
             return Err(Error::LimitExceeded("INCL recursion depth"));
@@ -444,7 +454,7 @@ impl<'a> Document<'a> {
         };
         visited.push(sidx);
         let res = (|| -> Result<()> {
-            for chunk_res in ChunkIter::new(comp.form_data) {
+            for chunk_res in ChunkIter::new(self.form(&comp.form_data)) {
                 let chunk = chunk_res?;
                 match &chunk.id {
                     b"INCL" => {
@@ -464,6 +474,12 @@ impl<'a> Document<'a> {
         res
     }
 
+    /// The bytes at `range` of the document.
+    #[inline]
+    fn form(&self, range: &Range<usize>) -> &[u8] {
+        &self.data[range.clone()]
+    }
+
     #[inline]
     fn jb2_limits(&self) -> Jb2Limits {
         Jb2Limits {
@@ -475,13 +491,18 @@ impl<'a> Document<'a> {
 }
 
 /// Lightweight handle to a single page in a [`Document`].
-pub struct Page<'doc, 'a> {
-    doc: &'doc Document<'a>,
+pub struct Page<'doc> {
+    doc: &'doc Document,
     index: usize,
-    entry: &'doc PageEntry<'a>,
+    entry: &'doc PageEntry,
 }
 
-impl<'doc, 'a> Page<'doc, 'a> {
+impl<'doc> Page<'doc> {
+    #[inline]
+    fn form_data(&self) -> &'doc [u8] {
+        self.doc.form(&self.entry.form_data)
+    }
+
     /// 0-based page index in the document.
     #[inline]
     pub fn index(&self) -> usize {
@@ -510,7 +531,7 @@ impl<'doc, 'a> Page<'doc, 'a> {
     /// the chunk headers without decoding anything: enough to tell which layers a page has
     /// and whether it uses a codec this decoder lacks.
     pub fn chunk_ids(&self) -> Result<Vec<[u8; 4]>> {
-        ChunkIter::new(self.entry.form_data)
+        ChunkIter::new(self.form_data())
             .map(|chunk| chunk.map(|chunk| chunk.id))
             .collect()
     }
@@ -521,7 +542,7 @@ impl<'doc, 'a> Page<'doc, 'a> {
         let mut dict: Option<Arc<Jb2Dictionary>> = None;
         let mut sjbz_data: Option<&[u8]> = None;
 
-        for chunk_res in ChunkIter::new(self.entry.form_data) {
+        for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
             match &chunk.id {
                 b"INCL" => {
@@ -559,7 +580,7 @@ impl<'doc, 'a> Page<'doc, 'a> {
     /// Decodes the page's IW44 background layer (`BG44`, `PM44`, or `BM44`) as wavelet coefficients.
     pub fn decode_background(&self) -> Result<Option<Iw44Image>> {
         let mut bg_chunks: Vec<&[u8]> = Vec::new();
-        for chunk_res in ChunkIter::new(self.entry.form_data) {
+        for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
             match &chunk.id {
                 b"BG44" | b"PM44" | b"BM44" => bg_chunks.push(chunk.data),
@@ -586,7 +607,7 @@ impl<'doc, 'a> Page<'doc, 'a> {
         let mut fg44_chunks: Vec<&[u8]> = Vec::new();
         let mut fgbz_data: Option<&[u8]> = None;
 
-        for chunk_res in ChunkIter::new(self.entry.form_data) {
+        for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
             match &chunk.id {
                 b"FG44" => fg44_chunks.push(chunk.data),
@@ -643,7 +664,7 @@ impl<'doc, 'a> Page<'doc, 'a> {
 
     /// Decodes the hidden text layer (`TXTa` or `TXTz`) for this page, if present.
     pub fn text(&self) -> Result<Option<PageText>> {
-        for chunk_res in ChunkIter::new(self.entry.form_data) {
+        for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
             match &chunk.id {
                 b"TXTa" => {
@@ -680,7 +701,7 @@ impl<'doc, 'a> Page<'doc, 'a> {
                 .collect_shared_annotations(sidx, 1, &mut visited, &mut chunks)?;
         }
 
-        for chunk_res in ChunkIter::new(self.entry.form_data) {
+        for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
             match &chunk.id {
                 b"INCL" => {
@@ -711,6 +732,12 @@ impl<'doc, 'a> Page<'doc, 'a> {
     pub fn links(&self) -> Result<Vec<Link>> {
         Ok(self.annotations()?.links)
     }
+}
+
+/// Where `sub`, a slice of `base`, starts and ends in it.
+fn range_in(base: &[u8], sub: &[u8]) -> Range<usize> {
+    let start = sub.as_ptr() as usize - base.as_ptr() as usize;
+    start..start + sub.len()
 }
 
 fn parse_incl_id(data: &[u8]) -> &str {

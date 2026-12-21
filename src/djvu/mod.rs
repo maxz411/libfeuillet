@@ -4,10 +4,9 @@
 //!
 //! - **Open** reads the document directory, each page's `INFO` chunk and its
 //!   chunk headers, and nothing else. A page is `width * 72 / dpi` by
-//!   `height * 72 / dpi` points, turned by the chunk's rotation. A file with
-//!   no pages, an indirect (multi-file) document, or a page with a layer in a
-//!   codec the decoder lacks (`Smmr`, `BGjp`, `FGjp`) is
-//!   [`OpenError::Damaged`].
+//!   `height * 72 / dpi` points, turned by the chunk's rotation. An indirect
+//!   (multi-file) document is [`OpenError::Unsupported`]; a file with no
+//!   pages is [`OpenError::Damaged`].
 //! - **Drawing** a page is one [`ImageOp`] covering it, whose [`Raster`] is
 //!   the page composited from its layers (background, then foreground
 //!   through the mask) at the page's pixel size, with `max_reduction` 8.
@@ -16,7 +15,10 @@
 //!   coefficients of each layer once per page, kept in a cache shared by the
 //!   document's pages that evicts least recently used pages above 256 MiB
 //!   natively and 64 MiB in a browser, and always keeps the page being
-//!   drawn. The requested region is composited straight from those layers at
+//!   drawn. A layer in a codec the decoder lacks (`Smmr`, `BGjp`, `FGjp`) is
+//!   left out of its page: without its mask or background the page shows
+//!   what remains on white, and without its foreground colours the mask
+//!   draws in black. The requested region is composited straight from those layers at
 //!   the requested reduction, so a thumbnail never composites full
 //!   resolution. A shared shape dictionary is decoded once and kept for the
 //!   document's lifetime.
@@ -59,9 +61,7 @@ struct Djvu {
 }
 
 struct Inner {
-    /// Borrows `_bytes`. Declared first so it is dropped first.
-    doc: djvu::Document<'static>,
-    _bytes: Arc<[u8]>,
+    doc: djvu::Document,
     /// Distinguishes this document's rasters from every other's in the process.
     id: u64,
     pages: Vec<PageMeta>,
@@ -78,28 +78,18 @@ struct PageMeta {
 
 impl Djvu {
     fn open(bytes: Arc<[u8]>) -> Result<Self, OpenError> {
-        // SAFETY: the slice lives in the `Arc`'s heap allocation, which never
-        // moves and is never written. `Inner` keeps the `Arc` and drops the
-        // document before it, and the `'static` borrow never leaves `Inner`:
-        // everything this module takes out of the document is owned.
-        let data: &'static [u8] = unsafe { &*(&*bytes as *const [u8]) };
-        let doc = djvu::Document::open(data).map_err(damaged)?;
+        let doc = djvu::Document::open(bytes).map_err(open_error)?;
         if doc.is_empty() {
             return Err(OpenError::Damaged("the document has no pages".into()));
         }
         let pages = (0..doc.page_count())
             .map(|index| {
-                let page = doc.page(index).map_err(damaged)?;
+                let page = doc.page(index).map_err(open_error)?;
                 let mut has_image = false;
-                for id in page.chunk_ids().map_err(damaged)? {
+                for id in page.chunk_ids().map_err(open_error)? {
                     match &id {
-                        b"BG44" | b"FG44" | b"PM44" | b"BM44" => has_image = true,
-                        b"Smmr" | b"BGjp" | b"FGjp" => {
-                            return Err(OpenError::Damaged(format!(
-                                "page {} has a {} layer, which isn't supported",
-                                index + 1,
-                                String::from_utf8_lossy(&id)
-                            )));
+                        b"BG44" | b"FG44" | b"PM44" | b"BM44" | b"BGjp" | b"FGjp" => {
+                            has_image = true;
                         }
                         _ => {}
                     }
@@ -119,7 +109,6 @@ impl Djvu {
         Ok(Self {
             inner: Arc::new(Inner {
                 doc,
-                _bytes: bytes,
                 id: NEXT_ID.fetch_add(1, Ordering::Relaxed),
                 pages,
                 cache: Mutex::new(LayerCache::default()),
@@ -144,8 +133,29 @@ impl Djvu {
     }
 }
 
-fn damaged(error: djvu::Error) -> OpenError {
-    OpenError::Damaged(error.to_string())
+fn open_error(error: djvu::Error) -> OpenError {
+    match error {
+        djvu::Error::UnsupportedIndirectDocument => OpenError::Unsupported(
+            "indirect (multi-file) DjVu documents aren't supported yet".into(),
+        ),
+        other => OpenError::Damaged(other.to_string()),
+    }
+}
+
+/// A page's layers, leaving out any in a codec the decoder lacks.
+fn decode_layers(page: &djvu::Page<'_>) -> Result<djvu::PageLayers, djvu::Error> {
+    fn unless_unsupported<T>(layer: Result<T, djvu::Error>, absent: T) -> Result<T, djvu::Error> {
+        match layer {
+            Err(djvu::Error::UnsupportedFormat(_)) => Ok(absent),
+            layer => layer,
+        }
+    }
+    Ok(djvu::PageLayers {
+        info: page.info(),
+        mask: unless_unsupported(page.decode_mask(), None)?,
+        background: unless_unsupported(page.decode_background(), None)?,
+        foreground: unless_unsupported(page.decode_foreground(), djvu::FgLayer::SolidBlack)?,
+    })
 }
 
 /// 72 / dpi, with the decoder's 300 dpi for a page that gives none.
@@ -468,7 +478,7 @@ impl Inner {
         };
         let layers = slot
             .get_or_init(|| {
-                let layers = self.doc.page(page).and_then(|page| page.decode_layers());
+                let layers = self.doc.page(page).and_then(|page| decode_layers(&page));
                 layers.ok().map(Arc::new)
             })
             .clone();

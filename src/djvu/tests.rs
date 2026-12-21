@@ -133,7 +133,7 @@ fn open_bytes(file: Vec<u8>) -> Djvu {
     Djvu::open(Arc::from(file)).unwrap()
 }
 
-fn open_error(file: Vec<u8>) -> OpenError {
+fn refusal(file: Vec<u8>) -> OpenError {
     match Djvu::open(Arc::from(file)) {
         Ok(_) => panic!("opened"),
         Err(error) => error,
@@ -156,46 +156,112 @@ fn render(raster: &dyn Raster, region: PixelRect, reduction: u32) -> (u32, u32, 
     (w, h, out)
 }
 
-/// A 203 by 149 compound page: a background, a mask of squares in three
-/// colours, turned by `rotation`.
-fn compound_page(rotation: Rotation) -> Vec<u8> {
-    let (w, h) = (203, 149);
+/// Which layers a synthetic page has; each takes another path through the compositor.
+#[derive(Clone, Copy, Debug)]
+enum Layers {
+    /// A mask in black on white.
+    Bilevel,
+    /// A background, and a mask coloured blit by blit.
+    Palette,
+    /// A background, and a mask through a foreground image.
+    Compound,
+    /// A background only.
+    Photo,
+}
+
+const ROTATIONS: [Rotation; 4] = [
+    Rotation::Rot0,
+    Rotation::Rot90Cw,
+    Rotation::Rot180,
+    Rotation::Rot90Ccw,
+];
+
+/// Page sizes that aren't multiples of any reduction.
+const SIZES: [(i32, i32); 2] = [(203, 149), (197, 131)];
+
+/// A `w` by `h` page with `layers`, its squares off any reduction's grid, turned by
+/// `rotation`.
+fn synthetic_page(layers: Layers, w: i32, h: i32, rotation: Rotation) -> Vec<u8> {
     let mut blits = Vec::new();
     let mut indices = Vec::new();
-    for row in 0..8 {
-        for col in 0..12 {
-            blits.push(square(4 + col * 16, 4 + row * 18, h));
+    for row in 0..(h - 12) / 19 {
+        for col in 0..(w - 12) / 17 {
+            blits.push(square(3 + col * 17, 5 + row * 19, h));
             indices.push(((row + col) % 3) as u16);
         }
     }
-    let mut chunks = vec![
-        info_chunk(w as u16, h as u16, 300, 22, rotation),
-        build_sjbz(w as usize, h as usize, 0, &blits),
-        build_fgbz(&[[200, 0, 0], [0, 120, 0], [0, 0, 220]], Some(&indices)),
-    ];
-    chunks.extend(build_dc_iw44_chunks(
-        b"BG44",
-        68,
-        50,
-        false,
-        Some(false),
-        Some(true),
-        None,
-        None,
-    ));
+    let mut chunks = vec![info_chunk(w as u16, h as u16, 300, 22, rotation)];
+    if !matches!(layers, Layers::Photo) {
+        chunks.push(build_sjbz(w as usize, h as usize, 0, &blits));
+    }
+    if matches!(layers, Layers::Palette) {
+        chunks.push(build_fgbz(
+            &[[200, 0, 0], [0, 120, 0], [0, 0, 220]],
+            Some(&indices),
+        ));
+    }
+    if !matches!(layers, Layers::Bilevel) {
+        let (bw, bh) = ((w as u32).div_ceil(3) as u16, (h as u32).div_ceil(3) as u16);
+        chunks.extend(build_dc_iw44_chunks(
+            b"BG44",
+            bw,
+            bh,
+            false,
+            Some(false),
+            Some(true),
+            None,
+            None,
+        ));
+    }
+    if matches!(layers, Layers::Compound) {
+        let (fw, fh) = (
+            (w as u32).div_ceil(12) as u16,
+            (h as u32).div_ceil(12) as u16,
+        );
+        chunks.extend(build_dc_iw44_chunks(
+            b"FG44",
+            fw,
+            fh,
+            false,
+            Some(true),
+            None,
+            Some(false),
+            None,
+        ));
+    }
     att_djvu(&form(b"DJVU", &chunks))
+}
+
+fn compound_page(rotation: Rotation) -> Vec<u8> {
+    synthetic_page(Layers::Palette, 203, 149, rotation)
+}
+
+const ALL_LAYERS: [Layers; 4] = [
+    Layers::Bilevel,
+    Layers::Palette,
+    Layers::Compound,
+    Layers::Photo,
+];
+
+fn whole(raster: &dyn Raster) -> PixelRect {
+    let (width, height) = raster.size();
+    PixelRect {
+        x: 0,
+        y: 0,
+        width,
+        height,
+    }
 }
 
 #[test]
 fn regions_match_the_decoders_full_page_at_every_reduction() {
-    for rotation in [
-        Rotation::Rot0,
-        Rotation::Rot90Cw,
-        Rotation::Rot180,
-        Rotation::Rot90Ccw,
-    ] {
-        let file = compound_page(rotation);
-        let reference = feuillet_djvu::Document::open(&file).unwrap();
+    for (layers, (pw, ph), rotation) in ALL_LAYERS
+        .into_iter()
+        .flat_map(|l| SIZES.into_iter().map(move |s| (l, s)))
+        .flat_map(|(l, s)| ROTATIONS.into_iter().map(move |r| (l, s, r)))
+    {
+        let file = synthetic_page(layers, pw, ph, rotation);
+        let reference = feuillet_djvu::Document::open(file.as_slice()).unwrap();
         let source = open_bytes(file.clone());
         let raster = raster(&source, 0);
         let (w, h) = raster.size();
@@ -203,18 +269,12 @@ fn regions_match_the_decoders_full_page_at_every_reduction() {
         assert_eq!(raster.max_reduction(), 8);
         for reduction in [1, 2, 4, 8] {
             let full = reference.page(0).unwrap().render(reduction).unwrap();
-            let whole = render(
-                &*raster,
-                PixelRect {
-                    x: 0,
-                    y: 0,
-                    width: w,
-                    height: h,
-                },
-                reduction,
-            );
+            let whole = render(&*raster, whole(&*raster), reduction);
             assert_eq!((whole.0, whole.1), (full.width, full.height));
-            assert_eq!(whole.2, full.data, "{rotation:?} at 1/{reduction}");
+            assert_eq!(
+                whole.2, full.data,
+                "{layers:?} {rotation:?} at 1/{reduction}"
+            );
             // Tiles of 64 pixels, the last ones ragged.
             for ty in (0..h).step_by(64) {
                 for tx in (0..w).step_by(64) {
@@ -231,24 +291,61 @@ fn regions_match_the_decoders_full_page_at_every_reduction() {
                         let at =
                             (((ty / reduction + j) * full.width + tx / reduction) * 4) as usize;
                         let row = &tile[(j * tw * 4) as usize..((j + 1) * tw * 4) as usize];
-                        assert_eq!(row, &full.data[at..at + row.len()]);
+                        assert_eq!(
+                            row,
+                            &full.data[at..at + row.len()],
+                            "{layers:?} {rotation:?} at 1/{reduction}"
+                        );
                     }
                 }
             }
         }
-        // Colours came through: a red square, the background between.
-        let (_, _, pixels) = render(
-            &*raster,
-            PixelRect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            },
-            1,
-        );
-        assert!(pixels.chunks(4).any(|p| p == [200, 0, 0, 255]));
+        let (_, _, pixels) = render(&*raster, whole(&*raster), 1);
         assert!(pixels.chunks(4).all(|p| p[3] == 255));
+        if matches!(layers, Layers::Palette) {
+            assert!(pixels.chunks(4).any(|p| p == [200, 0, 0, 255]));
+        }
+    }
+}
+
+/// The `Raster` contract: output pixel `(i, j)` at a reduction is the average of the
+/// full-resolution pixels from `(i * r, j * r)`, `r` each way, as far as the page goes, in
+/// display space whatever the rotation.
+#[test]
+fn reductions_average_the_full_resolution_page() {
+    for (layers, (pw, ph), rotation) in ALL_LAYERS
+        .into_iter()
+        .flat_map(|l| SIZES.into_iter().map(move |s| (l, s)))
+        .flat_map(|(l, s)| ROTATIONS.into_iter().map(move |r| (l, s, r)))
+    {
+        let source = open_bytes(synthetic_page(layers, pw, ph, rotation));
+        let raster = raster(&source, 0);
+        let (w, h, full) = render(&*raster, whole(&*raster), 1);
+        for r in [2, 4, 8] {
+            let (rw, rh, reduced) = render(&*raster, whole(&*raster), r);
+            let mut worst = 0;
+            for j in 0..rh {
+                for i in 0..rw {
+                    for c in 0..3 {
+                        let mut sum = 0;
+                        let mut n = 0;
+                        for y in j * r..((j + 1) * r).min(h) {
+                            for x in i * r..((i + 1) * r).min(w) {
+                                sum += u32::from(full[((y * w + x) * 4 + c) as usize]);
+                                n += 1;
+                            }
+                        }
+                        let expected = (sum + n / 2) / n;
+                        let got = u32::from(reduced[((j * rw + i) * 4 + c) as usize]);
+                        worst = worst.max(expected.abs_diff(got));
+                    }
+                }
+            }
+            assert!(
+                worst <= 1,
+                "{layers:?} {pw}x{ph} {rotation:?} at 1/{r}: off by {worst}"
+            );
+        }
     }
 }
 
@@ -509,47 +606,76 @@ fn links_and_outline() {
 }
 
 #[test]
-fn unsupported_documents_fail_to_open_with_a_reason() {
+fn documents_that_cannot_be_read_fail_to_open_with_a_reason() {
     // An indirect document: a directory without the bundled flag.
     let indirect = att_djvu(&form(b"DJVM", &[chunk(b"DIRM", &[0x01, 0, 1, 0, 0, 0, 0])]));
-    let OpenError::Damaged(reason) = open_error(indirect) else {
+    let OpenError::Unsupported(reason) = refusal(indirect) else {
         panic!()
     };
     assert!(reason.contains("indirect"), "{reason}");
-    // A page with a JPEG background.
-    let jpeg = att_djvu(&form(
-        b"DJVU",
-        &[
-            info_chunk(10, 10, 300, 22, Rotation::Rot0),
-            chunk(b"BGjp", b"\xff\xd8"),
-        ],
-    ));
-    let OpenError::Damaged(reason) = open_error(jpeg) else {
-        panic!()
-    };
-    assert!(reason.contains("BGjp"), "{reason}");
-    // A fax-coded mask.
-    let mmr = att_djvu(&form(
-        b"DJVU",
-        &[
-            info_chunk(10, 10, 300, 22, Rotation::Rot0),
-            chunk(b"Smmr", b"MMR\0"),
-        ],
-    ));
-    assert!(matches!(open_error(mmr), OpenError::Damaged(_)));
     // No pages, garbage, truncation.
     assert!(matches!(
-        open_error(build_bundled_djvm(&[], None)),
+        refusal(build_bundled_djvm(&[], None)),
         OpenError::Damaged(_)
     ));
     assert!(matches!(
-        open_error(b"AT&TFORM".to_vec()),
+        refusal(b"AT&TFORM".to_vec()),
         OpenError::Damaged(_)
     ));
     let file = compound_page(Rotation::Rot0);
     for cut in [12, 30, file.len() / 2] {
         let _ = Djvu::open(Arc::from(&file[..cut]));
     }
+}
+
+/// A layer in a codec the decoder lacks is left out of its page; the rest of the page and
+/// the rest of the book draw.
+#[test]
+fn layers_in_missing_codecs_are_left_out() {
+    let (w, h) = (40, 30);
+    let info = || info_chunk(w as u16, h as u16, 300, 22, Rotation::Rot0);
+    let mask = || build_sjbz(w, h, 0, &[square(4, 4, h as i32)]);
+    let background = || build_dc_iw44_chunks(b"BG44", 14, 10, true, Some(true), None, None, None);
+    let page = |chunks: Vec<Vec<u8>>| form(b"DJVU", &chunks);
+    let mut mmr_on_background = vec![info(), chunk(b"Smmr", b"MMR\0")];
+    mmr_on_background.extend(background());
+    let file = build_bundled_djvm(
+        &[
+            (
+                "jpeg",
+                true,
+                page(vec![info(), chunk(b"BGjp", b"\xff\xd8")]),
+            ),
+            (
+                "mask",
+                true,
+                page(vec![info(), mask(), chunk(b"BGjp", b"\xff\xd8")]),
+            ),
+            ("mmr", true, page(mmr_on_background)),
+            (
+                "colour",
+                true,
+                page(vec![info(), mask(), chunk(b"FGjp", b"\xff\xd8")]),
+            ),
+        ],
+        None,
+    );
+    let source = open_bytes(file);
+    assert_eq!(source.page_count(), 4);
+    let pixels = |page| render(&*raster(&source, page), whole(&*raster(&source, page)), 1).2;
+    let at = |pixels: &[u8], x: usize, y: usize| pixels[(y * w + x) * 4];
+    // Only a JPEG background: white.
+    assert!(pixels(0).iter().all(|&v| v == 255));
+    assert_eq!(source.text(0).image_fraction, 1.);
+    // A mask over a JPEG background: the mask on white.
+    let p = pixels(1);
+    assert_eq!((at(&p, 5, 5), at(&p, 20, 20)), (0, 255));
+    // A fax mask over a wavelet background: the background alone.
+    let p = pixels(2);
+    assert!(p.chunks(4).all(|c| c[0] == p[0] && c[0] < 128));
+    // A mask with JPEG colours: the mask in black.
+    let p = pixels(3);
+    assert_eq!((at(&p, 5, 5), at(&p, 20, 20)), (0, 255));
 }
 
 #[test]
@@ -657,21 +783,26 @@ fn real_files() {
             let start = Instant::now();
             raster.render(whole, 8, &mut out);
             let thumb_cold = start.elapsed();
-            let start = Instant::now();
-            raster.render(whole, 8, &mut out);
-            let thumb_warm = start.elapsed();
+            // Warm timings are the best of five, as the machine may be busy.
+            let best = |region, reduction, out: &mut Vec<u8>| {
+                (0..5)
+                    .map(|_| {
+                        let start = Instant::now();
+                        raster.render(region, reduction, out);
+                        start.elapsed()
+                    })
+                    .min()
+                    .unwrap()
+            };
+            let thumb_warm = best(whole, 8, &mut out);
             let tile = PixelRect {
                 x: w / 4 / 8 * 8,
                 y: h / 4 / 8 * 8,
                 width: 512.min(w / 2),
                 height: 512.min(h / 2),
             };
-            let start = Instant::now();
-            raster.render(tile, 1, &mut out);
-            let tile_time = start.elapsed();
-            let start = Instant::now();
-            raster.render(whole, 1, &mut out);
-            let full_time = start.elapsed();
+            let tile_time = best(tile, 1, &mut out);
+            let full_time = best(whole, 1, &mut out);
             let memory = source
                 .inner
                 .layers(page)

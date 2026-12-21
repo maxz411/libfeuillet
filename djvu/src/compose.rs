@@ -135,6 +135,12 @@ pub fn reduced_size(info: PageInfo, reduction: u32) -> Result<(u32, u32)> {
 ///
 /// `region` is specified in reduced display pixel coordinates (`0..ceil(disp_w/reduction)`,
 /// `0..ceil(disp_h/reduction)`). `out` must have length `>= region.width * region.height * 4`.
+///
+/// Output pixel `(i, j)` averages the display pixels from `(i * reduction, j * reduction)`,
+/// `reduction` further each way as far as the page goes, whatever the page's rotation. A
+/// layer stored at lower resolution is upsampled bilinearly and averaged over that block;
+/// where the mask covers part of a block, the averaged foreground and background are mixed
+/// by the share of the block it covers.
 pub fn render_region(
     info: PageInfo,
     mask: Option<&Jb2Mask>,
@@ -173,31 +179,37 @@ pub fn render_region(
     let (raw_x0, raw_y0, raw_w_out, raw_h_out) = display_region_to_raw(info, region, r);
 
     // Composite in unrotated (raw) reduced space first if rotated, or directly into `out` when Rot0!
+    // Cells line up with the display's top left, which is the raw right or bottom edge on
+    // an axis the rotation reverses.
+    let reversed_x = matches!(info.rotation, Rotation::Rot180 | Rotation::Rot90Ccw);
+    let reversed_y = matches!(info.rotation, Rotation::Rot180 | Rotation::Rot90Cw);
+    let x = Axis::new(r, info.width as usize, reversed_x);
+    let y = Axis::new(r, info.height as usize, reversed_y);
     if info.rotation == Rotation::Rot0 {
         composite_raw_region(
-            info,
             mask,
             background,
             foreground,
+            x,
+            y,
             raw_x0,
             raw_y0,
             raw_w_out,
             raw_h_out,
-            r,
             &mut out[..needed],
         );
     } else {
         let mut raw_rgba = vec![255u8; raw_w_out * raw_h_out * 4];
         composite_raw_region(
-            info,
             mask,
             background,
             foreground,
+            x,
+            y,
             raw_x0,
             raw_y0,
             raw_w_out,
             raw_h_out,
-            r,
             &mut raw_rgba,
         );
         rotate_rgba_into(
@@ -313,519 +325,435 @@ fn rotate_rgba_into(
 }
 
 /// Decoded regional RGB slice of an IW44 layer with its effective scale relative to full page pixels.
-struct SampledIw44 {
-    /// Width and height of `rgb` in its own subsampled IW44 pixels.
-    w: usize,
-    h: usize,
-    /// Origin of `rgb` in the subsampled IW44 grid.
-    ox: usize,
-    oy: usize,
-    /// Effective full-page pixels per 1 pixel of `rgb` (approximately `layer_sub * (1 << shift)`).
-    eff_w_full: usize,
-    eff_h_full: usize,
-    rgb: Vec<u8>,
+/// The cells of one raw axis: output pixel `k` covers raw pixels `bounds(k)`. Cells are
+/// `r` pixels wide and line up with the page's display edge, which is the raw edge at
+/// `len` when the rotation reverses this axis: then `off` shifts them so the partial cell
+/// falls at raw 0.
+#[derive(Clone, Copy)]
+struct Axis {
+    r: usize,
+    off: usize,
+    len: usize,
 }
 
-impl SampledIw44 {
-    #[allow(clippy::too_many_arguments)]
-    fn decode_for_raw_window(
+impl Axis {
+    fn new(r: usize, len: usize, reversed: bool) -> Self {
+        let off = if reversed { (r - len % r) % r } else { 0 };
+        Self { r, off, len }
+    }
+
+    #[inline]
+    fn bounds(&self, k: usize) -> (usize, usize) {
+        let start = (k * self.r).saturating_sub(self.off).min(self.len);
+        let end = ((k + 1) * self.r).saturating_sub(self.off).min(self.len);
+        (start, end)
+    }
+}
+
+/// For each of a run of cells, the layer samples it averages and their weights: the
+/// bilinear weights of every page pixel in the cell, summed. A cell's weights add up to
+/// `256 * its width in pixels`.
+struct Taps {
+    cells: Vec<TapCell>,
+    weights: Vec<u32>,
+}
+
+#[derive(Clone, Copy)]
+struct TapCell {
+    /// First layer sample, relative to the window.
+    first: u32,
+    /// Where the weights start in `Taps::weights`, and how many there are.
+    at: u32,
+    len: u32,
+    /// The weights summed.
+    total: u32,
+}
+
+impl Taps {
+    /// `scale` page pixels per layer sample, `samples` samples on this axis. Returns the
+    /// taps with indices relative to the window, and the window `(start, end)`.
+    fn new(axis: Axis, k0: usize, n: usize, scale: usize, samples: usize) -> (Self, usize, usize) {
+        let mut cells = Vec::with_capacity(n);
+        let mut weights = Vec::new();
+        let last = samples.saturating_sub(1);
+        let mut lo = usize::MAX;
+        let mut hi = 0;
+        for k in k0..k0 + n {
+            let (a, b) = axis.bounds(k);
+            let start = weights.len();
+            let mut base = usize::MAX;
+            for p in a..b {
+                // The centre of page pixel `p` in layer samples, minus a half, in 1/256.
+                let u = ((2 * p + 1) * 128 / scale) as isize - 128;
+                let (i0, frac) = if u <= 0 {
+                    (0, 0)
+                } else {
+                    ((u >> 8) as usize, (u & 255) as u32)
+                };
+                let (i0, frac) = if i0 >= last { (last, 0) } else { (i0, frac) };
+                if base == usize::MAX {
+                    base = i0;
+                }
+                let need = i0 + 2 - base;
+                if weights.len() - start < need {
+                    weights.resize(start + need, 0);
+                }
+                weights[start + i0 - base] += 256 - frac;
+                weights[start + i0 + 1 - base] += frac;
+            }
+            if base == usize::MAX {
+                base = 0;
+            }
+            // Drop trailing zero weights, which may point past the last sample.
+            while weights.len() > start && weights[weights.len() - 1] == 0 {
+                weights.pop();
+            }
+            lo = lo.min(base);
+            hi = hi.max(base + (weights.len() - start));
+            cells.push(TapCell {
+                first: base as u32,
+                at: start as u32,
+                len: (weights.len() - start) as u32,
+                total: weights[start..].iter().sum::<u32>().max(1),
+            });
+        }
+        let lo = if lo == usize::MAX { 0 } else { lo };
+        let hi = hi.max(lo + 1).min(samples.max(1));
+        for cell in &mut cells {
+            cell.first -= lo as u32;
+        }
+        (Self { cells, weights }, lo, hi)
+    }
+
+    #[inline]
+    fn cell(&self, k: usize) -> (TapCell, &[u32]) {
+        let cell = self.cells[k];
+        let at = cell.at as usize;
+        (cell, &self.weights[at..at + cell.len as usize])
+    }
+}
+
+/// An IW44 layer reconstructed over the window a region needs, at the coarsest wavelet
+/// level no coarser than the reduction, with each output cell's averaging taps.
+struct LayerWindow {
+    rgb: Vec<u8>,
+    w: usize,
+    cols: Taps,
+    rows: Taps,
+    /// Per-column accumulator for one output row.
+    acc: Vec<u32>,
+    /// The loaded row's weights summed.
+    row_total: u32,
+}
+
+impl LayerWindow {
+    fn new(
         iw: &Iw44Image,
-        page_w: usize,
-        page_h: usize,
-        raw_px_x0: usize,
-        raw_px_y0: usize,
-        raw_px_x1: usize,
-        raw_px_y1: usize,
-        reduction: usize,
+        x: Axis,
+        rx0: usize,
+        out_w: usize,
+        y: Axis,
+        ry0: usize,
+        out_h: usize,
     ) -> Self {
         let iw_w = iw.width() as usize;
         let iw_h = iw.height() as usize;
-        // Native subsampling factor of this IW44 layer relative to page INFO (typically 1, 3, 6, 12).
-        let layer_sub = (page_w.div_ceil(iw_w.max(1)))
-            .max(page_h.div_ceil(iw_h.max(1)))
+        // Native subsampling of the layer relative to the page (typically 1, 3, 6 or 12).
+        let layer_sub = x
+            .len
+            .div_ceil(iw_w.max(1))
+            .max(y.len.div_ceil(iw_h.max(1)))
             .max(1);
-
-        // Choose largest power-of-two wavelet shift `0..=4` such that `layer_sub * (1 << shift) <= reduction`.
         let mut shift: u32 = 0;
-        while shift < 4 && (layer_sub << (shift + 1)) <= reduction {
+        while shift < 4 && (layer_sub << (shift + 1)) <= x.r {
             shift += 1;
         }
-        let sub = 1usize << shift;
-        let eff_w_full = iw_w.div_ceil(sub);
-        let eff_h_full = iw_h.div_ceil(sub);
-
-        // Map full-page pixel window [raw_px_x0..raw_px_x1, raw_px_y0..raw_px_y1) into
-        // subsampled IW44 coordinates [0..eff_w_full, 0..eff_h_full), with 1-pixel bilinear margin.
-        let ox = (raw_px_x0 * eff_w_full / page_w.max(1)).saturating_sub(1);
-        let oy = (raw_px_y0 * eff_h_full / page_h.max(1)).saturating_sub(1);
-        let ex = ((raw_px_x1 * eff_w_full).div_ceil(page_w.max(1)) + 1).min(eff_w_full);
-        let ey = ((raw_px_y1 * eff_h_full).div_ceil(page_h.max(1)) + 1).min(eff_h_full);
-        let w = ex.saturating_sub(ox).max(1).min(eff_w_full - ox);
-        let h = ey.saturating_sub(oy).max(1).min(eff_h_full - oy);
-
-        let rgb = iw.reconstruct_region_rgb(shift, ox, oy, w, h);
+        let scale = layer_sub << shift;
+        let samples_x = iw_w.div_ceil(1 << shift);
+        let samples_y = iw_h.div_ceil(1 << shift);
+        let (cols, x0, x1) = Taps::new(x, rx0, out_w, scale, samples_x);
+        let (rows, y0, y1) = Taps::new(y, ry0, out_h, scale, samples_y);
+        let w = x1 - x0;
+        let rgb = iw.reconstruct_region_rgb(shift, x0, y0, w, y1 - y0);
         Self {
-            w,
-            h,
-            ox,
-            oy,
-            eff_w_full,
-            eff_h_full,
             rgb,
+            w,
+            cols,
+            rows,
+            acc: vec![0; w * 3],
+            row_total: 1,
         }
     }
 
-    /// Precomputes horizontal sampling table `(ix0_byte_off, ix1_byte_off, wx)` for a row of `out_w` pixels.
-    fn build_x_lut(
-        &self,
-        rx0: usize,
-        out_w: usize,
-        r: usize,
-        page_w: usize,
-    ) -> Vec<(usize, usize, u32)> {
-        let pw = page_w.max(1);
-        let max_x = self.w - 1;
-        (0..out_w)
-            .map(|dx| {
-                let cx = ((rx0 + dx) * r + (r >> 1)).min(page_w.saturating_sub(1));
-                let fx = (cx * self.eff_w_full * 256) / pw;
-                let ix = (fx >> 8).saturating_sub(self.ox).min(max_x);
-                let ix1 = (ix + 1).min(max_x);
-                (ix * 3, ix1 * 3, (fx & 0xFF) as u32)
-            })
-            .collect()
-    }
-
-    /// Returns `(row0_slice, row1_slice, wy)` for vertical fixed-point coordinate `fy`.
-    #[inline(always)]
-    fn y_rows(&self, fy: usize) -> (&[u8], &[u8], u32) {
-        let iy = (fy >> 8).saturating_sub(self.oy).min(self.h - 1);
-        let iy1 = (iy + 1).min(self.h - 1);
+    /// Prepares output row `j`: sums the row taps of every window column.
+    fn load_row(&mut self, j: usize) {
+        let (cell, weights) = self.rows.cell(j);
+        self.row_total = cell.total;
+        self.acc.fill(0);
         let row_bytes = self.w * 3;
-        let r0 = &self.rgb[iy * row_bytes..(iy + 1) * row_bytes];
-        let r1 = &self.rgb[iy1 * row_bytes..(iy1 + 1) * row_bytes];
-        (r0, r1, (fy & 0xFF) as u32)
+        for (t, &wy) in weights.iter().enumerate() {
+            if wy == 0 {
+                continue;
+            }
+            let at = (cell.first as usize + t) * row_bytes;
+            let row = &self.rgb[at..at + row_bytes];
+            for (acc, &v) in self.acc.iter_mut().zip(row) {
+                *acc += wy * v as u32;
+            }
+        }
     }
 
-    /// Bilinearly samples a pixel from pre-fetched vertical row slices and precomputed x entry.
-    #[inline(always)]
-    fn sample_row(r0: &[u8], r1: &[u8], wy: u32, x_entry: (usize, usize, u32)) -> [u8; 3] {
-        let (i0, i1, wx) = x_entry;
-        let iwx = 256 - wx;
-        let iwy = 256 - wy;
-        let w00 = iwx * iwy;
-        let w10 = wx * iwy;
-        let w01 = iwx * wy;
-        let w11 = wx * wy;
-        let r = (r0[i0] as u32 * w00
-            + r0[i1] as u32 * w10
-            + r1[i0] as u32 * w01
-            + r1[i1] as u32 * w11
-            + 32768)
-            >> 16;
-        let g = (r0[i0 + 1] as u32 * w00
-            + r0[i1 + 1] as u32 * w10
-            + r1[i0 + 1] as u32 * w01
-            + r1[i1 + 1] as u32 * w11
-            + 32768)
-            >> 16;
-        let b = (r0[i0 + 2] as u32 * w00
-            + r0[i1 + 2] as u32 * w10
-            + r1[i0 + 2] as u32 * w01
-            + r1[i1 + 2] as u32 * w11
-            + 32768)
-            >> 16;
-        [r as u8, g as u8, b as u8]
+    /// The average colour of output cell `i` in the loaded row. Sums and totals stay below
+    /// `255 * (256 * 12)^2`, inside a `u32`.
+    #[inline]
+    fn average(&self, i: usize) -> [u8; 3] {
+        let (cell, wx) = self.cols.cell(i);
+        let first = cell.first as usize * 3;
+        let accs = &self.acc[first..first + wx.len() * 3];
+        let mut sum = [0u32; 3];
+        for (&w, acc) in wx.iter().zip(accs.as_chunks::<3>().0) {
+            sum[0] += w * acc[0];
+            sum[1] += w * acc[1];
+            sum[2] += w * acc[2];
+        }
+        // Weights sum to 256 per pixel each way, so the total is 65536 times the cell's
+        // area, a power of two everywhere but at the page's edges.
+        let total = cell.total * self.row_total;
+        if total.is_power_of_two() {
+            let shift = total.trailing_zeros();
+            sum.map(|s| ((s as u64 + (total as u64 >> 1)) >> shift) as u8)
+        } else {
+            let total = total as u64;
+            sum.map(|s| ((s as u64 + total / 2) / total) as u8)
+        }
     }
 }
 
+/// Composites raw-space cells `[rx0, rx0 + out_w) x [ry0, ry0 + out_h)` into `out`.
 #[allow(clippy::too_many_arguments)]
 fn composite_raw_region(
-    info: PageInfo,
     mask: Option<&Jb2Mask>,
     background: Option<&Iw44Image>,
     foreground: &FgLayer,
+    x: Axis,
+    y: Axis,
     rx0: usize,
     ry0: usize,
     out_w: usize,
     out_h: usize,
-    r: usize,
     out: &mut [u8],
 ) {
-    let page_w = info.width as usize;
-    let page_h = info.height as usize;
-    let raw_px_x0 = rx0 * r;
-    let raw_px_y0 = ry0 * r;
-    let raw_px_x1 = ((rx0 + out_w) * r).min(page_w);
-    let raw_px_y1 = ((ry0 + out_h) * r).min(page_h);
-    let raw_px_w = raw_px_x1.saturating_sub(raw_px_x0);
-    let raw_px_h = raw_px_y1.saturating_sub(raw_px_y0);
+    let px0 = x.bounds(rx0).0;
+    let px1 = x.bounds(rx0 + out_w - 1).1;
+    let py0 = y.bounds(ry0).0;
+    let py1 = y.bounds(ry0 + out_h - 1).1;
+    let pw = px1 - px0;
+    let ph = py1 - py0;
+    // Cell `(i, j)` in pixels relative to the window.
+    let cols: Vec<(usize, usize)> = (0..out_w)
+        .map(|i| {
+            let (a, b) = x.bounds(rx0 + i);
+            (a - px0, b - px0)
+        })
+        .collect();
+    let col = |i: usize| cols[i];
+    let row = |j: usize| {
+        let (a, b) = y.bounds(ry0 + j);
+        (a - py0, b - py0)
+    };
+    let blend = |under: [u8; 3], over: [u8; 3], cov: u32, area: u32| -> [u8; 3] {
+        let inv = area - cov;
+        std::array::from_fn(|c| {
+            ((under[c] as u32 * inv + over[c] as u32 * cov + area / 2) / area) as u8
+        })
+    };
+    let put = |out: &mut [u8], i: usize, j: usize, c: [u8; 3]| {
+        let at = (j * out_w + i) * 4;
+        out[at..at + 3].copy_from_slice(&c);
+        out[at + 3] = 255;
+    };
 
-    // Fast path 1: Pure bi-level page (no BG44, SolidBlack or single-color FGbz).
-    if background.is_none() {
-        let solid_fg: Option<[u8; 3]> = match foreground {
-            FgLayer::SolidBlack => Some([0, 0, 0]),
-            FgLayer::Palette(pal) if pal.blit_color_indices.is_none() => {
-                Some(pal.color_for_blit(0))
-            }
-            _ => None,
-        };
-        if let (Some(mask), Some(fg_rgb)) = (mask, solid_fg) {
-            render_bilevel_fast(
-                mask, raw_px_x0, raw_px_y0, raw_px_w, raw_px_h, out_w, out_h, r, fg_rgb, out,
-            );
-            return;
-        }
-    }
+    let solid_fg: Option<[u8; 3]> = match foreground {
+        FgLayer::SolidBlack => Some([0, 0, 0]),
+        FgLayer::Palette(pal) if pal.blit_color_indices.is_none() => Some(pal.color_for_blit(0)),
+        _ => None,
+    };
 
-    // Reconstruct background layer at reduced wavelet resolution if present.
-    let bg_sampled = background.map(|bg| {
-        SampledIw44::decode_for_raw_window(
-            bg, page_w, page_h, raw_px_x0, raw_px_y0, raw_px_x1, raw_px_y1, r,
-        )
-    });
-
-    // Fast path 2: Photo page (no mask, only BG44).
-    let Some(mask) = mask else {
-        if let Some(bg) = &bg_sampled {
-            // Direct 1:1 copy fast path when IW44 grid matches output pixel grid.
-            if r == 1
-                && bg.eff_w_full == page_w
-                && bg.eff_h_full == page_h
-                && bg.ox <= rx0
-                && bg.oy <= ry0
-            {
-                let ox_off = rx0 - bg.ox;
-                let oy_off = ry0 - bg.oy;
-                for dy in 0..out_h {
-                    let sy = (oy_off + dy).min(bg.h - 1);
-                    let src_row = &bg.rgb[sy * bg.w * 3..(sy + 1) * bg.w * 3];
-                    let dst_row = &mut out[dy * out_w * 4..(dy + 1) * out_w * 4];
-                    for dx in 0..out_w {
-                        let sx = (ox_off + dx).min(bg.w - 1) * 3;
-                        let di = dx * 4;
-                        dst_row[di] = src_row[sx];
-                        dst_row[di + 1] = src_row[sx + 1];
-                        dst_row[di + 2] = src_row[sx + 2];
-                        dst_row[di + 3] = 255;
+    // Bi-level page: white paper and one ink colour.
+    if background.is_none()
+        && let (Some(mask), Some(ink)) = (mask, solid_fg)
+    {
+        let (row_words, bits) = mask.rasterize_region_bits(px0 as i32, py0 as i32, pw, ph);
+        out.fill(255);
+        if x.r == 1 {
+            // Cells are pixels: paint each set bit.
+            for j in 0..out_h {
+                for (word_index, &word) in
+                    bits[j * row_words..(j + 1) * row_words].iter().enumerate()
+                {
+                    let mut word = word;
+                    while word != 0 {
+                        let bit = word.leading_zeros() as usize;
+                        word &= !(1u64 << (63 - bit));
+                        let i = (word_index << 6) + bit;
+                        if i < out_w {
+                            put(out, i, j, ink);
+                        }
                     }
                 }
-                return;
             }
-            let bg_x_lut = bg.build_x_lut(rx0, out_w, r, page_w);
-            for dy in 0..out_h {
-                let cy = ((ry0 + dy) * r + (r >> 1)).min(page_h.saturating_sub(1));
-                let fy = (cy * bg.eff_h_full * 256) / page_h.max(1);
-                let (r0, r1, wy) = bg.y_rows(fy);
-                let dst_row = &mut out[dy * out_w * 4..(dy + 1) * out_w * 4];
-                for (dx, &x_entry) in bg_x_lut.iter().enumerate().take(out_w) {
-                    let c = SampledIw44::sample_row(r0, r1, wy, x_entry);
-                    let di = dx * 4;
-                    dst_row[di] = c[0];
-                    dst_row[di + 1] = c[1];
-                    dst_row[di + 2] = c[2];
-                    dst_row[di + 3] = 255;
+            return;
+        }
+        let mut row_or = vec![0u64; row_words];
+        for j in 0..out_h {
+            let (sy0, sy1) = row(j);
+            row_or.fill(0);
+            for sy in sy0..sy1 {
+                for (dst, &src) in row_or
+                    .iter_mut()
+                    .zip(&bits[sy * row_words..(sy + 1) * row_words])
+                {
+                    *dst |= src;
                 }
             }
-        } else {
-            out.fill(255);
+            for i in 0..out_w {
+                let (sx0, sx1) = col(i);
+                if coverage(&row_or, 1, sx0, sx1, 0, 1) == 0 {
+                    continue;
+                }
+                let cov = coverage(&bits, row_words, sx0, sx1, sy0, sy1);
+                let area = ((sx1 - sx0) * (sy1 - sy0)) as u32;
+                put(out, i, j, blend([255; 3], ink, cov, area));
+            }
+        }
+        return;
+    }
+
+    let mut bg = background.map(|bg| LayerWindow::new(bg, x, rx0, out_w, y, ry0, out_h));
+    let mut fg = match foreground {
+        FgLayer::Iw44(iw) => Some(LayerWindow::new(iw, x, rx0, out_w, y, ry0, out_h)),
+        _ => None,
+    };
+
+    let Some(mask) = mask else {
+        // A photo: the background alone.
+        for j in 0..out_h {
+            if let Some(bg) = &mut bg {
+                bg.load_row(j);
+            }
+            for i in 0..out_w {
+                put(out, i, j, bg.as_ref().map_or([255; 3], |bg| bg.average(i)));
+            }
         }
         return;
     };
 
-    let bg_x_lut = bg_sampled
-        .as_ref()
-        .map(|bg| bg.build_x_lut(rx0, out_w, r, page_w))
-        .unwrap_or_default();
-
-    // Fast path 3: Compound page with multi-color per-blit indexed FGbz palette.
-    // Process in cache-friendly horizontal strips to avoid allocating a huge full-page u32 buffer.
+    // Ink coloured blit by blit: average the colours of the covered pixels.
     if let FgLayer::Palette(pal) = foreground
-        && pal.colors.len() > 1
         && pal.blit_color_indices.is_some()
     {
-        let area = (r * r) as u32;
-        let strip_out_h = (64 / r).max(1).min(out_h.max(1));
-        let mut strip_ids = vec![0u32; raw_px_w * (strip_out_h * r)];
-
-        let mut dy_base = 0usize;
-        while dy_base < out_h {
-            let cur_out_h = (out_h - dy_base).min(strip_out_h);
-            let strip_raw_y0 = raw_px_y0 + dy_base * r;
-            let strip_raw_h = (cur_out_h * r).min(raw_px_y1.saturating_sub(strip_raw_y0));
+        // Strips of output rows, so the blit id buffer stays small.
+        let strip_rows = (64 / x.r).max(1);
+        let mut ids = Vec::new();
+        let mut j0 = 0;
+        while j0 < out_h {
+            let j1 = (j0 + strip_rows).min(out_h);
+            let (sy0, _) = row(j0);
+            let (_, sy1) = row(j1 - 1);
+            ids.resize(pw * (sy1 - sy0), 0);
             mask.rasterize_region_blit_ids_into(
-                raw_px_x0 as i32,
-                strip_raw_y0 as i32,
-                raw_px_w,
-                strip_raw_h,
-                &mut strip_ids,
+                px0 as i32,
+                (py0 + sy0) as i32,
+                pw,
+                sy1 - sy0,
+                &mut ids,
             );
-            for local_dy in 0..cur_out_h {
-                let dy = dy_base + local_dy;
-                let cy = ((ry0 + dy) * r + (r >> 1)).min(page_h.saturating_sub(1));
-                let bg_row = bg_sampled.as_ref().map(|bg| {
-                    let fy = (cy * bg.eff_h_full * 256) / page_h.max(1);
-                    bg.y_rows(fy)
-                });
-                let sy0 = local_dy * r;
-                let sy1 = (sy0 + r).min(strip_raw_h);
-                let dst_row = &mut out[dy * out_w * 4..(dy + 1) * out_w * 4];
-                for (dx, bg_x) in bg_x_lut
-                    .iter()
-                    .copied()
-                    .chain(std::iter::repeat((0, 0, 0)))
-                    .enumerate()
-                    .take(out_w)
-                {
-                    let bg_c = bg_row.map_or([255, 255, 255], |(r0, r1, wy)| {
-                        SampledIw44::sample_row(r0, r1, wy, bg_x)
-                    });
-                    let sx0 = dx * r;
-                    let sx1 = (sx0 + r).min(raw_px_w);
-                    let mut fr = 0u32;
-                    let mut fg = 0u32;
-                    let mut fb = 0u32;
+            for j in j0..j1 {
+                if let Some(bg) = &mut bg {
+                    bg.load_row(j);
+                }
+                let (ry_0, ry_1) = row(j);
+                for i in 0..out_w {
+                    let paper = bg.as_ref().map_or([255; 3], |bg| bg.average(i));
+                    let (sx0, sx1) = col(i);
+                    let mut sum = [0u32; 3];
                     let mut cov = 0u32;
-                    for sy in sy0..sy1 {
-                        let row = &strip_ids[sy * raw_px_w..sy * raw_px_w + raw_px_w];
-                        for &tag in &row[sx0..sx1] {
+                    for sy in ry_0..ry_1 {
+                        let line = &ids[(sy - sy0) * pw..(sy - sy0 + 1) * pw];
+                        for &tag in &line[sx0..sx1] {
                             if tag != 0 {
                                 let c = pal.color_for_blit((tag - 1) as usize);
-                                fr += c[0] as u32;
-                                fg += c[1] as u32;
-                                fb += c[2] as u32;
+                                for k in 0..3 {
+                                    sum[k] += c[k] as u32;
+                                }
                                 cov += 1;
                             }
                         }
                     }
-                    let di = dx * 4;
-                    if cov == 0 {
-                        dst_row[di] = bg_c[0];
-                        dst_row[di + 1] = bg_c[1];
-                        dst_row[di + 2] = bg_c[2];
-                    } else {
-                        let inv = area - cov;
-                        dst_row[di] = ((bg_c[0] as u32 * inv + fr + (area >> 1)) / area) as u8;
-                        dst_row[di + 1] = ((bg_c[1] as u32 * inv + fg + (area >> 1)) / area) as u8;
-                        dst_row[di + 2] = ((bg_c[2] as u32 * inv + fb + (area >> 1)) / area) as u8;
-                    }
-                    dst_row[di + 3] = 255;
+                    let area = ((sx1 - sx0) * (ry_1 - ry_0)) as u32;
+                    let inv = area - cov;
+                    let c = std::array::from_fn(|k| {
+                        ((paper[k] as u32 * inv + sum[k] + area / 2) / area) as u8
+                    });
+                    put(out, i, j, c);
                 }
             }
-            dy_base += cur_out_h;
+            j0 = j1;
         }
         return;
     }
 
-    // Standard Compound page: BG44 (or white) + JB2 mask + FG44 (or solid color).
-    let fg_sampled = match foreground {
-        FgLayer::Iw44(fg_iw) => Some(SampledIw44::decode_for_raw_window(
-            fg_iw, page_w, page_h, raw_px_x0, raw_px_y0, raw_px_x1, raw_px_y1, r,
-        )),
-        _ => None,
-    };
-    let fg_solid = match foreground {
-        FgLayer::Palette(pal) => pal.color_for_blit(0),
-        _ => [0, 0, 0],
-    };
-    let fg_x_lut = fg_sampled
-        .as_ref()
-        .map(|fg| fg.build_x_lut(rx0, out_w, r, page_w))
-        .unwrap_or_default();
-
-    let (row_words, bits) =
-        mask.rasterize_region_bits(raw_px_x0 as i32, raw_px_y0 as i32, raw_px_w, raw_px_h);
-    let area = (r * r) as u32;
-
-    for dy in 0..out_h {
-        let cy = ((ry0 + dy) * r + (r >> 1)).min(page_h.saturating_sub(1));
-        let bg_row = bg_sampled.as_ref().map(|bg| {
-            let fy = (cy * bg.eff_h_full * 256) / page_h.max(1);
-            bg.y_rows(fy)
-        });
-        let fg_row = fg_sampled.as_ref().map(|fg| {
-            let fy = (cy * fg.eff_h_full * 256) / page_h.max(1);
-            fg.y_rows(fy)
-        });
-        let sy0 = dy * r;
-        let sy1 = (sy0 + r).min(raw_px_h);
-        let dst_row = &mut out[dy * out_w * 4..(dy + 1) * out_w * 4];
-
-        for dx in 0..out_w {
-            let cov = cell_coverage(&bits, row_words, raw_px_w, dx * r, sy0, sy1, r);
-            let di = dx * 4;
-            if cov == 0 {
-                let bg_c = bg_row.map_or([255, 255, 255], |(r0, r1, wy)| {
-                    SampledIw44::sample_row(r0, r1, wy, bg_x_lut[dx])
-                });
-                dst_row[di] = bg_c[0];
-                dst_row[di + 1] = bg_c[1];
-                dst_row[di + 2] = bg_c[2];
+    // Compound page: background, then the foreground through the mask.
+    let ink = solid_fg.unwrap_or([0, 0, 0]);
+    let (row_words, bits) = mask.rasterize_region_bits(px0 as i32, py0 as i32, pw, ph);
+    for j in 0..out_h {
+        if let Some(bg) = &mut bg {
+            bg.load_row(j);
+        }
+        if let Some(fg) = &mut fg {
+            fg.load_row(j);
+        }
+        let (sy0, sy1) = row(j);
+        for i in 0..out_w {
+            let (sx0, sx1) = col(i);
+            let cov = coverage(&bits, row_words, sx0, sx1, sy0, sy1);
+            let area = ((sx1 - sx0) * (sy1 - sy0)) as u32;
+            let paper = || bg.as_ref().map_or([255; 3], |bg| bg.average(i));
+            let ink = || fg.as_ref().map_or(ink, |fg| fg.average(i));
+            let c = if cov == 0 {
+                paper()
             } else if cov == area {
-                let fg_c = fg_row.map_or(fg_solid, |(r0, r1, wy)| {
-                    SampledIw44::sample_row(r0, r1, wy, fg_x_lut[dx])
-                });
-                dst_row[di] = fg_c[0];
-                dst_row[di + 1] = fg_c[1];
-                dst_row[di + 2] = fg_c[2];
+                ink()
             } else {
-                let bg_c = bg_row.map_or([255, 255, 255], |(r0, r1, wy)| {
-                    SampledIw44::sample_row(r0, r1, wy, bg_x_lut[dx])
-                });
-                let fg_c = fg_row.map_or(fg_solid, |(r0, r1, wy)| {
-                    SampledIw44::sample_row(r0, r1, wy, fg_x_lut[dx])
-                });
-                let inv = area - cov;
-                dst_row[di] =
-                    ((bg_c[0] as u32 * inv + fg_c[0] as u32 * cov + (area >> 1)) / area) as u8;
-                dst_row[di + 1] =
-                    ((bg_c[1] as u32 * inv + fg_c[1] as u32 * cov + (area >> 1)) / area) as u8;
-                dst_row[di + 2] =
-                    ((bg_c[2] as u32 * inv + fg_c[2] as u32 * cov + (area >> 1)) / area) as u8;
-            }
-            dst_row[di + 3] = 255;
+                blend(paper(), ink(), cov, area)
+            };
+            put(out, i, j, c);
         }
     }
 }
 
-/// Fast path for bi-level pages (white background + solid foreground color + JB2 mask).
-#[allow(clippy::too_many_arguments)]
-fn render_bilevel_fast(
-    mask: &Jb2Mask,
-    raw_px_x0: usize,
-    raw_px_y0: usize,
-    raw_px_w: usize,
-    raw_px_h: usize,
-    out_w: usize,
-    out_h: usize,
-    r: usize,
-    fg_rgb: [u8; 3],
-    out: &mut [u8],
-) {
-    let (row_words, bits) =
-        mask.rasterize_region_bits(raw_px_x0 as i32, raw_px_y0 as i32, raw_px_w, raw_px_h);
-    let area = r * r;
-    let mut lut = [[0u8; 4]; 145];
-    for (cov, slot) in lut.iter_mut().enumerate().take(area + 1) {
-        let inv = (area - cov) as u32;
-        let c = cov as u32;
-        let a = area as u32;
-        *slot = [
-            ((255 * inv + fg_rgb[0] as u32 * c + (a >> 1)) / a) as u8,
-            ((255 * inv + fg_rgb[1] as u32 * c + (a >> 1)) / a) as u8,
-            ((255 * inv + fg_rgb[2] as u32 * c + (a >> 1)) / a) as u8,
-            255,
-        ];
-    }
-
-    // Fill entire output white once; only overwrite non-white pixels/words!
-    out.fill(255);
-
-    if r == 1 {
-        for dy in 0..out_h.min(raw_px_h) {
-            let dst_row = &mut out[dy * out_w * 4..(dy + 1) * out_w * 4];
-            let src_row = &bits[dy * row_words..(dy + 1) * row_words];
-            for (widx, &word) in src_row.iter().enumerate() {
-                if word == 0 {
-                    continue;
-                }
-                let base_x = widx << 6;
-                let mut w = word;
-                while w != 0 {
-                    let bit = w.leading_zeros() as usize;
-                    let dx = base_x + bit;
-                    if dx < out_w {
-                        let di = dx * 4;
-                        dst_row[di..di + 4].copy_from_slice(&lut[1]);
-                    }
-                    w &= !(1u64 << (63 - bit));
-                }
-            }
-        }
-        return;
-    }
-
-    // For reduction > 1: precompute per-word OR across the `r` rows once per output row
-    // so empty 64-px spans skip in O(1).
-    let mut row_or = vec![0u64; row_words];
-    for dy in 0..out_h {
-        let sy0 = dy * r;
-        let sy1 = (sy0 + r).min(raw_px_h);
-        if sy0 >= sy1 {
-            continue;
-        }
-        row_or.fill(0);
-        for sy in sy0..sy1 {
-            let srow = &bits[sy * row_words..(sy + 1) * row_words];
-            for (dst, &src) in row_or.iter_mut().zip(srow.iter()) {
-                *dst |= src;
-            }
-        }
-        let dst_row = &mut out[dy * out_w * 4..(dy + 1) * out_w * 4];
-        let mut dx = 0usize;
-        while dx < out_w {
-            let sx0 = dx * r;
-            if sx0 >= raw_px_w {
-                break;
-            }
-            let widx = sx0 >> 6;
-            let bit_off = sx0 & 63;
-            let or_word = row_or[widx];
-            if or_word == 0 {
-                let next_word_sx = (widx + 1) << 6;
-                let skip_end_dx = (next_word_sx / r).min(out_w);
-                if skip_end_dx > dx {
-                    dx = skip_end_dx;
-                    continue;
-                }
-                if bit_off + r <= 64 || widx + 1 >= row_words || row_or[widx + 1] == 0 {
-                    dx += 1;
-                    continue;
-                }
-            }
-            let cov = cell_coverage(&bits, row_words, raw_px_w, sx0, sy0, sy1, r) as usize;
-            if cov != 0 {
-                let di = dx * 4;
-                dst_row[di..di + 4].copy_from_slice(&lut[cov]);
-            }
-            dx += 1;
-        }
-    }
-}
-
-/// Counts black pixels in `[sx0 .. min(sx0+r, raw_w)) x [sy0 .. sy1)` from a `u64`-packed 1-bit mask.
+/// Counts set bits in `[sx0, sx1) x [sy0, sy1)` of a mask packed MSB first into `u64` rows
+/// of `row_words` words. A cell is at most 64 pixels wide.
 #[inline(always)]
-fn cell_coverage(
-    bits: &[u64],
-    row_words: usize,
-    raw_w: usize,
-    sx0: usize,
-    sy0: usize,
-    sy1: usize,
-    r: usize,
-) -> u32 {
-    if sx0 >= raw_w || sy0 >= sy1 {
+fn coverage(bits: &[u64], row_words: usize, sx0: usize, sx1: usize, sy0: usize, sy1: usize) -> u32 {
+    if sx0 >= sx1 || sy0 >= sy1 {
         return 0;
     }
-    let w_cell = r.min(raw_w - sx0);
-    let widx = sx0 >> 6;
-    let bit_off = sx0 & 63;
-    let mut count = 0u32;
-
-    if bit_off + w_cell <= 64 {
-        let mask = ((1u64 << w_cell) - 1) << (64 - bit_off - w_cell);
+    let width = sx1 - sx0;
+    let word = sx0 >> 6;
+    let offset = sx0 & 63;
+    let mut count = 0;
+    if offset + width <= 64 {
+        let mask = (u64::MAX >> (64 - width)) << (64 - offset - width);
         for sy in sy0..sy1 {
-            count += (bits[sy * row_words + widx] & mask).count_ones();
+            count += (bits[sy * row_words + word] & mask).count_ones();
         }
     } else {
-        let hi_bits = 64 - bit_off;
-        let lo_bits = w_cell - hi_bits;
-        let hi_mask = (1u64 << hi_bits) - 1;
-        let lo_mask = !0u64 << (64 - lo_bits);
+        let high = u64::MAX >> offset;
+        let low = u64::MAX << (128 - offset - width);
         for sy in sy0..sy1 {
-            let base = sy * row_words + widx;
-            count += (bits[base] & hi_mask).count_ones();
-            count += (bits[base + 1] & lo_mask).count_ones();
+            let at = sy * row_words + word;
+            count += (bits[at] & high).count_ones() + (bits[at + 1] & low).count_ones();
         }
     }
     count

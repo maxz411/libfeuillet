@@ -73,10 +73,12 @@ impl Format {
 /// Why a file didn't open.
 #[derive(Clone, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum OpenError {
-    /// The format wasn't recognised, or this build leaves it out (its cargo
-    /// feature is off).
-    #[error("this kind of file isn't supported")]
-    Unsupported,
+    /// The format wasn't recognised, this build leaves it out (its cargo
+    /// feature is off), or the file uses a feature of its format that isn't
+    /// read yet, such as an indirect (multi-file) DjVu document. The text
+    /// says which, for logs; hosts say the file isn't supported.
+    #[error("this kind of file isn't supported: {0}")]
+    Unsupported(String),
     /// A PDF that needs a password, and the one given was missing or wrong.
     #[error("a password is required")]
     Password,

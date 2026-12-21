@@ -48,12 +48,12 @@ impl Document {
                     LoadPdfError::Decryption(DecryptionError::PasswordProtected) => {
                         OpenError::Password
                     }
-                    _ if detected.is_none() => OpenError::Unsupported,
+                    _ if detected.is_none() => OpenError::Unsupported("unrecognised format".into()),
                     other => OpenError::Damaged(other.to_string()),
                 })
             }
             // Until a document can hold a `Source`: see `source`.
-            _ => Err(OpenError::Unsupported),
+            format => Err(OpenError::Unsupported(format!("{format:?} isn't built in"))),
         }
     }
 
@@ -148,7 +148,7 @@ pub(crate) fn source(
             &options.layout,
             options.fonts,
         )),
-        _ => Err(OpenError::Unsupported),
+        format => Err(OpenError::Unsupported(format!("{format:?} isn't built in"))),
     }
 }
 
@@ -172,17 +172,17 @@ mod tests {
             Document::open(locked, &OpenOptions::default()).err(),
             Some(OpenError::Password)
         );
-        assert_eq!(
+        assert!(matches!(
             Document::open(b"# Notes\n".to_vec(), &OpenOptions::default()).err(),
-            Some(OpenError::Unsupported)
-        );
+            Some(OpenError::Unsupported(_))
+        ));
         let named = OpenOptions {
             format: Some(Format::Markdown),
             ..Default::default()
         };
-        assert_eq!(
+        assert!(matches!(
             Document::open(b"# Notes\n".to_vec(), &named).err(),
-            Some(OpenError::Unsupported)
-        );
+            Some(OpenError::Unsupported(_))
+        ));
     }
 }
