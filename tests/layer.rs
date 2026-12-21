@@ -466,3 +466,40 @@ fn a_layer_that_does_not_apply_changes_nothing() {
     );
     assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
 }
+
+#[test]
+fn hits_leave_out_file_annotations_the_renderer_does_not_draw() {
+    // A highlight with quads but no appearance draws nothing.
+    let objects = [
+        "<< /Type /Catalog /Pages 2 0 R >>",
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
+        "<< /Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /F 4 /QuadPoints [20 140 100 140 20 120 100 120] >>",
+    ];
+    let mut pdf = "%PDF-1.7\n".to_string();
+    let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_string();
+    for (i, object) in objects.iter().enumerate() {
+        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
+        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
+    }
+    pdf.push_str(&format!(
+        "{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
+        pdf.len()
+    ));
+    let mut doc = Document::new(pdf.into_bytes()).unwrap();
+    let found = doc.annotations(0);
+    assert_eq!(found.len(), 1);
+    assert!(!found[0].has_appearance);
+    assert!(hits(&doc, 0, (60., 70.), 0.).is_empty());
+    // Once the layer draws it, it can be hit.
+    doc.set_layer(&[Edit::Replace {
+        page: 0,
+        object: found[0].object,
+        annotation: found[0].annotation.clone(),
+    }])
+    .unwrap();
+    assert_eq!(
+        only(&hits(&doc, 0, (60., 70.), 0.)),
+        (Kind::Highlight, Some(found[0].object), Some(0))
+    );
+}
