@@ -59,6 +59,7 @@ impl CpuViewer {
     /// Returns tightly packed, opaque RGBA8 rows, from the top left.
     pub fn render(&mut self) -> Result<&[u8], crate::RenderError> {
         if !self.is_final() {
+            let prev_white = self.coverage.white_clear();
             let shift = self.row_shift();
             self.prepare()?;
             let (width, height) = self.size;
@@ -69,7 +70,10 @@ impl CpuViewer {
                 self.backend.pixels.resize(w * h, [0; 4]);
             }
             let mut dirty = 0..h;
-            if !resized && let Some(shift) = shift {
+            if !resized
+                && prev_white == self.coverage.white_clear()
+                && let Some(shift) = shift
+            {
                 // Move only complete, pixel-aligned rows. Retained bands and
                 // complex pages are anchored to integer pixels, so shifting
                 // already-rendered rows is identical to redrawing them.
@@ -238,7 +242,7 @@ impl CpuViewer {
             #[cfg(not(target_arch = "wasm32"))]
             use rayon::prelude::*;
             let bands = &self.coverage.bands;
-            let white = self.coverage.white;
+            let white = self.coverage.white_clear();
             let paint = |(i, pixels): (usize, &mut [[u8; 4]])| {
                 let first = i * ROWS;
                 let start = first.max(dirty.start);
@@ -1146,6 +1150,114 @@ mod tests {
         let doc = Document::new(bytes).unwrap();
         let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 360).unwrap();
         let direct = render_direct(&doc, 0, 360, false);
+        let max_diff = snap
+            .pixels
+            .iter()
+            .zip(&direct)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0);
+        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+    }
+
+    #[test]
+    fn incremental_scroll_gap_after_complex_page_clears_to_gray() {
+        // 200px viewport, two 150x200 pages where page 0 is complex (Multiply ExtGState).
+        // Scroll so page 0 ends at row 196 (next page still outside at y=208), then
+        // scroll down 4px: newly exposed rows 196..200 are gap and must clear to gray,
+        // NOT white, even though complex page 0 still covers >50% of the viewport.
+        let p0 = "q /GM gs 0.2 0.4 0.8 rg 0 0 150 200 re f Q\n";
+        let p1 = "0.8 0.2 0.2 rg 0 0 150 200 re f\n";
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 150 200] /Resources << /ExtGState << /GM << /BM /Multiply >> >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{p0}\nendstream", p0.len()),
+            format!("<< /Length {} >>\nstream\n{p1}\nendstream", p1.len()),
+        ]);
+
+        let mut live = CpuViewer::new(Document::new(bytes.clone()).unwrap());
+        live.resize(150, 200);
+        live.scroll_by(vello::kurbo::Vec2::new(0.0, 4.0));
+        let _ = live.render().unwrap();
+        live.scroll_by(vello::kurbo::Vec2::new(0.0, 4.0));
+        let scrolled = live.render().unwrap().to_vec();
+
+        let mut cold = CpuViewer::new(Document::new(bytes).unwrap());
+        cold.resize(150, 200);
+        cold.scroll_by(vello::kurbo::Vec2::new(0.0, 8.0));
+        let fresh = cold.render().unwrap().to_vec();
+
+        // Rows 192..200 are entirely in the gray page gap (82, 82, 82, 255).
+        for row in 192..200 {
+            let line = &scrolled[row * 150 * 4..(row + 1) * 150 * 4];
+            assert!(
+                line.as_chunks::<4>()
+                    .0
+                    .iter()
+                    .all(|&px| px == [82, 82, 82, 255]),
+                "row {row} was not gray gap"
+            );
+        }
+        assert_eq!(scrolled, fresh);
+    }
+
+    #[test]
+    fn fractional_margin_scroll_across_next_page_matches_cold() {
+        // Matches web/smoke.mjs "fractional margin on next page": scrolling a
+        // 100.5pt-wide page so the next page enters the 150x200 viewport flips
+        // `white_clear` from true to false and must match a cold render exactly.
+        let p0 =
+            "1 0 0 rg 0 0 100 100 re f 0 g 4 50 92 0.4 re f BT /F 10 Tf 4 70.3 Td (Page) Tj ET";
+        let p1 =
+            "0 0 1 rg 0 0 100 100 re f 0 g 4 50 92 0.4 re f BT /F 10 Tf 4 70.3 Td (Page) Tj ET";
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 100.5 300] /Resources << /Font << /F 7 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".into(),
+            format!("<< /Length {} >>\nstream\n{p0}\nendstream", p0.len()),
+            format!("<< /Length {} >>\nstream\n{p1}\nendstream", p1.len()),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+        ]);
+
+        let mut view = CpuViewer::new(Document::new(bytes.clone()).unwrap());
+        view.resize(150, 200);
+        view.scroll_by(vello::kurbo::Vec2::new(0.0, 100.0));
+        let _ = view.render().unwrap();
+        view.scroll_by(vello::kurbo::Vec2::new(0.0, 20.0));
+        let reused = view.render().unwrap().to_vec();
+
+        view.open(Document::new(bytes).unwrap());
+        view.scroll_by(vello::kurbo::Vec2::new(0.0, 120.0));
+        let cold = view.render().unwrap().to_vec();
+
+        assert_eq!(reused, cold);
+    }
+
+    #[test]
+    fn complex_snapshot_tiling_pattern_stroked_text_matches_direct() {
+        // Fill-and-stroke text (2 Tr) at a fractional origin inside a tiling pattern cell.
+        let pattern_cell = "0 g 1 0 0 RG 1.2 w BT /F 18 Tf 2 Tr 4 12.37 Td (Pat!) Tj ET\n";
+        let page_content = "q /Pattern cs /P1 scn 0 0 200 120 re f Q\n";
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R >>".into(),
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 120] /Resources << /Pattern << /P1 4 0 R >> >> >>".into(),
+            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".into(),
+            format!(
+                "<< /Type /Pattern /PatternType 1 /PaintType 1 /TilingType 1 /BBox [0 0 60 40] /XStep 60 /YStep 40 /Resources << /Font << /F 5 0 R >> >> /Length {} >>\nstream\n{pattern_cell}\nendstream",
+                pattern_cell.len()
+            ),
+            "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
+            format!(
+                "<< /Length {} >>\nstream\n{page_content}\nendstream",
+                page_content.len()
+            ),
+        ]);
+        let doc = Document::new(bytes).unwrap();
+        let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 300).unwrap();
+        let direct = render_direct(&doc, 0, 300, false);
         let max_diff = snap
             .pixels
             .iter()
