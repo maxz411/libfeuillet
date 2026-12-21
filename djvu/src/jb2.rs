@@ -127,20 +127,40 @@ impl GlyphArena {
 /// Decoded shared JB2 shape dictionary (`Djbz`), cacheable across pages.
 #[derive(Debug, Clone)]
 pub struct Jb2Dictionary {
-    pub(crate) arena: GlyphArena,
+    /// The dictionary this one inherits its first `inherited` symbols from, shared
+    /// rather than copied.
+    parent: Option<Arc<Jb2Dictionary>>,
+    inherited: usize,
+    /// The symbols this dictionary adds, numbered from `inherited`.
+    local: GlyphArena,
 }
 
 impl Jb2Dictionary {
     /// Returns the number of symbols in this dictionary.
     #[inline]
     pub fn len(&self) -> usize {
-        self.arena.glyphs.len()
+        self.inherited + self.local.glyphs.len()
     }
 
     /// Returns whether this dictionary contains no symbols.
     #[inline]
     pub fn is_empty(&self) -> bool {
-        self.arena.glyphs.is_empty()
+        self.len() == 0
+    }
+
+    /// Symbol `index` and the arena holding its bits.
+    pub(crate) fn glyph(&self, mut index: usize) -> Option<(&GlyphArena, GlyphEntry)> {
+        let mut dict = self;
+        while index < dict.inherited {
+            dict = dict.parent.as_deref()?;
+        }
+        index -= dict.inherited;
+        Some((&dict.local, *dict.local.glyphs.get(index)?))
+    }
+
+    /// Bytes this dictionary holds itself, leaving out what it inherits.
+    pub(crate) fn own_bytes(&self) -> usize {
+        self.local.bits.len() + self.local.glyphs.len() * std::mem::size_of::<GlyphEntry>()
     }
 }
 
@@ -155,6 +175,9 @@ pub(crate) struct Jb2Blit {
     pub glyph_index: u32,
     /// If true, `glyph_index` indexes `Jb2Mask::non_lib_arena` rather than the symbol library.
     pub is_non_lib: bool,
+    /// Whether this blit copies a symbol decoded earlier rather than one its own record
+    /// decoded.
+    pub copy: bool,
 }
 
 /// Decoded JB2 bitonal foreground mask (`Sjbz`).
@@ -171,6 +194,8 @@ pub struct Jb2Mask {
     local_lib: GlyphArena,
     non_lib: GlyphArena,
     blits: Vec<Jb2Blit>,
+    /// Bytes of dictionaries only this mask holds (a page's own `Djbz`).
+    own_dict_bytes: usize,
 }
 
 impl Jb2Mask {
@@ -199,13 +224,22 @@ impl Jb2Mask {
             + self.non_lib.bits.len()
             + self.non_lib.glyphs.len() * std::mem::size_of::<GlyphEntry>()
             + self.blits.len() * std::mem::size_of::<Jb2Blit>()
+            + self.own_dict_bytes
     }
 
-    /// The pixels the blits cover within the image, summed over blits.
-    fn covered_pixels(&self) -> u64 {
-        let (w, h) = (i64::from(self.width), i64::from(self.height));
+    /// Counts `bytes` of dictionary that only this mask holds in its memory use.
+    pub(crate) fn hold_dictionary(&mut self, bytes: usize) {
+        self.own_dict_bytes += bytes;
+    }
+
+    /// The pixels that blits copying an earlier symbol cover within a `width` x `height`
+    /// canvas, summed over those blits. Every other blit drew a shape its own record
+    /// decoded, which already cost its area.
+    pub(crate) fn copied_pixels(&self, width: u32, height: u32) -> u64 {
+        let (w, h) = (i64::from(width), i64::from(height));
         self.blits
             .iter()
+            .filter(|blit| blit.copy)
             .filter_map(|&blit| {
                 let (_, g) = self.resolve_glyph(blit)?;
                 let x0 = i64::from(blit.x).clamp(0, w);
@@ -225,9 +259,7 @@ impl Jb2Mask {
         } else {
             let idx = blit.glyph_index as usize;
             if idx < self.shared_count {
-                let dict = self.shared.as_ref()?;
-                let entry = *dict.arena.glyphs.get(idx)?;
-                Some((&dict.arena, entry))
+                self.shared.as_ref()?.glyph(idx)
             } else {
                 let entry = *self.local_lib.glyphs.get(idx - self.shared_count)?;
                 Some((&self.local_lib, entry))
@@ -574,35 +606,17 @@ pub(crate) fn decode_djbz(
     limits: Jb2Limits,
 ) -> Result<Jb2Dictionary> {
     let mask = decode_jb2_inner(data, parent_dict, true, limits)?;
-    // Merge the inherited symbols and the local ones into one flat dictionary. The stream
-    // inherits only the first `shared_count` symbols of its parent and numbers its own
-    // from there, so only that prefix comes along.
-    if let Some(shared) = mask.shared {
-        let mut merged = GlyphArena {
-            glyphs: shared.arena.glyphs[..mask.shared_count].to_vec(),
-            bits: Vec::new(),
-        };
-        let kept_bits = merged
-            .glyphs
-            .iter()
-            .map(|g| g.offset + g.stride as usize * g.height as usize)
-            .max()
-            .unwrap_or(0);
-        merged
-            .bits
-            .extend_from_slice(&shared.arena.bits[..kept_bits]);
-        let base_off = merged.bits.len();
-        merged.bits.extend_from_slice(&mask.local_lib.bits);
-        for mut g in mask.local_lib.glyphs {
-            g.offset += base_off;
-            merged.glyphs.push(g);
-        }
-        Ok(Jb2Dictionary { arena: merged })
-    } else {
-        Ok(Jb2Dictionary {
-            arena: mask.local_lib,
-        })
-    }
+    // The stream inherits only the first `shared_count` symbols of its parent and numbers
+    // its own from there.
+    Ok(Jb2Dictionary {
+        inherited: if mask.shared.is_some() {
+            mask.shared_count
+        } else {
+            0
+        },
+        parent: mask.shared,
+        local: mask.local_lib,
+    })
 }
 
 /// Decodes a page JB2 mask (`Sjbz` chunk).
@@ -946,6 +960,7 @@ fn decode_jb2_inner(
                             y: y + trim_dy,
                             glyph_index: (shared_count + gidx as usize) as u32,
                             is_non_lib: false,
+                            copy: false,
                         });
                     } else {
                         let (trim_dx, trim_dy, gidx) =
@@ -955,6 +970,7 @@ fn decode_jb2_inner(
                             y: y + trim_dy,
                             glyph_index: gidx,
                             is_non_lib: true,
+                            copy: false,
                         });
                     }
                 } else if add_lib {
@@ -982,11 +998,14 @@ fn decode_jb2_inner(
                 let dw = num.decode(&mut zp, CTX_SYM_WIDTH_DIFF, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
                 let dh = num.decode(&mut zp, CTX_SYM_HEIGHT_DIFF, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
 
-                let (ref_entry, is_shared_ref) = if match_idx < shared_count {
-                    let dict = used_shared.as_ref().unwrap();
-                    (dict.arena.glyphs[match_idx], true)
+                let (ref_entry, shared_arena) = if match_idx < shared_count {
+                    let (arena, entry) = used_shared
+                        .as_ref()
+                        .and_then(|dict| dict.glyph(match_idx))
+                        .ok_or_else(|| Error::InvalidJb2("missing shared symbol".into()))?;
+                    (entry, Some(arena))
                 } else {
-                    (local_lib.glyphs[match_idx - shared_count], false)
+                    (local_lib.glyphs[match_idx - shared_count], None)
                 };
 
                 let sw_i = ref_entry.width as i32 + dw;
@@ -1004,14 +1023,13 @@ fn decode_jb2_inner(
                     return Err(Error::LimitExceeded("JB2 decoded bitmap pixels"));
                 }
 
-                if is_shared_ref {
-                    let dict = used_shared.as_ref().unwrap();
+                if let Some(arena) = shared_arena {
                     decode_refinement_bitmap(
                         &mut zp,
                         &mut refine_ctx,
                         sw as usize,
                         sh as usize,
-                        &dict.arena,
+                        arena,
                         ref_entry,
                         &mut scratch,
                         &mut padded,
@@ -1041,6 +1059,7 @@ fn decode_jb2_inner(
                             y: y + trim_dy,
                             glyph_index: (shared_count + gidx as usize) as u32,
                             is_non_lib: false,
+                            copy: false,
                         });
                     } else {
                         let (trim_dx, trim_dy, gidx) =
@@ -1050,6 +1069,7 @@ fn decode_jb2_inner(
                             y: y + trim_dy,
                             glyph_index: gidx,
                             is_non_lib: true,
+                            copy: false,
                         });
                     }
                 } else if add_lib {
@@ -1068,7 +1088,11 @@ fn decode_jb2_inner(
                 let match_idx =
                     num.decode(&mut zp, CTX_MATCH_INDEX, 0, (total_lib - 1) as i32)? as usize;
                 let entry = if match_idx < shared_count {
-                    used_shared.as_ref().unwrap().arena.glyphs[match_idx]
+                    used_shared
+                        .as_ref()
+                        .and_then(|dict| dict.glyph(match_idx))
+                        .ok_or_else(|| Error::InvalidJb2("missing shared symbol".into()))?
+                        .1
                 } else {
                     local_lib.glyphs[match_idx - shared_count]
                 };
@@ -1083,6 +1107,7 @@ fn decode_jb2_inner(
                     y,
                     glyph_index: match_idx as u32,
                     is_non_lib: false,
+                    copy: true,
                 });
             }
 
@@ -1117,6 +1142,7 @@ fn decode_jb2_inner(
                     y: y + trim_dy,
                     glyph_index: gidx,
                     is_non_lib: true,
+                    copy: false,
                 });
             }
 
@@ -1152,7 +1178,7 @@ fn decode_jb2_inner(
         }
     }
 
-    let mask = Jb2Mask {
+    Ok(Jb2Mask {
         width: img_w,
         height: img_h,
         shared: used_shared,
@@ -1160,18 +1186,9 @@ fn decode_jb2_inner(
         local_lib,
         non_lib,
         blits,
-    };
-    // Drawing the mask visits every pixel each blit covers on the page, copies of one
-    // symbol included: hold that to a few times the page's area.
-    let page = u64::from(img_w) * u64::from(img_h);
-    if mask.covered_pixels() > page.max(1 << 20).saturating_mul(MAX_COVERAGE) {
-        return Err(Error::LimitExceeded("JB2 blit coverage"));
-    }
-    Ok(mask)
+        own_dict_bytes: 0,
+    })
 }
-
-/// How many times over a page's area its blits may cover it.
-const MAX_COVERAGE: u64 = 8;
 
 /// Trims empty edge rows/columns and returns `(dx, dy, glyph_index)` where `(dx, dy)`
 /// is the top-left offset of the trimmed bitmap inside the original `(width, height)` box.

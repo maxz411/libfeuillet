@@ -132,7 +132,12 @@ impl PlaneDecoderState {
         }
     }
 
-    fn decode_band(&mut self, zp: &mut ZpDecoder<'_>, plane: &mut PlaneCoeffs) {
+    fn decode_band(
+        &mut self,
+        zp: &mut ZpDecoder<'_>,
+        plane: &mut PlaneCoeffs,
+        budget: &mut LayerBudget,
+    ) -> Result<()> {
         let band = self.band;
         let (first_bucket, num_buckets) = BAND_BUCKETS[band];
 
@@ -152,12 +157,16 @@ impl PlaneDecoderState {
             let mut c_active = [[false; 16]; 16];
             let mut c_potential = [[false; 16]; 16];
 
+            let mut charged = plane.buckets.len();
             for block_idx in 0..num_blocks {
                 // Past the end of its data a ZP stream only repeats padding: a short chunk
                 // claiming many slices must not decode the whole plane over and over.
                 if zp.is_exhausted() {
-                    return;
+                    return Ok(());
                 }
+                // Coefficients are stored as they turn up: pay for them a block at a time.
+                budget.charge_buckets(plane.buckets.len() - charged)?;
+                charged = plane.buckets.len();
                 // Preliminary flag computation (§10.5.1).
                 let mut bb_active = false;
                 let mut bb_potential = false;
@@ -326,6 +335,7 @@ impl PlaneDecoderState {
                     }
                 }
             }
+            budget.charge_buckets(plane.buckets.len() - charged)?;
         }
 
         // Reduce step sizes and advance band (§10.4.1.1, §10.4.2.2).
@@ -337,6 +347,32 @@ impl PlaneDecoderState {
             self.steps[band + 6] >>= 1;
         }
         self.band = if band == 9 { 0 } else { band + 1 };
+        Ok(())
+    }
+}
+
+/// The memory a page's wavelet images may take together, charged as their tables are
+/// allocated, so a sparse image costs what it holds and a dense one stops at the limit.
+#[derive(Debug)]
+pub(crate) struct LayerBudget {
+    left: u64,
+}
+
+impl LayerBudget {
+    pub(crate) fn new(bytes: u64) -> Self {
+        Self { left: bytes }
+    }
+
+    fn charge(&mut self, bytes: u64) -> Result<()> {
+        self.left = self
+            .left
+            .checked_sub(bytes)
+            .ok_or(Error::LimitExceeded("page image layer bytes"))?;
+        Ok(())
+    }
+
+    fn charge_buckets(&mut self, buckets: usize) -> Result<()> {
+        self.charge(buckets as u64 * std::mem::size_of::<[i16; 16]>() as u64)
     }
 }
 
@@ -478,24 +514,13 @@ impl Iw44Image {
     }
 }
 
-/// The most memory the coefficients of an IW44 layer can take, from its first chunk's
-/// header: 2.25 bytes per pixel and colour plane (a bucket index per 16 coefficients, and
-/// every coefficient stored).
-pub(crate) fn worst_case_bytes(first: &[u8]) -> Result<u64> {
-    if first.len() < 9 || first[0] != 0 {
-        return Err(Error::InvalidIw44(
-            "initial IW44 chunk header missing".into(),
-        ));
-    }
-    let planes: u64 = if first[2] & 0x80 != 0 { 1 } else { 3 };
-    let width = u64::from(u16::from_be_bytes([first[4], first[5]]));
-    let height = u64::from(u16::from_be_bytes([first[6], first[7]]));
-    Ok(width.div_ceil(32) * 32 * height.div_ceil(32) * 32 * planes * 9 / 4)
-}
-
 /// Decodes one or more progressive IW44 chunks (`BG44`, `FG44`, `TH44`, `PM44`, `BM44`)
 /// belonging to a single layer into an `Iw44Image`.
-pub(crate) fn decode_iw44_chunks(chunks: &[&[u8]], max_pixels: u64) -> Result<Iw44Image> {
+pub(crate) fn decode_iw44_chunks(
+    chunks: &[&[u8]],
+    max_pixels: u64,
+    budget: &mut LayerBudget,
+) -> Result<Iw44Image> {
     if chunks.is_empty() {
         return Err(Error::InvalidIw44("no IW44 chunks provided".into()));
     }
@@ -532,6 +557,11 @@ pub(crate) fn decode_iw44_chunks(chunks: &[&[u8]], max_pixels: u64) -> Result<Iw
         return Err(Error::LimitExceeded("IW44 image pixel count"));
     }
     let mut chroma_delay = (first[8] & 0x7F) as usize;
+
+    // The block tables, one row of 64 bucket indices per 32x32 block and plane.
+    let planes = if is_grayscale { 1 } else { 3 };
+    let blocks = u64::from(width.div_ceil(32)) * u64::from(height.div_ceil(32));
+    budget.charge(planes * blocks * std::mem::size_of::<[u32; 64]>() as u64)?;
 
     let mut y_plane = PlaneCoeffs::new(width as usize, height as usize);
     let mut cb_plane = if is_grayscale {
@@ -572,14 +602,14 @@ pub(crate) fn decode_iw44_chunks(chunks: &[&[u8]], max_pixels: u64) -> Result<Iw
             if zp.is_exhausted() {
                 break;
             }
-            y_state.decode_band(&mut zp, &mut y_plane);
+            y_state.decode_band(&mut zp, &mut y_plane, budget)?;
             if !is_grayscale {
                 if chroma_delay == 0 {
                     if let Some(cb) = cb_plane.as_mut() {
-                        cb_state.decode_band(&mut zp, cb);
+                        cb_state.decode_band(&mut zp, cb, budget)?;
                     }
                     if let Some(cr) = cr_plane.as_mut() {
-                        cr_state.decode_band(&mut zp, cr);
+                        cr_state.decode_band(&mut zp, cr, budget)?;
                     }
                 } else {
                     chroma_delay -= 1;

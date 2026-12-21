@@ -1035,54 +1035,69 @@ fn text_coordinates_that_saturate_do_not_overflow() {
     }
 }
 
+/// A page of `info` size whose `Sjbz` canvas is `canvas` and draws `blits`.
+fn jb2_page(info: u16, canvas: usize, blits: &[SyntheticBlit]) -> Vec<u8> {
+    att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(info, info, 300, 22, Rotation::Rot0),
+            build_sjbz(canvas, canvas, 0, blits),
+        ],
+    ))
+}
+
 #[test]
-fn jb2_blits_are_bounded_by_the_pixels_they_cover() {
-    let glyph = SyntheticBlit::DirectLibImg {
-        w: 64,
-        h: 64,
-        px: vec![1; 64 * 64],
-        x: 0,
-        y_bot: 0,
-    };
-    let copies = |n| {
-        std::iter::once(glyph_clone(&glyph))
-            .chain((0..n).map(|_| SyntheticBlit::MatchedCopy {
-                match_idx: 0,
+fn distinct_shapes_may_cover_the_page_many_times() {
+    // A dozen strokes across the whole page, each its own shape: twelve page areas of
+    // rectangles, all of them drawn.
+    let n = 1024;
+    let strokes: Vec<_> = (0..12)
+        .map(|k| {
+            let mut px = vec![0; n * n];
+            for i in 0..n {
+                px[i * n + (i + k) % n] = 1;
+            }
+            SyntheticBlit::DirectImgOnly {
+                w: n,
+                h: n,
+                px,
                 x: 0,
                 y_bot: 0,
-            }))
-            .collect::<Vec<_>>()
+            }
+        })
+        .collect();
+    let doc = Document::open(jb2_page(1024, 1024, &strokes)).unwrap();
+    assert!(doc.page(0).unwrap().decode_mask().unwrap().is_some());
+}
+
+#[test]
+fn copies_of_a_symbol_are_bounded_on_the_canvas_drawn() {
+    // A 1024x1024 page may take copies covering 16 times its 2^20 pixels. Its `Sjbz`
+    // canvas is far smaller, but copies are drawn, and charged, on the whole page: these
+    // have their top left at the page's.
+    let copies = |n| {
+        let mut blits = vec![SyntheticBlit::DirectLibImg {
+            w: 1024,
+            h: 1024,
+            px: vec![1; 1024 * 1024],
+            x: 0,
+            y_bot: 16 - 1024,
+        }];
+        blits.extend((0..n).map(|_| SyntheticBlit::MatchedCopy {
+            match_idx: 0,
+            x: 0,
+            y_bot: 16 - 1024,
+        }));
+        blits
     };
-    let page = |n| {
-        att_djvu(&form(
-            b"DJVU",
-            &[
-                info_chunk(64, 64, 300, 22, Rotation::Rot0),
-                build_sjbz(64, 64, 0, &copies(n)),
-            ],
-        ))
-    };
-    // A page of 4096 pixels may cover up to 2^23 in all: 2048 full-page blits.
-    let doc = Document::open(page(2000)).unwrap();
-    assert!(doc.page(0).unwrap().decode_mask().is_ok());
-    let doc = Document::open(page(2100)).unwrap();
+    let doc = Document::open(jb2_page(1024, 16, &copies(15))).unwrap();
+    let mask = doc.page(0).unwrap().decode_mask();
+    assert!(mask.is_ok(), "{mask:?}");
+    let doc = Document::open(jb2_page(1024, 16, &copies(17))).unwrap();
     assert!(matches!(
         doc.page(0).unwrap().decode_mask(),
         Err(Error::LimitExceeded(_))
     ));
-}
-
-fn glyph_clone(blit: &SyntheticBlit) -> SyntheticBlit {
-    match blit {
-        SyntheticBlit::DirectLibImg { w, h, px, x, y_bot } => SyntheticBlit::DirectLibImg {
-            w: *w,
-            h: *h,
-            px: px.clone(),
-            x: *x,
-            y_bot: *y_bot,
-        },
-        _ => unreachable!(),
-    }
 }
 
 #[test]
@@ -1146,28 +1161,69 @@ fn a_child_dictionary_inherits_only_the_prefix_it_declares() {
 }
 
 #[test]
+fn image_memory_is_charged_as_it_is_allocated() {
+    // A 10000x10000 map coding one coefficient per block takes some 28 MB, though a
+    // dense image that size could take 225 MB.
+    let mut chunks = vec![info_chunk(10_000, 10_000, 300, 22, Rotation::Rot0)];
+    chunks.extend(build_dc_iw44_chunks(
+        b"BG44",
+        10_000,
+        10_000,
+        true,
+        Some(false),
+        None,
+        None,
+        None,
+    ));
+    let file = att_djvu(&form(b"DJVU", &chunks));
+    let limits = |mb: u64| Limits {
+        max_layer_bytes: mb << 20,
+        ..Limits::default()
+    };
+    let doc = Document::open_with_limits(file.clone(), limits(64)).unwrap();
+    assert!(
+        doc.page(0)
+            .unwrap()
+            .decode_layers()
+            .unwrap()
+            .background
+            .is_some()
+    );
+    // Every way to the background is held to the limit.
+    let doc = Document::open_with_limits(file, limits(16)).unwrap();
+    let page = doc.page(0).unwrap();
+    assert!(matches!(
+        page.decode_background(),
+        Err(Error::LimitExceeded(_))
+    ));
+    assert!(matches!(page.decode_layers(), Err(Error::LimitExceeded(_))));
+}
+
+#[test]
 fn image_layers_share_one_memory_budget() {
     let page = |mask: bool| {
-        let mut chunks = vec![info_chunk(64, 64, 300, 22, Rotation::Rot0)];
+        let mut chunks = vec![info_chunk(640, 640, 300, 22, Rotation::Rot0)];
         if mask {
-            chunks.push(build_sjbz(64, 64, 0, &[]));
+            chunks.push(build_sjbz(640, 640, 0, &[]));
         }
-        chunks.extend(build_dc_iw44_chunks(
-            b"BG44", 64, 64, false, None, None, None, None,
-        ));
-        chunks.extend(build_dc_iw44_chunks(
-            b"FG44", 64, 64, false, None, None, None, None,
-        ));
+        for id in [b"BG44", b"FG44"] {
+            chunks.extend(build_dc_iw44_chunks(
+                id, 640, 640, false, None, None, None, None,
+            ));
+        }
         att_djvu(&form(b"DJVU", &chunks))
     };
-    // Each layer may take 64 * 64 * 3 * 2.25 = 27648 bytes.
+    // Each layer's block tables take 20 * 20 * 3 * 256 = 307200 bytes.
     let limits = Limits {
-        max_layer_bytes: 40_000,
+        max_layer_bytes: 400_000,
         ..Limits::default()
     };
     let doc = Document::open_with_limits(page(true), limits).unwrap();
+    let with_mask = doc.page(0).unwrap();
+    assert!(with_mask.decode_background().is_ok());
+    assert!(with_mask.decode_foreground().is_ok());
     assert!(matches!(
-        doc.page(0).unwrap().decode_layers(),
+        with_mask.decode_layers(),
         Err(Error::LimitExceeded(_))
     ));
     // Without a mask the foreground never shows, so it isn't decoded or counted.
@@ -1184,4 +1240,60 @@ fn bookmarks_to_unknown_pages_resolve_to_nothing() {
     let outline = Document::open(file).unwrap().outline().unwrap().unwrap();
     assert_eq!(outline[0].page_index, None);
     assert_eq!(outline[1].page_index, Some(1));
+}
+
+#[test]
+fn child_dictionaries_share_what_they_inherit() {
+    let big = |k: usize| {
+        (
+            256,
+            256,
+            (0..256 * 256)
+                .map(|i| u8::from((i + k).is_multiple_of(3)))
+                .collect(),
+        )
+    };
+    let parent = shared("parent", &[build_djbz(&[big(0), big(1), big(2), big(3)])]);
+    let child = shared(
+        "child",
+        &[
+            chunk(b"INCL", b"parent"),
+            build_child_djbz(4, &[(2, 2, vec![1; 4])]),
+        ],
+    );
+    // A page with its own dictionary on top of the child's.
+    let page = form(
+        b"DJVU",
+        &[
+            info_chunk(32, 32, 300, 22, Rotation::Rot0),
+            chunk(b"INCL", b"child"),
+            build_child_djbz(5, &[big(4)]),
+            build_sjbz(
+                32,
+                32,
+                6,
+                &[SyntheticBlit::MatchedCopy {
+                    match_idx: 4,
+                    x: 4,
+                    y_bot: 24,
+                }],
+            ),
+        ],
+    );
+    let doc = Document::open(bundle(vec![
+        (parent.0, false, parent.1),
+        (child.0, false, child.1),
+        ("p".into(), true, page),
+    ]))
+    .unwrap();
+    // Four 256x256 shapes take 32 KiB; the child holds only its own 2x2 one.
+    let parent = doc.shared_dict(0).unwrap().unwrap();
+    let child = doc.shared_dict(1).unwrap().unwrap();
+    assert!(parent.own_bytes() >= 4 * 8192);
+    assert!(child.own_bytes() < 64, "{}", child.own_bytes());
+    assert_eq!(child.len(), 5);
+    // The page's mask counts the dictionary only it holds, not the shared ones.
+    let mask = doc.page(0).unwrap().decode_mask().unwrap().unwrap();
+    let bytes = mask.approx_memory_bytes();
+    assert!((8192..2 * 8192).contains(&bytes), "{bytes}");
 }

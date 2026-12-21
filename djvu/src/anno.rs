@@ -55,22 +55,99 @@ enum SExpr {
 
 const MAX_SEXPR_DEPTH: usize = 64;
 
+/// The most atoms and lists a page's annotations are parsed into; a page has a few
+/// per link.
+const MAX_SEXPR_NODES: usize = 200_000;
+
+/// The forms [`parse_annotations`] reads; others are skipped without being parsed.
+const USED_FORMS: [&str; 4] = ["background", "zoom", "mode", "maparea"];
+
+/// Parses the top-level lists of `input` whose head is one of [`USED_FORMS`], until
+/// [`MAX_SEXPR_NODES`] nodes have been made.
 fn parse_sexprs(input: &str) -> Vec<SExpr> {
     let bytes = input.as_bytes();
     let mut pos = 0usize;
     let mut out = Vec::new();
-    while pos < bytes.len() {
+    let mut nodes = MAX_SEXPR_NODES;
+    while pos < bytes.len() && nodes > 0 {
         skip_ws(bytes, &mut pos);
         if pos >= bytes.len() {
             break;
         }
-        if let Some(expr) = parse_one(bytes, &mut pos, 0) {
-            out.push(expr);
+        if bytes[pos] != b'(' {
+            skip_atom(bytes, &mut pos);
+            continue;
+        }
+        let mut head_end = pos + 1;
+        skip_ws(bytes, &mut head_end);
+        let head_start = head_end;
+        skip_atom(bytes, &mut head_end);
+        let head = &bytes[head_start..head_end];
+        if USED_FORMS.iter().any(|form| form.as_bytes() == head) {
+            if let Some(expr) = parse_one(bytes, &mut pos, 0, &mut nodes) {
+                out.push(expr);
+            }
         } else {
-            pos += 1;
+            skip_list(bytes, &mut pos);
         }
     }
     out
+}
+
+/// Moves past the atom or string at `pos`, or one byte if it starts neither.
+fn skip_atom(bytes: &[u8], pos: &mut usize) {
+    let start = *pos;
+    if bytes.get(*pos) == Some(&b'"') {
+        skip_string(bytes, pos);
+        return;
+    }
+    while *pos < bytes.len()
+        && !bytes[*pos].is_ascii_whitespace()
+        && !b"()\"".contains(&bytes[*pos])
+    {
+        *pos += 1;
+    }
+    if *pos == start {
+        *pos += 1;
+    }
+}
+
+/// Moves past the string opening at `pos`.
+fn skip_string(bytes: &[u8], pos: &mut usize) {
+    *pos += 1;
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b'\\' => *pos += 2,
+            b'"' => {
+                *pos += 1;
+                return;
+            }
+            _ => *pos += 1,
+        }
+    }
+}
+
+/// Moves past the list opening at `pos`, and the lists and strings inside it.
+fn skip_list(bytes: &[u8], pos: &mut usize) {
+    let mut depth = 0usize;
+    while *pos < bytes.len() {
+        match bytes[*pos] {
+            b'"' => {
+                skip_string(bytes, pos);
+                continue;
+            }
+            b'(' => depth += 1,
+            b')' => {
+                depth -= 1;
+                if depth == 0 {
+                    *pos += 1;
+                    return;
+                }
+            }
+            _ => {}
+        }
+        *pos += 1;
+    }
 }
 
 fn skip_ws(bytes: &[u8], pos: &mut usize) {
@@ -79,10 +156,16 @@ fn skip_ws(bytes: &[u8], pos: &mut usize) {
     }
 }
 
-fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<SExpr> {
+fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize, nodes: &mut usize) -> Option<SExpr> {
     if depth > MAX_SEXPR_DEPTH {
         return None;
     }
+    if *nodes == 0 {
+        // Out of nodes: stop parsing altogether.
+        *pos = bytes.len();
+        return None;
+    }
+    *nodes -= 1;
     skip_ws(bytes, pos);
     if *pos >= bytes.len() {
         return None;
@@ -100,7 +183,7 @@ fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize) -> Option<SExpr> {
                     *pos += 1;
                     break;
                 }
-                if let Some(item) = parse_one(bytes, pos, depth + 1) {
+                if let Some(item) = parse_one(bytes, pos, depth + 1, nodes) {
                     items.push(item);
                 } else {
                     *pos += 1;
@@ -393,5 +476,21 @@ mod tests {
             parse_annotations(&two, 1000, 65536, |_| None),
             Err(Error::LimitExceeded(_))
         ));
+    }
+
+    #[test]
+    fn unused_forms_are_skipped_and_nodes_capped() {
+        // An unused form holding a string with brackets, then a link.
+        let src = br##"(metadata (Title "a) (b") (x y z)) junk (maparea "#1" "" (rect 0 0 5 5))"##;
+        let annos =
+            parse_annotations(&[(src.as_slice(), false)], 1000, 65536, |_| Some(0)).unwrap();
+        assert_eq!(annos.links.len(), 1);
+        // Past the node cap parsing stops: the link after a huge list is not read.
+        let mut big = b"(mode ".to_vec();
+        big.extend(b"a ".repeat(MAX_SEXPR_NODES));
+        big.extend(br##") (maparea "#1" "" (rect 0 0 5 5))"##);
+        let annos =
+            parse_annotations(&[(big.as_slice(), false)], 1000, 1 << 24, |_| Some(0)).unwrap();
+        assert!(annos.links.is_empty());
     }
 }

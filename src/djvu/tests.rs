@@ -26,6 +26,8 @@ struct Zone {
     rect: (i32, i32, i32, i32),
     text: &'static str,
     children: Vec<Zone>,
+    /// Children joined with nothing, as in a script written without spaces.
+    tight: bool,
 }
 
 const PAGE: u8 = 1;
@@ -39,6 +41,15 @@ fn zone(kind: u8, rect: (i32, i32, i32, i32), children: Vec<Zone>) -> Zone {
         rect,
         text: "",
         children,
+        tight: false,
+    }
+}
+
+/// A line whose words are joined with nothing in the text.
+fn tight_line(rect: (i32, i32, i32, i32), children: Vec<Zone>) -> Zone {
+    Zone {
+        tight: true,
+        ..zone(LINE, rect, children)
     }
 }
 
@@ -48,6 +59,7 @@ fn leaf(kind: u8, rect: (i32, i32, i32, i32), text: &'static str) -> Zone {
         rect,
         text,
         children: Vec::new(),
+        tight: false,
     }
 }
 
@@ -59,6 +71,7 @@ impl Zone {
             return self.text.to_owned();
         }
         let separator = match self.kind {
+            _ if self.tight => "",
             WORD => "",
             LINE => " ",
             _ => "\n",
@@ -94,8 +107,8 @@ impl Zone {
             (None, None) => (xmin, ymin),
         };
         let separator = match self.kind {
+            _ if self.tight => 0,
             WORD => 0,
-            LINE => 1,
             _ => 1,
         };
         let u16 = |v: i32| ((v + 0x8000) as u16).to_be_bytes();
@@ -890,4 +903,83 @@ fn a_pages_text_stops_at_its_limit() {
         total <= MAX_PAGE_TEXT && total > MAX_PAGE_TEXT - 1024,
         "{total}"
     );
+}
+
+#[test]
+fn words_are_spaced_only_where_the_text_or_the_page_is() {
+    let s = SQUARE as i32;
+    let word = |x, y, text| leaf(WORD, (x, y, 2 * s, s), text);
+    let root = zone(
+        PAGE,
+        (0, 0, 160, 100),
+        vec![
+            // Touching words with nothing between them in the text, as in Chinese or
+            // Japanese.
+            tight_line(
+                (10, 20, 4 * s, s),
+                vec![word(10, 20, "日本"), word(10 + 2 * s, 20, "語の")],
+            ),
+            // Words a clear gap apart, though the text runs them together.
+            tight_line(
+                (10, 60, 70, s),
+                vec![word(10, 60, "ab"), word(68, 60, "cd")],
+            ),
+            // Words the text separates.
+            zone(
+                LINE,
+                (10, 80, 70, s),
+                vec![word(10, 80, "ef"), word(24, 80, "gh")],
+            ),
+        ],
+    );
+    let source = open_bytes(att_djvu(&form(
+        b"DJVU",
+        &[
+            info_chunk(160, 100, 300, 22, Rotation::Rot0),
+            txta(&root, 100),
+        ],
+    )));
+    let text = source.text(0);
+    let lines: Vec<_> = text.lines.iter().map(|line| line.text.as_str()).collect();
+    assert_eq!(lines, ["日本語の", "ab cd", "ef gh"]);
+}
+
+/// Decodes every page of the files listed in `DJVU_SAMPLES` in order, through
+/// the layer cache, and counts the pages that fail; `DJVU_FILE` picks one file
+/// by its index. Run with
+/// `cargo test --release --features djvu every_page -- --ignored --nocapture`.
+#[test]
+#[ignore]
+fn real_files_every_page() {
+    let Ok(list) = std::env::var("DJVU_SAMPLES") else {
+        return;
+    };
+    let only: Option<usize> = std::env::var("DJVU_FILE").ok().and_then(|n| n.parse().ok());
+    for (n, path) in list.lines().filter(|l| !l.is_empty()).enumerate() {
+        if only.is_some_and(|only| only != n) {
+            continue;
+        }
+        let source = match Djvu::open(std::fs::read(path).unwrap().into()) {
+            Ok(source) => source,
+            Err(error) => {
+                println!("file {n}: {error}");
+                continue;
+            }
+        };
+        let (mut failed, mut including, mut own_dictionary) = (Vec::new(), 0, 0);
+        for page in 0..source.page_count() {
+            let ids = source.inner.doc.page(page).unwrap().chunk_ids().unwrap();
+            including += usize::from(ids.contains(b"INCL"));
+            own_dictionary += usize::from(ids.contains(b"Djbz"));
+            if source.inner.layers(page).is_none() {
+                failed.push(page);
+            }
+            source.text(page);
+        }
+        println!(
+            "file {n}: {} pages, {} failed {failed:?}, {including} including, {own_dictionary} with their own dictionary",
+            source.page_count(),
+            failed.len()
+        );
+    }
 }

@@ -53,9 +53,11 @@ const CACHE_BUDGET: usize = 256 << 20;
 #[cfg(target_arch = "wasm32")]
 const CACHE_BUDGET: usize = 64 << 20;
 
-/// The most text a page gives, in bytes: a file's zones may be nested deep,
-/// and what they cover is copied out per line.
+/// The most text a page gives: bytes, lines and glyphs. A dense printed page
+/// has a few hundred lines and some thousands of characters.
 const MAX_PAGE_TEXT: usize = 4 << 20;
+const MAX_PAGE_LINES: usize = 20_000;
+const MAX_PAGE_GLYPHS: usize = 200_000;
 
 /// Opens a DjVu file.
 pub(crate) fn open(bytes: Arc<[u8]>) -> Result<Arc<dyn Source>, OpenError> {
@@ -158,31 +160,6 @@ fn open_error(error: djvu::Error) -> OpenError {
     }
 }
 
-/// A page's layers, leaving out any in a codec the decoder lacks.
-fn decode_layers(page: &djvu::Page<'_>) -> Result<djvu::PageLayers, djvu::Error> {
-    fn unless_unsupported<T>(layer: Result<T, djvu::Error>, absent: T) -> Result<T, djvu::Error> {
-        match layer {
-            Err(djvu::Error::UnsupportedFormat(_)) => Ok(absent),
-            layer => layer,
-        }
-    }
-    let mask = unless_unsupported(page.decode_mask(), None)?;
-    page.check_layer_memory(mask.is_some())?;
-    let background = unless_unsupported(page.decode_background(), None)?;
-    // Foreground colours only show through the mask.
-    let foreground = if mask.is_some() {
-        unless_unsupported(page.decode_foreground(), djvu::FgLayer::SolidBlack)?
-    } else {
-        djvu::FgLayer::SolidBlack
-    };
-    Ok(djvu::PageLayers {
-        info: page.info(),
-        mask,
-        background,
-        foreground,
-    })
-}
-
 /// 72 / dpi, with the decoder's 300 dpi for a page that gives none.
 fn points_per_pixel(info: djvu::PageInfo) -> f64 {
     72. / if info.dpi == 0 {
@@ -227,15 +204,20 @@ impl Source for Djvu {
             .and_then(|page| page.text())
             .ok()
             .flatten();
-        let mut lines = Vec::new();
-        // Text left before the page's limit; zero once a line overran it.
-        let budget = std::cell::Cell::new(MAX_PAGE_TEXT);
-        let mut push = |line: TextLine| match budget.get().checked_sub(line.text.len()) {
-            Some(left) => {
-                budget.set(left);
+        let mut lines: Vec<TextLine> = Vec::new();
+        let mut text_bytes = 0;
+        let mut glyphs = 0;
+        // Whether the page's limits are reached; the line that would pass one is left out.
+        let full = std::cell::Cell::new(false);
+        let mut push = |line: TextLine| {
+            text_bytes += line.text.len();
+            glyphs += line.glyphs.len();
+            if text_bytes > MAX_PAGE_TEXT || glyphs > MAX_PAGE_GLYPHS {
+                full.set(true);
+            } else {
                 lines.push(line);
+                full.set(lines.len() == MAX_PAGE_LINES);
             }
-            None => budget.set(0),
         };
         match &text {
             Some(djvu::PageText {
@@ -243,7 +225,7 @@ impl Source for Djvu {
                 root: Some(root),
                 ..
             }) => collect_lines(text, root, &mut |words| {
-                if budget.get() > 0
+                if !full.get()
                     && let Some(line) = text_line(words, |rect| self.rect(page, rect))
                 {
                     push(line);
@@ -256,8 +238,11 @@ impl Source for Djvu {
             }) => {
                 let bounds = Rect::from_origin_size((0., 0.), self.page_size(page));
                 for line in text.split(['\n', '\x0b', '\x1d', '\x1f']) {
+                    if full.get() {
+                        break;
+                    }
                     let line = normalize(line);
-                    if line.is_empty() || budget.get() == 0 {
+                    if line.is_empty() {
                         continue;
                     }
                     push(TextLine {
@@ -361,14 +346,38 @@ fn area_bounds(area: &djvu::LinkArea) -> Option<djvu::Rect> {
 /// and its box.
 type Piece = (String, djvu::Rect);
 
+/// A word of a line: its pieces, and whether a space comes before it.
+struct Word {
+    pieces: Vec<Piece>,
+    spaced: bool,
+}
+
+/// Whether the reader sees a space between zones `a` and `b`: the text
+/// between them has one, or their boxes stand apart by more than a third of
+/// their size. Text in scripts written without spaces has neither.
+fn separated(text: &str, a: &djvu::TextZone, b: &djvu::TextZone) -> bool {
+    let between = text.get(a.text_range.end..b.text_range.start).unwrap_or("");
+    if between.chars().any(|c| c.is_whitespace() || c.is_control()) {
+        return true;
+    }
+    let (a, b) = (a.rect, b.rect);
+    let gap = |a0: i32, a_len: u32, b0: i32, b_len: u32| {
+        let (a0, b0) = (i64::from(a0), i64::from(b0));
+        (b0 - (a0 + i64::from(a_len))).max(a0 - (b0 + i64::from(b_len)))
+    };
+    let gap = gap(a.x, a.width, b.x, b.width).max(gap(a.y, a.height, b.y, b.height));
+    let size = |r: djvu::Rect| i64::from(r.width.min(r.height));
+    3 * gap > size(a).max(size(b))
+}
+
 /// Calls `emit` with the words of each line under `zone`, in file order. A
 /// line is a line zone, or a zone above lines that has no lines in it.
-fn collect_lines(text: &str, zone: &djvu::TextZone, emit: &mut impl FnMut(Vec<Vec<Piece>>)) {
-    use djvu::TextZoneKind::{Char, Line, Word};
+fn collect_lines(text: &str, zone: &djvu::TextZone, emit: &mut impl FnMut(Vec<Word>)) {
+    use djvu::TextZoneKind::{Char, Line, Word as WordZone};
     let holds_lines = zone
         .children
         .iter()
-        .any(|child| !matches!(child.kind, Word | Char));
+        .any(|child| !matches!(child.kind, WordZone | Char));
     if zone.kind != Line && holds_lines {
         for child in &zone.children {
             collect_lines(text, child, emit);
@@ -376,30 +385,49 @@ fn collect_lines(text: &str, zone: &djvu::TextZone, emit: &mut impl FnMut(Vec<Ve
         return;
     }
     let zone_text = |zone: &djvu::TextZone| text.get(zone.text_range.clone()).unwrap_or("");
-    let mut words: Vec<Vec<Piece>> = Vec::new();
+    let mut words: Vec<Word> = Vec::new();
     match zone.kind {
-        Word | Char => words.push(pieces_of_word(zone, zone_text)),
+        WordZone | Char => words.push(Word {
+            pieces: pieces_of_word(zone, zone_text),
+            spaced: false,
+        }),
         _ if zone.children.is_empty() => {
-            words.push(vec![(normalize(zone_text(zone)), zone.rect)]);
+            words.push(Word {
+                pieces: vec![(normalize(zone_text(zone)), zone.rect)],
+                spaced: false,
+            });
         }
         _ => {
             // Character zones straight under the line: a blank one ends a word.
             let mut open = false;
+            let mut blank = false;
+            let mut prev: Option<&djvu::TextZone> = None;
             for child in &zone.children {
-                if child.kind == Word {
-                    words.push(pieces_of_word(child, zone_text));
+                let spaced = blank || prev.is_some_and(|prev| separated(text, prev, child));
+                if child.kind == WordZone {
+                    words.push(Word {
+                        pieces: pieces_of_word(child, zone_text),
+                        spaced,
+                    });
                     open = false;
+                    blank = false;
                 } else {
                     let piece = normalize(zone_text(child));
                     if piece.is_empty() {
                         open = false;
-                    } else if open {
-                        words.last_mut().unwrap().push((piece, child.rect));
+                        blank = true;
+                    } else if open && !spaced {
+                        words.last_mut().unwrap().pieces.push((piece, child.rect));
                     } else {
-                        words.push(vec![(piece, child.rect)]);
+                        words.push(Word {
+                            pieces: vec![(piece, child.rect)],
+                            spaced,
+                        });
                         open = true;
+                        blank = false;
                     }
                 }
+                prev = Some(child);
             }
         }
     }
@@ -433,15 +461,15 @@ fn normalize(text: &str) -> String {
         .join(" ")
 }
 
-fn text_line(words: Vec<Vec<Piece>>, to_points: impl Fn(djvu::Rect) -> Rect) -> Option<TextLine> {
+fn text_line(words: Vec<Word>, to_points: impl Fn(djvu::Rect) -> Rect) -> Option<TextLine> {
     let mut text = String::new();
     let mut glyphs = Vec::new();
-    for word in words {
-        let word: Vec<_> = word.into_iter().filter(|(t, _)| !t.is_empty()).collect();
+    for Word { pieces, spaced } in words {
+        let word: Vec<_> = pieces.into_iter().filter(|(t, _)| !t.is_empty()).collect();
         if word.is_empty() {
             continue;
         }
-        if !text.is_empty() {
+        if spaced && !text.is_empty() {
             text.push(' ');
         }
         for (piece, rect) in word {
@@ -534,7 +562,7 @@ impl Inner {
         };
         let layers = slot
             .get_or_init(|| {
-                let layers = self.doc.page(page).and_then(|page| decode_layers(&page));
+                let layers = self.doc.page(page).and_then(|page| page.decode_layers());
                 layers.ok().map(Arc::new)
             })
             .clone();

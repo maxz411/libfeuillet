@@ -67,10 +67,12 @@ pub struct Limits {
     /// Maximum number of zones in a `TXTa`/`TXTz` tree.
     pub max_text_zones: usize,
     /// Maximum bytes the wavelet coefficients of one page's background and foreground
-    /// images may take together, counted from their headers before decoding as the most
-    /// they can grow to (2.25 bytes per pixel and colour plane).
+    /// images may take together, charged as they are allocated while decoding.
     pub max_layer_bytes: u64,
 }
+
+/// How many times over its canvas a page's copied symbols may cover it.
+const MAX_COPY_COVERAGE: u64 = 16;
 
 impl Default for Limits {
     fn default() -> Self {
@@ -611,6 +613,8 @@ impl<'doc> Page<'doc> {
     pub fn decode_mask(&self) -> Result<Option<Jb2Mask>> {
         let mut dict: Option<Arc<Jb2Dictionary>> = None;
         let mut sjbz_data: Option<&[u8]> = None;
+        // Dictionaries in the page itself, not shared with other pages.
+        let mut own_dict_bytes = 0;
 
         for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
@@ -626,6 +630,7 @@ impl<'doc> Page<'doc> {
                 }
                 b"Djbz" => {
                     let local_d = jb2::decode_djbz(chunk.data, dict, self.doc.jb2_limits())?;
+                    own_dict_bytes += local_d.own_bytes();
                     dict = Some(Arc::new(local_d));
                 }
                 b"Sjbz" => {
@@ -640,14 +645,35 @@ impl<'doc> Page<'doc> {
             }
         }
 
-        match sjbz_data {
-            Some(raw) => Ok(Some(jb2::decode_sjbz(raw, dict, self.doc.jb2_limits())?)),
-            None => Ok(None),
+        let Some(raw) = sjbz_data else {
+            return Ok(None);
+        };
+        let mut mask = jb2::decode_sjbz(raw, dict, self.doc.jb2_limits())?;
+        mask.hold_dictionary(own_dict_bytes);
+        // Drawing copies of a symbol visits every pixel they cover on the page's canvas,
+        // where a newly decoded shape has already cost its area: hold the copies to a
+        // generous multiple of the canvas.
+        let info = self.info();
+        let canvas = u64::from(info.width) * u64::from(info.height);
+        if mask.copied_pixels(info.width, info.height)
+            > canvas.max(1 << 20).saturating_mul(MAX_COPY_COVERAGE)
+        {
+            return Err(Error::LimitExceeded("JB2 copied symbol pixels"));
         }
+        Ok(Some(mask))
     }
 
-    /// Decodes the page's IW44 background layer (`BG44`, `PM44`, or `BM44`) as wavelet coefficients.
+    /// Decodes the page's IW44 background layer (`BG44`, `PM44`, or `BM44`) as wavelet
+    /// coefficients, within [`Limits::max_layer_bytes`].
     pub fn decode_background(&self) -> Result<Option<Iw44Image>> {
+        self.background_within(&mut self.layer_budget())
+    }
+
+    fn layer_budget(&self) -> iw44::LayerBudget {
+        iw44::LayerBudget::new(self.doc.limits.max_layer_bytes)
+    }
+
+    fn background_within(&self, budget: &mut iw44::LayerBudget) -> Result<Option<Iw44Image>> {
         let mut bg_chunks: Vec<&[u8]> = Vec::new();
         for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
@@ -667,12 +693,18 @@ impl<'doc> Page<'doc> {
             Ok(Some(iw44::decode_iw44_chunks(
                 &bg_chunks,
                 self.doc.limits.max_page_pixels,
+                budget,
             )?))
         }
     }
 
-    /// Decodes the page's foreground color layer (`FG44`, `FGbz`, or [`FgLayer::SolidBlack`]).
+    /// Decodes the page's foreground color layer (`FG44`, `FGbz`, or [`FgLayer::SolidBlack`]),
+    /// within [`Limits::max_layer_bytes`].
     pub fn decode_foreground(&self) -> Result<FgLayer> {
+        self.foreground_within(&mut self.layer_budget())
+    }
+
+    fn foreground_within(&self, budget: &mut iw44::LayerBudget) -> Result<FgLayer> {
         let mut fg44_chunks: Vec<&[u8]> = Vec::new();
         let mut fgbz_data: Option<&[u8]> = None;
 
@@ -695,44 +727,31 @@ impl<'doc> Page<'doc> {
             return Ok(FgLayer::Palette(pal));
         }
         if !fg44_chunks.is_empty() {
-            let iw = iw44::decode_iw44_chunks(&fg44_chunks, self.doc.limits.max_page_pixels)?;
+            let iw =
+                iw44::decode_iw44_chunks(&fg44_chunks, self.doc.limits.max_page_pixels, budget)?;
             return Ok(FgLayer::Iw44(iw));
         }
         Ok(FgLayer::SolidBlack)
     }
 
-    /// Checks, from their headers alone, that the page's wavelet images fit
-    /// [`Limits::max_layer_bytes`] together: the background, and the foreground if
-    /// `foreground` (a foreground is only drawn through a mask).
-    pub fn check_layer_memory(&self, foreground: bool) -> Result<()> {
-        let mut total: u64 = 0;
-        let mut seen_bg = false;
-        let mut seen_fg = false;
-        for chunk_res in ChunkIter::new(self.form_data()) {
-            let chunk = chunk_res?;
-            let first = match &chunk.id {
-                b"BG44" | b"PM44" | b"BM44" => !std::mem::replace(&mut seen_bg, true),
-                b"FG44" if foreground => !std::mem::replace(&mut seen_fg, true),
-                _ => false,
-            };
-            if first {
-                total = total.saturating_add(iw44::worst_case_bytes(chunk.data)?);
+    /// Decodes all visual layers of this page into a cacheable [`PageLayers`] bundle, its
+    /// wavelet images sharing one [`Limits::max_layer_bytes`]. A foreground image is
+    /// decoded only for a page with a mask, the only place it shows. A layer in a codec
+    /// this crate lacks (`Smmr`, `BGjp`, `FGjp`) is left out: without the mask or
+    /// background the page shows what remains on white, and without foreground colours
+    /// the mask draws in black.
+    pub fn decode_layers(&self) -> Result<PageLayers> {
+        fn unless_unsupported<T>(layer: Result<T>, absent: T) -> Result<T> {
+            match layer {
+                Err(Error::UnsupportedFormat(_)) => Ok(absent),
+                layer => layer,
             }
         }
-        if total > self.doc.limits.max_layer_bytes {
-            return Err(Error::LimitExceeded("page image layer bytes"));
-        }
-        Ok(())
-    }
-
-    /// Decodes all visual layers of this page into a cacheable [`PageLayers`] bundle. A
-    /// foreground image is decoded only for a page with a mask, the only place it shows.
-    pub fn decode_layers(&self) -> Result<PageLayers> {
-        let mask = self.decode_mask()?;
-        self.check_layer_memory(mask.is_some())?;
-        let background = self.decode_background()?;
+        let mut budget = self.layer_budget();
+        let mask = unless_unsupported(self.decode_mask(), None)?;
+        let background = unless_unsupported(self.background_within(&mut budget), None)?;
         let foreground = if mask.is_some() {
-            self.decode_foreground()?
+            unless_unsupported(self.foreground_within(&mut budget), FgLayer::SolidBlack)?
         } else {
             FgLayer::SolidBlack
         };
