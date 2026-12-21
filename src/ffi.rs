@@ -1,8 +1,8 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
 use crate::arena::AppendArena;
 use crate::{
-    Annotation, DecryptionError, Document, Edit, EditError, HitTester, Kind, LoadPdfError,
-    ObjectIdentifier, Snapshot, TextLine,
+    Annotation, DecryptionError, Document, Edit, HitTester, Kind, LoadPdfError, ObjectIdentifier,
+    Snapshot, TextLine,
     kurbo::{Point, Rect, Size},
 };
 use std::{
@@ -609,12 +609,36 @@ unsafe extern "C" fn feuillet_free_bytes(bytes: FeuilletBytes) {
 
 #[unsafe(no_mangle)]
 extern "C" fn feuillet_edit_status(doc: Option<&Document>) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| match doc?.edit_error() {
-        None => Some(1),
-        Some(EditError::Encrypted) => Some(2),
-        Some(_) => Some(3),
+    catch_unwind(AssertUnwindSafe(|| {
+        let doc = doc?;
+        Some(match doc.edit_error() {
+            Some(_) => 3,
+            None if !doc.may_annotate() => 2,
+            None => 1,
+        })
     }))
     .ok()
     .flatten()
     .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_permissions(
+    doc: Option<&Document>,
+    permissions: Option<&mut u32>,
+    owner: Option<&mut bool>,
+) -> bool {
+    catch_unwind(AssertUnwindSafe(|| {
+        let encryption = doc?.encryption()?;
+        if let Some(permissions) = permissions {
+            *permissions = encryption.permissions();
+        }
+        if let Some(owner) = owner {
+            *owner = encryption.owner();
+        }
+        Some(())
+    }))
+    .ok()
+    .flatten()
+    .is_some()
 }

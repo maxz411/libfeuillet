@@ -206,24 +206,45 @@ fn clearing_the_layer_restores_the_opened_pdf() {
 }
 
 #[test]
-fn encrypted_files_refuse_edits_but_still_render() {
+fn encrypted_files_take_edits_and_save_encrypted() {
     let bytes = include_bytes!("locked.pdf");
     let mut doc = Document::new_with_password(bytes.to_vec(), "reader").unwrap();
-    assert_eq!(doc.edit_error(), Some(EditError::Encrypted));
-    assert_eq!(document().edit_error(), None);
+    assert_eq!(doc.edit_error(), None);
+    assert!(doc.may_annotate());
+    assert!(!doc.encryption().unwrap().owner());
+    assert!(document().encryption().is_none());
     let note = Annotation {
         rect: Rect::new(10., 10., 30., 30.),
+        contents: "Café".into(),
         ..Annotation::new(Kind::Text, [1., 1., 0.])
     };
-    assert_eq!(
-        doc.set_layer(&[Edit::Add {
-            page: 0,
-            annotation: note,
-        }]),
-        Err(EditError::Encrypted)
-    );
-    let image = doc.snapshot(0, doc.page_size(0).to_rect(), 100).unwrap();
-    assert_eq!(&image.pixels[..4], &[255, 0, 0, 255]);
+    let add = [Edit::Add {
+        page: 0,
+        annotation: note,
+    }];
+    let area = doc.page_size(0).to_rect();
+    let before = doc.snapshot(0, area, 100).unwrap().pixels;
+    doc.set_layer(&add).unwrap();
+    assert_ne!(doc.snapshot(0, area, 100).unwrap().pixels, before);
+
+    let saved = doc.save(&add, 0).unwrap();
+    assert!(!saved[bytes.len()..].windows(3).any(|w| w == b"Caf"));
+    assert!(Document::new(saved.clone()).is_err());
+    let reopened = Document::new_with_password(saved, "reader").unwrap();
+    let found = reopened.annotations(0);
+    assert_eq!(found.len(), 1);
+    assert_eq!(found[0].annotation.contents, "Café");
+}
+
+#[test]
+fn permissions_say_whether_annotating_is_allowed() {
+    let bytes = include_bytes!("no_annotating.pdf");
+    let doc = Document::new(bytes.to_vec()).unwrap();
+    assert!(!doc.may_annotate());
+    assert_eq!(doc.encryption().unwrap().permissions() & 1 << 5, 0);
+    assert_eq!(doc.edit_error(), None);
+    let owner = Document::new_with_password(bytes.to_vec(), "owner").unwrap();
+    assert!(owner.may_annotate());
 }
 
 fn markup(kind: Kind, top: f64) -> Annotation {

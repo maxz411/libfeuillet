@@ -137,6 +137,14 @@ FeuilletBytes feuillet_save(const FeuilletDocument *document,
     const FeuilletAnnotation *put, size_t put_count,
     const FeuilletRemoval *remove, size_t remove_count, int64_t modified);
 void feuillet_free_bytes(FeuilletBytes bytes);
-// Whether feuillet_set_layer can apply edits. A null handle returns 0.
-typedef enum { FEUILLET_EDITABLE = 1, FEUILLET_ENCRYPTED, FEUILLET_DAMAGED } FeuilletEditStatus;
+// Whether the file takes edits. NOT_PERMITTED: an encrypted file opened
+// without its owner password whose permissions don't grant adding or changing
+// annotations (bit 6); edits still apply, honouring it is up to the host.
+// DAMAGED: feuillet_set_layer and feuillet_save fail. A null handle returns 0.
+typedef enum { FEUILLET_EDITABLE = 1, FEUILLET_NOT_PERMITTED, FEUILLET_DAMAGED } FeuilletEditStatus;
 FeuilletEditStatus feuillet_edit_status(const FeuilletDocument *document);
+// Whether the file is encrypted. If it is, sets *permissions to its /P flags
+// and *owner to whether it was opened with the owner password. Either pointer
+// may be null.
+bool feuillet_permissions(const FeuilletDocument *document, uint32_t *permissions,
+    bool *owner);

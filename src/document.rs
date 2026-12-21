@@ -7,10 +7,10 @@ use hayro_interpret::{Context, Device, InterpreterCache, InterpreterSettings, in
 use vello::Scene;
 use vello::kurbo::{Affine, Rect, Size};
 
-use crate::EditError;
 use crate::arena::AppendArena;
 use crate::device::{Cache, SceneDevice};
 use crate::hits::HitTester;
+use crate::{EditError, Encryption};
 
 /// A PDF file whose pages can be turned into vello scenes, with a layer of
 /// annotation edits displayed over it. The opened bytes are never modified.
@@ -162,7 +162,11 @@ impl Document {
         if let Some(error) = error {
             return Err(error);
         }
-        self.pdf = Arc::new(Pdf::new(view).map_err(|_| EditError::Damaged)?);
+        let pdf = match self.source.encryption() {
+            Some(encryption) => Pdf::new_with_encryption(view, &encryption),
+            None => Pdf::new(view),
+        };
+        self.pdf = Arc::new(pdf.map_err(|_| EditError::Damaged)?);
         Ok(())
     }
 
@@ -175,9 +179,25 @@ impl Document {
         self.user_layer(edits)?.apply(&self.source, Some(modified))
     }
 
-    /// Why the file can't be edited (encrypted or damaged), or `None` if it can.
+    /// Why the file can't take edits (damaged), or `None` if it can. An
+    /// encrypted file takes them like any other, and saves encrypted.
     pub fn edit_error(&self) -> Option<EditError> {
         hayro_edit::check(&self.source).err()
+    }
+
+    /// How the file is encrypted, when it is: its permission flags (`/P`) and
+    /// whether it was opened with the owner password.
+    pub fn encryption(&self) -> Option<Encryption> {
+        self.source.encryption()
+    }
+
+    /// Whether the file allows adding and changing annotations: it isn't
+    /// encrypted, was opened with the owner password, or its permissions grant
+    /// it (bit 6 of `/P`). Edits apply either way; honouring this is up to
+    /// the host.
+    pub fn may_annotate(&self) -> bool {
+        self.encryption()
+            .is_none_or(|e| e.owner() || e.permissions() & 1 << 5 != 0)
     }
 
     fn user_layer(&self, edits: &[Edit]) -> Result<Layer, EditError> {
