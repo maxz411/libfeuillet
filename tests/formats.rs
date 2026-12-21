@@ -193,7 +193,15 @@ impl Source for Pages {
         } else if page == 1 {
             ops.push(Op::Image(ImageOp {
                 raster: self.picture.clone(),
-                transform: Affine::translate((0., 20.)) * Affine::scale(200. / 256.),
+                // Lower down in larger text.
+                transform: Affine::translate((
+                    0.,
+                    if self.options.font_size > 12. {
+                        130.
+                    } else {
+                        20.
+                    },
+                )) * Affine::scale(200. / 256.),
             }));
             ops.push(self.run(90., 250., 1));
         }
@@ -252,10 +260,11 @@ impl Source for Pages {
         }]
     }
     fn locate(&self, page: usize, y: f64) -> Location {
-        // Each page holds a hundred bytes of the file, a byte for each 3 points.
+        // Each page holds a hundred bytes of the file, a byte for each 3
+        // points, with flow's tolerance for rounding.
         Location {
             section: 0,
-            offset: (page * 100) as u32 + (y.clamp(0., 299.) / 3.) as u32,
+            offset: (page * 100) as u32 + ((y.clamp(0., 299.) + 0.01) / 3.) as u32,
         }
     }
     fn resolve(&self, location: Location) -> Destination {
@@ -275,6 +284,16 @@ impl Source for Pages {
             options: options.normalized(),
         }))
     }
+}
+
+fn document_source() -> Arc<Pages> {
+    Arc::new(Pages {
+        font: square_font(),
+        picture: Arc::new(Halves {
+            reductions: Mutex::default(),
+        }),
+        options: LayoutOptions::default(),
+    })
 }
 
 fn document() -> (Document, Arc<Halves>) {
@@ -365,6 +384,28 @@ fn draws_pictures_at_the_reduction_shown() {
     let frame = viewer.render().unwrap();
     assert!(near(pixel(frame, 200, 50, 70), [255, 0, 0]));
     assert!(near(pixel(frame, 200, 150, 70), [0, 0, 255]));
+
+    // Laid out again, the picture moves; the decoded pieces it shares with
+    // the first layout mustn't bring the old place along.
+    let larger = viewer
+        .document()
+        .relaid(&LayoutOptions {
+            font_size: 16.,
+            ..Default::default()
+        })
+        .unwrap();
+    let snap = larger.snapshot(1, PAGE.to_rect(), 300).unwrap();
+    let at = |x, y| pixel(&snap.pixels, 200, x, y);
+    assert!(
+        near(at(50, 70), [255, 255, 255]),
+        "old place {:?}",
+        at(50, 70)
+    );
+    assert!(
+        near(at(50, 180), [255, 0, 0]),
+        "new place {:?}",
+        at(50, 180)
+    );
 }
 
 #[test]
@@ -385,6 +426,19 @@ fn reads_text_links_outline_and_locations_from_the_source() {
     let there = document.resolve(location);
     assert_eq!((there.page, there.point), (1, Some(Point::new(0., 60.))));
     assert_eq!(document.layout(), Some(LayoutOptions::default()));
+
+    // A viewer gone to a location reads it back, at any zoom.
+    let mut viewer = CpuViewer::new(Document::from_source(
+        document_source(),
+        b"# Notes\n".as_slice().into(),
+    ));
+    viewer.resize(200, 100);
+    viewer.zoom_to(1.37, Point::ZERO);
+    for offset in (0..100).chain(101..170) {
+        let location = Location { section: 0, offset };
+        viewer.go_to_location(location);
+        assert_eq!(viewer.location(), location);
+    }
 
     // Larger text: three pages, sharing the source, and the same place.
     let larger = document

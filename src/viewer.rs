@@ -160,7 +160,8 @@ impl<T> Viewport<T> {
     /// The location of what is at the top of the viewport, to come back to
     /// with [`Viewport::go_to_location`], also after a relayout.
     pub fn location(&self) -> Location {
-        let top = -self.origin().y / self.zoom;
+        // Unrounded, so that a location gone to reads back the same.
+        let top = -self.logical_origin().y / self.zoom;
         let page = self
             .pages
             .partition_point(|page| page.y1 <= top)

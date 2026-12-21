@@ -125,7 +125,7 @@ impl Laid {
                 },
                 Op::Image(image) => {
                     if let Some(piece) = self.shared.rasters.piece(image, to_device, visible) {
-                        canvas.image(&piece, to_device * piece.transform);
+                        canvas.image(&piece, to_device * image.transform * piece.transform);
                     }
                 }
                 Op::PushClip(rect) => canvas.push_clip(*rect, to_device),
@@ -286,7 +286,8 @@ pub(crate) struct Piece {
     pixels: Blob<u8>,
     width: u32,
     height: u32,
-    /// From the piece's pixels to the page.
+    /// From the piece's pixels to the raster's. Not to the page: relaid
+    /// documents share pieces and may place the picture elsewhere.
     transform: Affine,
     pixmap: OnceLock<Arc<Pixmap>>,
 }
@@ -406,8 +407,7 @@ impl Rasters {
         }
         let (pixels, w, h) = shrink(pixels, w, h, reduction / decoded);
         let piece = Arc::new(Piece {
-            transform: image.transform
-                * Affine::translate((f64::from(region.x), f64::from(region.y)))
+            transform: Affine::translate((f64::from(region.x), f64::from(region.y)))
                 * Affine::scale_non_uniform(
                     f64::from(region.width) / f64::from(w),
                     f64::from(region.height) / f64::from(h),
