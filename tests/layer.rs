@@ -247,7 +247,7 @@ fn note(left: f64, top: f64) -> Annotation {
 
 /// The hits at `(x, y)` within `reach`.
 fn hits(doc: &Document, page: usize, (x, y): (f64, f64), reach: f64) -> Vec<Hit> {
-    doc.hits(page, Point::new(x, y), reach)
+    doc.hit_tester().hits(page, Point::new(x, y), reach)
 }
 
 fn only(hits: &[Hit]) -> (Kind, Option<ObjectIdentifier>, Option<usize>) {
@@ -366,4 +366,42 @@ fn hits_follow_replaced_and_removed_file_annotations() {
     .unwrap();
     assert!(hits(&doc, 0, (125., 75.), 0.).is_empty());
     assert!(hits(&doc, 0, (50., 150.), 0.).is_empty());
+}
+
+#[test]
+fn hits_say_whether_the_point_is_in_the_marked_area() {
+    let mut doc = document();
+    doc.set_layer(&[Edit::Add {
+        page: 0,
+        annotation: markup(Kind::Underline, 50.),
+    }])
+    .unwrap();
+    // On the word, 10 points above its line at y = 66.8.
+    let word = hits(&doc, 0, (50., 56.8), 12.);
+    assert_eq!(word.len(), 1);
+    assert!(word[0].inside && word[0].distance > 9.);
+    // As near the line, but below the quad.
+    let below = hits(&doc, 0, (50., 72.), 12.);
+    assert!(!below[0].inside);
+    // Ink marks no area, even on its line.
+    assert!(!hits(&doc, 0, (125., 75.), 0.)[0].inside);
+}
+
+#[test]
+fn a_hit_tester_keeps_what_was_displayed_and_crosses_threads() {
+    fn shared<T: Send + Sync + 'static>(_: &T) {}
+    let mut doc = document();
+    let before = doc.hit_tester();
+    shared(&before);
+    doc.set_layer(&[Edit::Remove {
+        page: 0,
+        object: FILE_INK,
+    }])
+    .unwrap();
+    let after = doc.hit_tester();
+    let at = Point::new(125., 75.);
+    let found = std::thread::spawn(move || before.hits(0, at, 0.).len())
+        .join()
+        .unwrap();
+    assert_eq!((found, after.hits(0, at, 0.).len()), (1, 0));
 }

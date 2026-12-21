@@ -26,6 +26,7 @@ mod document;
 #[cfg(not(target_arch = "wasm32"))]
 mod ffi;
 mod gpu;
+mod hits;
 mod text;
 mod viewer;
 #[cfg(target_arch = "wasm32")]
@@ -34,10 +35,11 @@ mod web;
 mod web_cpu;
 
 pub use cpu::{Cpu, CpuViewer, Snapshot};
-pub use document::{Document, Hit};
+pub use document::Document;
 pub use hayro_edit::{Annotation, Edit, Error as EditError, Found, Kind, flags};
 pub use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 pub use hayro_interpret::hayro_syntax::{DecryptionError, LoadPdfError};
+pub use hits::{Hit, HitTester};
 pub use text::{TextGlyph, TextLayer, TextLine};
 pub use vello;
 pub use vello::{kurbo, wgpu};

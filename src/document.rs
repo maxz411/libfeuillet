@@ -1,16 +1,16 @@
 use std::sync::{Arc, OnceLock};
 
-use hayro_edit::{Annotation, Edit, Found, Kind, Layer, flags};
-use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
+use hayro_edit::{Annotation, Edit, Found, Layer};
 use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, page::Page};
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{Context, Device, InterpreterCache, InterpreterSettings, interpret_page};
 use vello::Scene;
-use vello::kurbo::{Affine, Point, Rect, Size};
+use vello::kurbo::{Affine, Rect, Size};
 
 use crate::EditError;
 use crate::arena::AppendArena;
 use crate::device::{Cache, SceneDevice};
+use crate::hits::HitTester;
 
 /// A PDF file whose pages can be turned into vello scenes, with a layer of
 /// annotation edits displayed over it. The opened bytes are never modified.
@@ -23,24 +23,13 @@ pub struct Document {
     /// The PDF with the displayed layer: what every page is drawn and read from.
     pub(crate) pdf: Arc<Pdf>,
     /// The displayed edits, in PDF user space.
-    layer: Layer,
+    layer: Arc<Layer>,
     /// Each page's annotations in the opened file, in user space, read once.
-    found: Vec<OnceLock<Vec<Found>>>,
+    found: Vec<OnceLock<Arc<[Found]>>>,
+    /// Each page's transform from user space to displayed points from its top
+    /// left, and how much it scales lengths.
+    spaces: Arc<[(Affine, f64)]>,
     cache: Cache,
-}
-
-/// A displayed annotation near a point, from [`Document::hits`].
-#[derive(Clone, Copy, Debug, PartialEq)]
-pub struct Hit {
-    /// The file's annotation object, for an annotation the opened file has,
-    /// replaced or not. `None` for an added one.
-    pub object: Option<ObjectIdentifier>,
-    /// The index, in the edits last applied by [`Document::set_layer`], of the
-    /// add or replacement that shows it. `None` for an untouched file one.
-    pub edit: Option<usize>,
-    pub kind: Kind,
-    /// How far the point is from what it draws, in page points; zero on it.
-    pub distance: f64,
 }
 
 impl Document {
@@ -54,12 +43,14 @@ impl Document {
     pub fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
         let arena = AppendArena::new(data);
         let pdf = Arc::new(Pdf::new_with_password(arena.base_view(), password)?);
+        let pages = pdf.pages();
         Ok(Self {
             arena,
             source: pdf.clone(),
-            found: (0..pdf.pages().len()).map(|_| OnceLock::new()).collect(),
+            found: (0..pages.len()).map(|_| OnceLock::new()).collect(),
+            spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
             pdf,
-            layer: Layer::default(),
+            layer: Arc::default(),
             cache: Cache::default(),
         })
     }
@@ -102,10 +93,9 @@ impl Document {
     /// opened file has on a page, in displayed page points from its top left.
     /// The layer's edits are not included. An invalid page has none.
     pub fn annotations(&self, page: usize) -> Vec<Found> {
-        let Some(p) = self.source.pages().get(page) else {
+        let Some(&(to_page, scale)) = self.spaces.get(page) else {
             return Vec::new();
         };
-        let (to_page, scale) = page_space(p);
         self.found(page)
             .iter()
             .map(|found| Found {
@@ -116,63 +106,20 @@ impl Document {
     }
 
     /// The opened file's annotations on a valid page, in user space.
-    fn found(&self, page: usize) -> &[Found] {
-        self.found[page].get_or_init(|| hayro_edit::annotations(&self.source.pages()[page]))
+    fn found(&self, page: usize) -> &Arc<[Found]> {
+        self.found[page].get_or_init(|| hayro_edit::annotations(&self.source.pages()[page]).into())
     }
 
-    /// Every displayed annotation within `reach` of `point` on a page, topmost
-    /// first, with both in displayed page points from its top left. Displayed
-    /// means the opened file's highlight, underline, strike-out, ink and note
-    /// annotations as the displayed layer leaves them (removed ones gone,
-    /// replaced ones as replaced) followed by the layer's additions, without
-    /// those flagged hidden. An invalid page has none.
-    pub fn hits(&self, page: usize, point: Point, reach: f64) -> Vec<Hit> {
-        let Some(p) = self.source.pages().get(page) else {
-            return Vec::new();
-        };
-        let (to_page, scale) = page_space(p);
-        let at = to_page.inverse() * point;
-        // In drawing order: (object, edit, annotation).
-        let mut shown: Vec<_> = self
-            .found(page)
-            .iter()
-            .map(|f| (Some(f.object), None, &f.annotation))
-            .collect();
-        for (i, edit) in self.layer.edits.iter().enumerate() {
-            match edit {
-                Edit::Add {
-                    page: p,
-                    annotation,
-                } if *p == page => shown.push((None, Some(i), annotation)),
-                Edit::Replace {
-                    page: p,
-                    object,
-                    annotation,
-                } if *p == page => {
-                    if let Some(s) = shown.iter_mut().find(|s| s.0 == Some(*object)) {
-                        *s = (Some(*object), Some(i), annotation);
-                    }
-                }
-                Edit::Remove { page: p, object } if *p == page => {
-                    shown.retain(|s| s.0 != Some(*object));
-                }
-                _ => {}
-            }
+    /// What the document displays now, for hit-testing from any thread while
+    /// it renders. Make a new one after each [`Document::set_layer`].
+    pub fn hit_tester(&self) -> HitTester {
+        HitTester {
+            spaces: self.spaces.clone(),
+            found: (0..self.found.len())
+                .map(|page| self.found(page).clone())
+                .collect(),
+            layer: self.layer.clone(),
         }
-        shown
-            .into_iter()
-            .rev()
-            .filter(|(.., a)| a.flags & flags::HIDDEN == 0)
-            .filter_map(|(object, edit, a)| {
-                let distance = a.distance(at) * scale;
-                (distance <= reach).then_some(Hit {
-                    object,
-                    edit,
-                    kind: a.kind,
-                    distance,
-                })
-            })
-            .collect()
     }
 
     /// Replaces the displayed layer with `edits`, whose geometry is in
@@ -182,7 +129,7 @@ impl Document {
     /// a stroke still being drawn. If the file can't be edited or an edit
     /// doesn't apply, returns the reason and leaves the document as it was.
     pub fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
-        let layer = self.user_layer(edits)?;
+        let layer = Arc::new(self.user_layer(edits)?);
         let previous = std::mem::replace(&mut self.layer, layer);
         if let Err(error) = self.show_layer() {
             self.layer = previous;
@@ -244,12 +191,10 @@ impl Document {
 
     fn to_user_space(&self, edit: &Edit) -> Result<Edit, EditError> {
         let to_user = |page: usize, annotation: &Annotation| {
-            let p = self
-                .source
-                .pages()
+            let &(to_page, scale) = self
+                .spaces
                 .get(page)
                 .ok_or(EditError::PageOutOfRange(page))?;
-            let (to_page, scale) = page_space(p);
             Ok(transform(annotation, to_page.inverse(), 1.0 / scale))
         };
         Ok(match edit {

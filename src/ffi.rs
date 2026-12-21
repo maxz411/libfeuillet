@@ -1,8 +1,8 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
 use crate::arena::AppendArena;
 use crate::{
-    Annotation, DecryptionError, Document, Edit, EditError, Kind, LoadPdfError, ObjectIdentifier,
-    Snapshot, TextLine,
+    Annotation, DecryptionError, Document, Edit, EditError, HitTester, Kind, LoadPdfError,
+    ObjectIdentifier, Snapshot, TextLine,
     kurbo::{Point, Rect, Size},
 };
 use std::{
@@ -454,11 +454,27 @@ unsafe fn from_c(c: &FeuilletAnnotation) -> Option<Edit> {
     })
 }
 
-type HitVisitor = extern "C" fn(*mut std::ffi::c_void, u32, u16, usize, c_int, f64);
+type HitVisitor = extern "C" fn(*mut std::ffi::c_void, u32, u16, usize, c_int, f64, bool);
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_hit_tester(doc: Option<&Document>) -> *mut HitTester {
+    catch_unwind(AssertUnwindSafe(|| {
+        doc.map_or(null_mut(), |doc| Box::into_raw(Box::new(doc.hit_tester())))
+    }))
+    .unwrap_or(null_mut())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_hit_tester_release(tester: *mut HitTester) {
+    if !tester.is_null() {
+        // SAFETY: feuillet_hit_tester boxed it, and it is released once.
+        drop(unsafe { Box::from_raw(tester) });
+    }
+}
 
 #[unsafe(no_mangle)]
 extern "C" fn feuillet_hits(
-    doc: Option<&Document>,
+    tester: Option<&HitTester>,
     page: usize,
     x: f64,
     y: f64,
@@ -467,10 +483,10 @@ extern "C" fn feuillet_hits(
     visit: Option<HitVisitor>,
 ) -> usize {
     catch_unwind(AssertUnwindSafe(|| {
-        let (Some(doc), Some(visit)) = (doc, visit) else {
+        let (Some(tester), Some(visit)) = (tester, visit) else {
             return 0;
         };
-        let hits = doc.hits(page, Point::new(x, y), reach);
+        let hits = tester.hits(page, Point::new(x, y), reach);
         for hit in &hits {
             let object = hit.object.unwrap_or(ObjectIdentifier::new(0, 0));
             visit(
@@ -480,6 +496,7 @@ extern "C" fn feuillet_hits(
                 hit.edit.unwrap_or(usize::MAX),
                 KINDS.iter().position(|k| *k == hit.kind).unwrap_or(0) as c_int,
                 hit.distance,
+                hit.inside,
             );
         }
         hits.len()
