@@ -344,6 +344,9 @@ pub(crate) struct BaseSnapshot {
 }
 
 const MAX_SNAPSHOT_CACHE_BYTES: usize = 64 * 1024 * 1024;
+/// Bounds the list itself, which the byte budget doesn't count, and the scan a
+/// lookup makes under the lock.
+const MAX_SNAPSHOT_CACHE_ENTRIES: usize = 64;
 
 struct GlobalSnapshotLru {
     entries: VecDeque<(GlobalSnapshotKey, Arc<BaseSnapshot>)>,
@@ -458,6 +461,13 @@ impl SnapshotCache {
             if let Some(pos) = lru.entries.iter().position(|(k, _)| *k == full)
                 && let Some((_, old)) = lru.entries.remove(pos)
             {
+                lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
+                recycle_or_defer(&mut lru, old, cap, &mut dropped_snaps, &mut dropped_bufs);
+            }
+            while lru.entries.len() >= MAX_SNAPSHOT_CACHE_ENTRIES {
+                let Some((_, old)) = lru.entries.pop_front() else {
+                    break;
+                };
                 lru.bytes = lru.bytes.saturating_sub(old.pixels.capacity());
                 recycle_or_defer(&mut lru, old, cap, &mut dropped_snaps, &mut dropped_bufs);
             }
@@ -695,8 +705,15 @@ mod tests {
         assert_snapshot_accounting();
 
         // Dropping the document removes its cached snapshots.
+        let doc_id = cache.0.doc_id;
         drop(cache);
-        let remaining = GLOBAL_SNAPSHOT_CACHE.lock().unwrap().entries.len();
+        let remaining = GLOBAL_SNAPSHOT_CACHE
+            .lock()
+            .unwrap()
+            .entries
+            .iter()
+            .filter(|(key, _)| key.doc_id == doc_id)
+            .count();
         assert_eq!(remaining, 0);
         assert_snapshot_accounting();
     }
