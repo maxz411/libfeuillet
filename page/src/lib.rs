@@ -168,7 +168,8 @@ pub trait Source: Send + Sync {
 ///   and `offset` how far down the page, in 65536ths of its height.
 /// - EPUB: `section` is the index of the spine item among those laid out
 ///   (`feuillet_flow::Content::section`), and `offset` a byte offset into
-///   that item's XHTML file.
+///   that item's XHTML as UTF-8 text: the file's own bytes when it is UTF-8
+///   (the usual case), its decoded text when it is UTF-16.
 /// - Markdown: `section` is 0 and `offset` a byte offset into the file.
 #[derive(Clone, Copy, Debug, Default, PartialEq, Eq, PartialOrd, Ord, Hash)]
 pub struct Location {
