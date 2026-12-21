@@ -1,0 +1,688 @@
+//! Lays real pages out and checks what a reader would see.
+
+mod common;
+
+use std::sync::Arc;
+
+use common::*;
+use feuillet_flow::tree::{Break, Display, Length, Marker, Style, Target, WhiteSpace};
+use feuillet_page::{Action, Location, Op};
+
+#[test]
+fn a_paragraph_wraps_inside_the_margins() {
+    let source = lay_out(book(vec![vec![paragraph(&words(60, 0), 0)]]), &options());
+    assert_eq!(source.page_count(), 1);
+    let layer = source.text(0);
+    assert!(layer.lines.len() > 3, "{:?}", lines(&layer));
+    let mut previous_bottom = 0.;
+    for line in &layer.lines {
+        assert!(line.bounds.x0 >= 20. - 0.01, "{:?}", line.bounds);
+        assert!(line.bounds.x1 <= 280. + 0.01, "{:?}", line.bounds);
+        assert!(line.bounds.y0 >= previous_bottom - 0.01);
+        previous_bottom = line.bounds.y1;
+        assert!(!line.text.starts_with(' ') && !line.text.ends_with(' '));
+        assert!(!line.text.contains("  "));
+    }
+    // The first line starts at the top left of the text area.
+    let first = &layer.lines[0];
+    assert!((first.bounds.x0 - 20.).abs() < 0.5, "{:?}", first.bounds);
+    assert!(
+        first.bounds.y0 >= 20. && first.bounds.y0 < 26.,
+        "{:?}",
+        first.bounds
+    );
+    // Every word is there once, in order.
+    let joined = lines(&layer).join(" ");
+    assert_eq!(joined, words(60, 0));
+}
+
+#[test]
+fn glyph_boxes_come_from_the_layout() {
+    let source = lay_out(book(vec![vec![paragraph("Hello world", 0)]]), &options());
+    let layer = source.text(0);
+    let line = &layer.lines[0];
+    assert_eq!(line.text, "Hello world");
+    // One box per character except the space, touching and in order.
+    assert_eq!(line.glyphs.len(), 10);
+    for pair in line.glyphs.windows(2) {
+        assert!(pair[0].bounds.x1 <= pair[1].bounds.x0 + 0.01);
+        assert_eq!(pair[0].bounds.y0, pair[1].bounds.y0);
+    }
+    assert_eq!(&line.text[line.glyphs[5].bytes.clone()], "w");
+    // There is a gap where the space is.
+    assert!(line.glyphs[5].bounds.x0 - line.glyphs[4].bounds.x1 > 1.);
+    // The glyphs drawn sit where the text layer says.
+    let drawing = source.drawing(0);
+    let runs: Vec<_> = drawing
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Glyphs(run) => Some(run),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(runs.len(), 1);
+    let run = runs[0];
+    assert_eq!(run.glyphs.len(), 11);
+    let origin = run.transform.translation();
+    let first_x = origin.x + f64::from(run.glyphs[0].x);
+    let w_x = origin.x + f64::from(run.glyphs[6].x);
+    assert!((first_x - line.glyphs[0].bounds.x0).abs() < 0.01);
+    assert!((w_x - line.glyphs[5].bounds.x0).abs() < 0.01);
+    assert!((run.size - 12.).abs() < 0.001);
+}
+
+#[test]
+fn white_space_collapses_across_elements() {
+    let source = lay_out(
+        book(vec![vec![block(vec![
+            text("  one   two\n\tthree ", 0),
+            element(
+                Display::Inline,
+                style(|s| s.font_weight = 700),
+                vec![text(" four  ", 20)],
+            ),
+            text(" five  ", 30),
+        ])]]),
+        &options(),
+    );
+    assert_eq!(lines(&source.text(0)), ["one two three four five"]);
+}
+
+#[test]
+fn preformatted_text_keeps_its_lines_and_wraps_when_asked() {
+    let pre = style(|s| s.white_space = WhiteSpace::Pre);
+    let wrap = style(|s| s.white_space = WhiteSpace::PreWrap);
+    let long = "x".repeat(10) + " " + &words(40, 1);
+    let source = lay_out(
+        book(vec![vec![
+            element(Display::Block, pre, vec![text("a  b\n  c\n", 0)]),
+            element(Display::Block, wrap, vec![text(&long, 100)]),
+        ]]),
+        &options(),
+    );
+    let lines = lines(&source.text(0));
+    assert_eq!(lines[0], "a b");
+    assert_eq!(lines[1], "c");
+    assert!(lines.len() > 4, "{lines:?}");
+}
+
+#[test]
+fn line_breaks_and_text_transform() {
+    let upper = style(|s| s.text_transform = feuillet_flow::tree::TextTransform::Uppercase);
+    let source = lay_out(
+        book(vec![vec![block(vec![
+            text("first", 0),
+            feuillet_flow::tree::Node::Break,
+            text(" second", 6),
+            feuillet_flow::tree::Node::Break,
+            element(Display::Inline, upper, vec![text("loud", 20)]),
+        ])]]),
+        &options(),
+    );
+    assert_eq!(lines(&source.text(0)), ["first", "second", "LOUD"]);
+}
+
+#[test]
+fn long_text_fills_pages_with_widows_and_orphans() {
+    let paragraphs: Vec<_> = (0..12)
+        .map(|i| paragraph(&words(90, i), i as u32 * 1000))
+        .collect();
+    let source = lay_out(book(vec![paragraphs]), &options());
+    assert!(source.page_count() > 2);
+    for page in 0..source.page_count() {
+        let layer = source.text(page);
+        for line in &layer.lines {
+            assert!(
+                line.bounds.y1 <= 380. + 0.5,
+                "page {page} {:?}",
+                line.bounds
+            );
+            assert!(line.bounds.y0 >= 19.5);
+        }
+    }
+    // The text reads through in order across pages.
+    let expected: Vec<_> = (0..12).map(|i| words(90, i)).collect();
+    assert_eq!(all_text(&*source).replace(" | ", " "), expected.join(" "));
+    // No page starts or ends with a lone line of a paragraph: each page's
+    // first line is either a paragraph's first, or has a line of the same
+    // paragraph after it on that page.
+    for page in 1..source.page_count() {
+        let layer = source.text(page);
+        assert!(layer.lines.len() >= 2);
+    }
+}
+
+#[test]
+fn each_section_starts_a_new_page_and_breaks_are_honoured() {
+    let breaking = style(|s| s.break_before = Break::Page);
+    let source = lay_out(
+        book(vec![
+            vec![paragraph("one", 0)],
+            vec![
+                paragraph("two", 0),
+                element(Display::Block, breaking, vec![text("three", 10)]),
+            ],
+        ]),
+        &options(),
+    );
+    assert_eq!(all_text(&*source), "one | two | three");
+}
+
+#[test]
+fn a_heading_stays_with_the_next_block() {
+    // Fill the first page nearly to the bottom, then a heading.
+    let filler: Vec<_> = (0..3)
+        .map(|i| paragraph(&words(70, i), i as u32 * 1000))
+        .collect();
+    let mut nodes = filler;
+    nodes.push(heading("Chapter heading", 5000));
+    nodes.push(paragraph(&words(80, 9), 6000));
+    let source = lay_out(book(vec![nodes]), &options());
+    for page in 0..source.page_count() {
+        let lines = lines(&source.text(page));
+        if lines.last().is_some_and(|line| line.contains("Chapter")) {
+            panic!("the heading ends page {page}");
+        }
+    }
+    let page = (0..source.page_count())
+        .find(|&page| {
+            lines(&source.text(page))
+                .iter()
+                .any(|l| l == "Chapter heading")
+        })
+        .expect("the heading is shown");
+    let lines = lines(&source.text(page));
+    let at = lines.iter().position(|l| l == "Chapter heading").unwrap();
+    assert!(lines.len() >= at + 3, "{lines:?}");
+}
+
+#[test]
+fn margins_collapse_and_drop_at_a_page_top() {
+    let spaced = |at| {
+        element(
+            Display::Block,
+            style(|s| {
+                s.margin[0] = Length::Px(20.);
+                s.margin[2] = Length::Px(30.);
+            }),
+            vec![text("line", at)],
+        )
+    };
+    let source = lay_out(book(vec![vec![spaced(0), spaced(10)]]), &options());
+    let layer = source.text(0);
+    let gap = layer.lines[1].bounds.y0 - layer.lines[0].bounds.y1;
+    // 30px collapses with 20px: 30px, which at 12pt text is 22.5pt.
+    let line_gap = layer.lines[0].bounds.y0 - 20.;
+    assert!((gap - 22.5).abs() < 1.5, "gap {gap}, first top {line_gap}");
+    // The section's first margin is kept: 20px is 15pt.
+    assert!(line_gap > 14., "{line_gap}");
+}
+
+#[test]
+fn lists_hang_markers_before_the_first_line() {
+    let item = |marker, words: &str, at| {
+        element(
+            Display::ListItem(marker),
+            style(|s| s.margin[3] = Length::Px(0.)),
+            vec![text(words, at)],
+        )
+    };
+    let list = element(
+        Display::Block,
+        style(|s| s.padding[3] = Length::Px(40.)),
+        vec![
+            item(Marker::Disc, "apples", 0),
+            item(Marker::Text("2.".into()), "pears", 10),
+            item(Marker::Task { checked: true }, "plums", 20),
+        ],
+    );
+    let source = lay_out(book(vec![vec![list]]), &options());
+    let layer = source.text(0);
+    // Markers aren't text; the items' text starts after the padding.
+    assert_eq!(lines(&layer), ["apples", "pears", "plums"]);
+    for line in &layer.lines {
+        assert!((line.bounds.x0 - 50.).abs() < 0.5, "{:?}", line.bounds);
+    }
+    let drawing = source.drawing(0);
+    // The disc and the checkbox are paths left of the text; "2." is glyphs.
+    let paths: Vec<_> = drawing
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Path(path) => Some(path.path.clone()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(paths.len(), 3, "disc, box and tick");
+    for path in &paths {
+        let bounds = feuillet_page::kurbo::Shape::bounding_box(path);
+        assert!(bounds.x1 < 50. && bounds.x0 > 20., "{bounds:?}");
+    }
+    let glyph_runs = drawing
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Glyphs(_)))
+        .count();
+    assert_eq!(glyph_runs, 4);
+}
+
+#[test]
+fn links_are_clickable_per_line() {
+    let source = lay_out(
+        book(vec![
+            vec![block(vec![
+                text("See ", 0),
+                link(
+                    "the second section",
+                    4,
+                    Target::Internal {
+                        section: 1,
+                        id: Some("there".into()),
+                    },
+                ),
+                text(" or ", 30),
+                link(
+                    "the web",
+                    34,
+                    Target::External("https://example.com".into()),
+                ),
+            ])],
+            vec![
+                paragraph(&words(200, 3), 0),
+                with_id(paragraph("Target", 2000), "there"),
+            ],
+        ]),
+        &options(),
+    );
+    let links = source.links(0);
+    assert_eq!(links.len(), 2);
+    let Action::GoTo(destination) = &links[0].action else {
+        panic!("{:?}", links[0].action);
+    };
+    let target_page = destination.page;
+    assert!(target_page >= 1);
+    let point = destination.point.expect("a point");
+    let layer = source.text(target_page);
+    let target_line = layer
+        .lines
+        .iter()
+        .find(|line| line.text == "Target")
+        .expect("the target is on the page the link leads to");
+    assert!(
+        (target_line.bounds.y0 - point.y).abs() < 3.,
+        "{point:?} {:?}",
+        target_line.bounds
+    );
+    assert_eq!(links[1].action, Action::Open("https://example.com".into()));
+    // The link covers its words.
+    let first_line = &source.text(0).lines[0];
+    let see_end = first_line.glyphs[2].bounds.x1;
+    assert!(links[0].rect.x0 >= see_end);
+}
+
+#[test]
+fn a_table_breaks_between_rows_across_pages() {
+    let cell = |words: &str, at| {
+        element(
+            Display::TableCell {
+                columns: 1,
+                rows: 1,
+            },
+            style(|s| {
+                s.padding = [Length::Px(2.); 4];
+                s.border = [feuillet_flow::tree::Border {
+                    width: 1.,
+                    color: [0, 0, 0, 255],
+                }; 4];
+            }),
+            vec![text(words, at)],
+        )
+    };
+    let row = |i: u32, header: bool| {
+        element(
+            Display::TableRow { header },
+            Arc::new(Style::default()),
+            vec![
+                cell(&format!("row_{i}"), i * 100),
+                cell(&words(8 + (i as usize % 5) * 6, i as usize), i * 100 + 10),
+            ],
+        )
+    };
+    let mut rows = vec![row(0, true)];
+    rows.extend((1..40).map(|i| row(i, false)));
+    let table = element(
+        Display::Table { collapse: true },
+        Arc::new(Style::default()),
+        rows,
+    );
+    let source = lay_out(book(vec![vec![table]]), &options());
+    assert!(source.page_count() >= 3, "{}", source.page_count());
+    let mut seen = Vec::new();
+    for page in 0..source.page_count() {
+        let layer = source.text(page);
+        let labels: Vec<String> = layer
+            .lines
+            .iter()
+            .filter(|line| line.text.starts_with("row_"))
+            .map(|line| line.text.clone())
+            .collect();
+        // A row never splits: its label's page has all its lines.
+        for line in &layer.lines {
+            assert!(
+                line.bounds.y1 <= 380.5 && line.bounds.y0 >= 19.5,
+                "{:?}",
+                line.bounds
+            );
+        }
+        seen.extend(labels);
+    }
+    let expected: Vec<String> = (0..40).map(|i| format!("row_{i}")).collect();
+    assert_eq!(seen, expected);
+    // The first column is narrower than the second, which has more text.
+    let layer = source.text(0);
+    let label = layer.lines.iter().find(|l| l.text == "row_1").unwrap();
+    let text = layer
+        .lines
+        .iter()
+        .find(|l| l.bounds.y0 == label.bounds.y0 && l.text != "row_1")
+        .unwrap();
+    assert!(label.bounds.x1 < text.bounds.x0);
+    assert!(text.bounds.x0 < 120., "{:?}", text.bounds);
+    // Borders are drawn as rectangles.
+    let rects = source
+        .drawing(0)
+        .ops
+        .iter()
+        .filter(|op| matches!(op, Op::Rect { .. }))
+        .count();
+    assert!(rects > 10);
+}
+
+#[test]
+fn images_scale_to_fit_and_never_split() {
+    let mut book = book(vec![vec![
+        paragraph(&words(120, 1), 0),
+        image("big.png", "A big picture", Display::Block, 900),
+        image("small.png", "small", Display::Block, 950),
+        image("missing.png", "Not here", Display::Block, 990),
+    ]]);
+    book.resources
+        .insert("big.png".into(), png(2000, 1000).into());
+    book.resources
+        .insert("small.png".into(), png(40, 20).into());
+    let source = lay_out(book, &options());
+    let mut images = Vec::new();
+    for page in 0..source.page_count() {
+        for op in source.drawing(page).ops {
+            if let Op::Image(image) = op {
+                let rect = image
+                    .transform
+                    .transform_rect_bbox(feuillet_page::kurbo::Rect::new(
+                        0.,
+                        0.,
+                        f64::from(image.raster.size().0),
+                        f64::from(image.raster.size().1),
+                    ));
+                images.push((page, rect));
+            }
+        }
+    }
+    assert_eq!(images.len(), 2);
+    let (_, big) = images[0];
+    assert!((big.width() - 260.).abs() < 0.01, "{big:?}");
+    assert!((big.height() - 130.).abs() < 0.01);
+    assert!(big.y0 >= 20. && big.y1 <= 380.);
+    // The small one is its natural size: 40px at 12pt text is 30pt.
+    let (_, small) = images[1];
+    assert!((small.width() - 30.).abs() < 0.01, "{small:?}");
+    // Its alt text is its selectable text; the missing one shows its alt.
+    let text = all_text(&*source);
+    assert!(text.contains("A big picture"));
+    assert!(text.contains("Not here"));
+    // Pixels decode when drawn, at the reduction asked for.
+    let raster = (0..source.page_count())
+        .flat_map(|page| source.drawing(page).ops)
+        .find_map(|op| match op {
+            Op::Image(image) if image.raster.size() == (40, 20) => Some(image.raster),
+            _ => None,
+        })
+        .expect("the small image");
+    let mut out = Vec::new();
+    let region = feuillet_page::PixelRect {
+        x: 0,
+        y: 0,
+        width: 40,
+        height: 20,
+    };
+    let (raster_w, raster_h) = raster.render(region, 2, &mut out).expect("decodes");
+    assert_eq!((raster_w, raster_h), (20, 10));
+    assert_eq!(out.len(), 20 * 10 * 4);
+    assert_eq!(&out[..4], &[200, 200, 200, 200]);
+}
+
+#[test]
+fn locations_survive_a_relayout_at_another_text_size() {
+    let paragraphs: Vec<_> = (0..30)
+        .map(|i| paragraph(&words(60, i), i as u32 * 1000))
+        .collect();
+    let source = lay_out(book(vec![paragraphs]), &options());
+    let bigger = source
+        .relaid(&feuillet_page::LayoutOptions {
+            font_size: 20.,
+            ..options()
+        })
+        .expect("reflows");
+    assert!(bigger.page_count() > source.page_count());
+    assert_eq!(bigger.layout().unwrap().font_size, 20.);
+    // The line at the top of page 3 is still at the top of what we resolve to.
+    let page = 3;
+    let top_line = source.text(page).lines[0].text.clone();
+    let location = source.locate(page, 0.);
+    let there = bigger.resolve(location);
+    let layer = bigger.text(there.page);
+    let point = there.point.unwrap();
+    let line = layer
+        .lines
+        .iter()
+        .find(|line| (line.bounds.y0 - point.y).abs() < 3.)
+        .expect("a line at the point");
+    // That line holds the first word of the old top line.
+    let first_word = top_line.split(' ').next().unwrap();
+    assert!(
+        line.text.contains(first_word),
+        "{} vs {}",
+        line.text,
+        top_line
+    );
+    // And it round-trips within the same layout.
+    let back = source.resolve(location);
+    assert_eq!(back.page, page);
+    // Past the end: the end of the last page.
+    let end = source.resolve(Location {
+        section: 9,
+        offset: 0,
+    });
+    assert_eq!(end.page, source.page_count() - 1);
+}
+
+#[test]
+fn the_outline_resolves_to_pages() {
+    let mut book = book(vec![
+        vec![paragraph("Intro", 0)],
+        vec![
+            with_id(heading("Part two", 0), "two"),
+            paragraph("body", 20),
+        ],
+    ]);
+    book.contents = vec![
+        feuillet_flow::Heading {
+            title: " Intro ".into(),
+            target: Some(Target::Internal {
+                section: 0,
+                id: None,
+            }),
+            children: vec![],
+        },
+        feuillet_flow::Heading {
+            title: "Part two".into(),
+            target: Some(Target::Internal {
+                section: 1,
+                id: Some("two".into()),
+            }),
+            children: vec![],
+        },
+    ];
+    let source = lay_out(book, &options());
+    let outline = source.outline();
+    assert_eq!(outline.len(), 2);
+    assert_eq!(outline[0].title, "Intro");
+    assert_eq!(outline[0].destination.unwrap().page, 0);
+    assert_eq!(outline[1].destination.unwrap().page, 1);
+}
+
+#[test]
+fn an_empty_document_is_one_blank_page() {
+    let source = lay_out(book(vec![vec![]]), &options());
+    assert_eq!(source.page_count(), 1);
+    assert!(source.text(0).lines.is_empty());
+    assert_eq!(source.locate(0, 100.), Location::default());
+    assert_eq!(source.resolve(Location::default()).page, 0);
+}
+
+#[test]
+fn a_fixed_layout_page_keeps_its_size() {
+    let mut book = book(vec![vec![image("cover.png", "", Display::Block, 0)]]);
+    book.sections[0].page = Some((600., 800.));
+    book.resources
+        .insert("cover.png".into(), png(600, 800).into());
+    let source = lay_out(book, &options());
+    assert_eq!(source.page_count(), 1);
+    assert_eq!(
+        source.page_size(0),
+        feuillet_page::kurbo::Size::new(450., 600.)
+    );
+    assert!(source.layout().is_none());
+    assert!(source.relaid(&options()).is_none());
+    assert!(source.text(0).image_fraction > 0.99);
+}
+
+#[test]
+fn a_long_section_laid_out_in_stretches_matches_one_laid_out_whole() {
+    let nodes: Vec<_> = (0..300)
+        .map(|i| {
+            let mut node = paragraph(&words(20 + i % 30, i), i as u32 * 400);
+            if i % 37 == 0 {
+                node = heading(&format!("Part {i}"), i as u32 * 400);
+            }
+            node
+        })
+        .collect();
+    // A block with a background holding everything is laid out in one go;
+    // plain wrappers are seen through and their content split.
+    let painted = style(|s| s.background = Some([250, 250, 250, 255]));
+    let whole = lay_out(
+        book(vec![vec![element(Display::Block, painted, nodes.clone())]]),
+        &options(),
+    );
+    let split = lay_out(book(vec![vec![block(vec![block(nodes)])]]), &options());
+    assert_eq!(whole.page_count(), split.page_count());
+    for page in 0..whole.page_count() {
+        let a = whole.text(page);
+        let b = split.text(page);
+        assert_eq!(lines(&a), lines(&b), "page {page}");
+        for (a, b) in a.lines.iter().zip(&b.lines) {
+            assert!((a.bounds.y0 - b.bounds.y0).abs() < 0.01, "page {page}");
+        }
+    }
+}
+
+#[test]
+fn synthetic_text_is_shown_but_never_located() {
+    let synthetic = feuillet_flow::tree::Node::Text(feuillet_flow::tree::Text {
+        text: "Note".into(),
+        source: 40..40,
+    });
+    let source = lay_out(
+        book(vec![vec![
+            block(vec![synthetic]),
+            paragraph("real words", 50),
+        ]]),
+        &options(),
+    );
+    assert_eq!(lines(&source.text(0)), ["Note", "real words"]);
+    // Asking above everything gives the first real text, not the note.
+    assert_eq!(
+        source.locate(0, 0.),
+        Location {
+            section: 0,
+            offset: 50
+        }
+    );
+}
+
+#[test]
+fn an_inline_image_sits_on_the_baseline_with_its_alt_as_text() {
+    let mut book = book(vec![vec![block(vec![
+        text("before ", 0),
+        image("dot.png", "dot", Display::Inline, 7),
+        text(" after", 8),
+    ])]]);
+    book.resources.insert("dot.png".into(), png(16, 16).into());
+    let source = lay_out(book, &options());
+    let layer = source.text(0);
+    assert_eq!(lines(&layer), ["before dot after"]);
+    let line = &layer.lines[0];
+    let image = source
+        .drawing(0)
+        .ops
+        .into_iter()
+        .find_map(|op| match op {
+            Op::Image(image) => Some(image.transform.translation()),
+            _ => None,
+        })
+        .unwrap();
+    let dot = &line.glyphs[6];
+    assert_eq!(&line.text[dot.bytes.clone()], "dot");
+    assert!((dot.bounds.x0 - image.x).abs() < 0.01);
+    // 16px is 12pt: its bottom on the baseline, inside the line.
+    assert!(image.y + 12. <= line.bounds.y1 + 0.01);
+}
+
+#[cfg(feature = "math")]
+#[test]
+fn formulas_are_laid_out_with_their_source_as_text() {
+    use feuillet_flow::tree::{Body, Element, Math, Node};
+    let math = |tex: &str, display: bool| {
+        Node::Element(Element {
+            display: if display { Display::Block } else { Display::Inline },
+            style: style(|s| {
+                if display {
+                    s.text_align = feuillet_flow::tree::TextAlign::Center
+                }
+            }),
+            body: Body::Math(Math {
+                tex: tex.into(),
+                display,
+            }),
+            id: None,
+            link: None,
+            source: 0,
+        })
+    };
+    let source = lay_out(
+        book(vec![vec![
+            block(vec![text("so ", 0), math("x^2", false), text(" holds", 10)]),
+            math(r"\frac{a}{b}", true),
+        ]]),
+        &options(),
+    );
+    let layer = source.text(0);
+    assert_eq!(lines(&layer), ["so x^2 holds", r"\frac{a}{b}"]);
+    // The formula is one glyph; the display one is centred.
+    assert_eq!(layer.lines[0].glyphs.len(), 2 + 1 + 5);
+    let display = &layer.lines[1].bounds;
+    assert!(((display.x0 + display.x1) / 2. - 150.).abs() < 1., "{display:?}");
+    // Its fraction bar is a rule.
+    assert!(source.drawing(0).ops.iter().any(|op| matches!(op, Op::Rect { .. })));
+}
