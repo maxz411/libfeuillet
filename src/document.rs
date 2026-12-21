@@ -1,8 +1,12 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::ptr::NonNull;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
 use hayro_edit::{Annotation, Edit, Editable, Expected, Found, Layer};
-use hayro_interpret::hayro_syntax::{LoadPdfError, Pdf, object::ObjectIdentifier, page::Page};
+use hayro_interpret::hayro_syntax::{
+    LoadPdfError, Pdf, PdfData, object::ObjectIdentifier, page::Page,
+};
 use hayro_interpret::util::TransformExt;
 use hayro_interpret::{
     Context, Device, InterpreterCache, InterpreterSettings, RenderContent, interpret_page,
@@ -11,11 +15,37 @@ use vello::Scene;
 use vello::kurbo::{Affine, Rect, Size};
 
 use crate::Encryption;
-use crate::arena::AppendArena;
+use crate::arena::{AppendArena, BorrowedBytes};
 use crate::cache::{SnapshotCache, SourceCachePool};
 use crate::device::{Cache, SceneDevice};
 use crate::hits::{HitTester, Shown};
 use crate::laid::Laid;
+
+/// Immutable, `Send + Sync` snapshot of what a [`Document`] currently displays
+/// for concurrent page rendering, text extraction, links, and outline reads
+/// across threads.
+///
+/// Later [`Document::set_layer`] calls do not affect existing [`Renderer`]
+/// handles; call [`Document::renderer`] again to see the new layer.
+#[derive(Clone)]
+pub struct Renderer {
+    pub(crate) content: RendererContent,
+}
+
+#[derive(Clone)]
+pub(crate) enum RendererContent {
+    Pdf(PdfRenderer),
+    Laid(Arc<Laid>),
+}
+
+#[derive(Clone)]
+pub(crate) struct PdfRenderer {
+    pub(crate) pdf: Arc<Pdf>,
+    pub(crate) source: Arc<Pdf>,
+    pub(crate) source_caches: SourceCachePool,
+    pub(crate) snapshots: SnapshotCache,
+    pub(crate) page_objects: Arc<OnceLock<rustc_hash::FxHashMap<ObjectIdentifier, usize>>>,
+}
 
 /// A document of any format, laid out into fixed-size pages that can be
 /// turned into vello scenes. A PDF can show a layer of annotation edits over
@@ -76,6 +106,7 @@ impl From<hayro_edit::Error> for EditError {
             hayro_edit::Error::OffsetInsideBase => Self::OffsetInsideBase,
             hayro_edit::Error::NoRandom => Self::NoRandom,
             hayro_edit::Error::Shared { page, object } => Self::Shared { page, object },
+            hayro_edit::Error::OverlayBase => Self::Damaged,
         }
     }
 }
@@ -92,6 +123,71 @@ impl Document {
         Ok(Self {
             content: Content::Pdf(Box::new(PdfDocument::new_with_password(data, password)?)),
         })
+    }
+
+    /// Opens a PDF directly from caller-owned memory (such as an `mmap`'d file)
+    /// without copying it.
+    ///
+    /// On success, `release` is invoked once after the [`Document`] and every
+    /// handle derived from it ([`Renderer`], [`HitTester`]) have been dropped.
+    /// On failure, `release` is not called and the caller retains ownership of
+    /// the buffer.
+    ///
+    /// # Safety
+    /// `ptr` must point to `len` readable, immutable bytes that remain valid
+    /// until `release` is invoked (on success) or until this call returns (on
+    /// failure).
+    pub unsafe fn new_borrowed(
+        ptr: *const u8,
+        len: usize,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Self, LoadPdfError> {
+        // SAFETY: caller upholds the borrowed-memory contract.
+        unsafe { Self::new_borrowed_with_password(ptr, len, "", release) }
+    }
+
+    /// Opens an optionally password-protected PDF from caller-owned memory
+    /// without copying it. See [`Self::new_borrowed`] for the ownership and
+    /// safety contract.
+    ///
+    /// # Safety
+    /// `ptr` must point to `len` readable, immutable bytes that remain valid
+    /// until `release` is invoked (on success) or until this call returns (on
+    /// failure).
+    pub unsafe fn new_borrowed_with_password(
+        ptr: *const u8,
+        len: usize,
+        password: &str,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Self, LoadPdfError> {
+        Ok(Self {
+            content: Content::Pdf(Box::new(unsafe {
+                PdfDocument::new_borrowed_with_password(ptr, len, password, release)?
+            })),
+        })
+    }
+
+    /// Returns an immutable, `Send + Sync` rendering and reading snapshot of
+    /// what the document currently displays. Many threads can render pages and
+    /// read text, links, and the outline concurrently from the same
+    /// [`Renderer`] or clones of it. Later [`Document::set_layer`] calls do
+    /// not affect existing renderers; create a new renderer to see the new
+    /// layer.
+    pub fn renderer(&self) -> Renderer {
+        match &self.content {
+            Content::Pdf(pdf) => Renderer {
+                content: RendererContent::Pdf(PdfRenderer {
+                    pdf: Arc::clone(&pdf.pdf),
+                    source: Arc::clone(&pdf.source),
+                    source_caches: pdf.source_caches.clone(),
+                    snapshots: pdf.snapshots.clone(),
+                    page_objects: Arc::clone(&pdf.page_objects),
+                }),
+            },
+            Content::Laid(laid) => Renderer {
+                content: RendererContent::Laid(Arc::clone(laid)),
+            },
+        }
     }
 
     pub(crate) fn from_laid(laid: Laid) -> Self {
@@ -173,8 +269,10 @@ impl Document {
         match self.pdf() {
             Some(pdf) => pdf.hit_tester(),
             None => HitTester {
+                source: None,
                 spaces: Arc::default(),
-                found: Vec::new(),
+                found: Arc::from([]),
+                shared: Arc::default(),
                 edited: Arc::default(),
             },
         }
@@ -254,9 +352,9 @@ pub(crate) struct PdfDocument {
     /// `pdf`.
     edited: Arc<Edited>,
     /// Each page's annotations in the opened file, in user space, read once.
-    found: Vec<OnceLock<Arc<[Found]>>>,
+    found: Arc<[OnceLock<Arc<[Found]>>]>,
     /// The annotations more than one page lists, which no edit may change.
-    shared: OnceLock<BTreeSet<ObjectIdentifier>>,
+    shared: Arc<OnceLock<BTreeSet<ObjectIdentifier>>>,
     /// Each page's transform from user space to displayed points from its top
     /// left, and how much it scales lengths.
     spaces: Arc<[(Affine, f64)]>,
@@ -266,7 +364,7 @@ pub(crate) struct PdfDocument {
     /// Cached `RenderContent::PAGE` base snapshots, invariant across `set_layer`.
     pub(crate) snapshots: SnapshotCache,
     /// Each page's index by its object, for links and the outline.
-    page_objects: OnceLock<rustc_hash::FxHashMap<ObjectIdentifier, usize>>,
+    page_objects: Arc<OnceLock<rustc_hash::FxHashMap<ObjectIdentifier, usize>>>,
 }
 
 /// What a layer shows on each page it edits.
@@ -281,20 +379,46 @@ struct Editor {
 
 impl PdfDocument {
     pub(crate) fn new_with_password(data: Vec<u8>, password: &str) -> Result<Self, LoadPdfError> {
-        let arena = AppendArena::new(data);
-        let pdf = Arc::new(Pdf::new_with_password(arena.base_view(), password)?);
+        Self::open_data(PdfData::from(data), password)
+    }
+
+    pub(crate) unsafe fn new_borrowed_with_password(
+        ptr: *const u8,
+        len: usize,
+        password: &str,
+        release: impl FnOnce() + Send + Sync + 'static,
+    ) -> Result<Self, LoadPdfError> {
+        if len > isize::MAX as usize || (len > 0 && ptr.is_null()) {
+            return Err(LoadPdfError::Invalid);
+        }
+        let non_null = if len == 0 {
+            NonNull::dangling()
+        } else {
+            NonNull::new(ptr as *mut u8).ok_or(LoadPdfError::Invalid)?
+        };
+        // SAFETY: caller upholds `[ptr, ptr + len)` immutability and lifetime.
+        let borrowed = Arc::new(unsafe { BorrowedBytes::new(non_null, len, Box::new(release)) });
+        let data = PdfData::from(Arc::clone(&borrowed));
+        let doc = Self::open_data(data, password)?;
+        borrowed.arm();
+        Ok(doc)
+    }
+
+    fn open_data(data: PdfData, password: &str) -> Result<Self, LoadPdfError> {
+        let base_len = data.as_ref().len();
+        let pdf = Arc::new(Pdf::new_with_password(data, password)?);
         let pages = pdf.pages();
         Ok(Self {
-            arena,
+            arena: AppendArena::new(base_len),
             source: pdf.clone(),
             editor: OnceLock::new(),
             edited: Arc::default(),
             found: (0..pages.len()).map(|_| OnceLock::new()).collect(),
-            shared: OnceLock::new(),
+            shared: Arc::new(OnceLock::new()),
             spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
             source_caches: SourceCachePool::new(pdf.clone()),
             snapshots: SnapshotCache::default(),
-            page_objects: OnceLock::new(),
+            page_objects: Arc::new(OnceLock::new()),
             pdf,
             layer: Arc::default(),
             cache: Cache::default(),
@@ -414,11 +538,11 @@ impl PdfDocument {
     /// it renders. Make a new one after each [`Document::set_layer`].
     pub(crate) fn hit_tester(&self) -> HitTester {
         HitTester {
-            spaces: self.spaces.clone(),
-            found: (0..self.found.len())
-                .map(|page| self.found(page).clone())
-                .collect(),
-            edited: self.edited.clone(),
+            source: Some(Arc::clone(&self.source)),
+            spaces: Arc::clone(&self.spaces),
+            found: Arc::clone(&self.found),
+            shared: Arc::clone(&self.shared),
+            edited: Arc::clone(&self.edited),
         }
     }
 
@@ -525,7 +649,7 @@ impl PdfDocument {
         };
         let mut written = None;
         let mut error = None;
-        let view = self.arena.append_with(|at| {
+        let (view, offset) = self.arena.append_with(|at| {
             let update = match ready.take() {
                 Some((offset, update)) if offset == at => Ok(update),
                 // Another holder let go of the shown PDF meanwhile, or the
@@ -547,7 +671,7 @@ impl PdfDocument {
             return Err(error.into());
         }
         let expected = written.ok_or(EditError::Damaged)?;
-        let pdf = editor.reopen(view)?;
+        let pdf = Pdf::with_update(&editor.pdf, view, offset).map_err(|_| EditError::Damaged)?;
         expected.verify(&editor.pdf, &pdf)?;
         let edited = self.read_back(&pdf, layer, &expected)?;
         Ok((Arc::new(pdf), edited))
@@ -606,7 +730,7 @@ impl PdfDocument {
         let editor = self
             .editor
             .get_or_init(|| {
-                let view = self.arena.base_view();
+                let view = self.source.data().clone();
                 let pdf = match self.source.encryption() {
                     Some(encryption) => Pdf::new_with_encryption(view, &encryption),
                     None => Pdf::new(view),
@@ -722,13 +846,21 @@ fn transform(annotation: &Annotation, by: Affine, scale: f64) -> Annotation {
     }
 }
 
-pub(crate) fn interpret<'a>(page: &Page<'a>, bounds: Rect, device: &mut impl Device<'a>) {
+pub(crate) fn interpret_cancellable<'a>(
+    page: &Page<'a>,
+    bounds: Rect,
+    device: &mut impl Device<'a>,
+    cancel: Option<Arc<AtomicBool>>,
+) {
     let mut context = Context::new(
         page.initial_transform(true).to_kurbo(),
         bounds,
         &InterpreterCache::new(),
         page.xref(),
-        InterpreterSettings::default(),
+        InterpreterSettings {
+            cancel,
+            ..Default::default()
+        },
     );
     interpret_page(page, &mut context, device);
 }
@@ -761,7 +893,8 @@ mod tests {
     #[test]
     fn successive_layers_reuse_the_arena_tail() {
         let mut doc = PdfDocument::new_with_password(blank_page(), "").unwrap();
-        let (capacity, base) = (doc.arena.capacity(), doc.arena.base().as_ptr());
+        let base = doc.source().as_ptr();
+        let mut capacity = 0;
         for i in 0..2_000 {
             let stroke = (0..=i % 50)
                 .map(|j| Point::new(10. + j as f64, 10. + (i % 7) as f64))
@@ -775,12 +908,15 @@ mod tests {
                 annotation,
             }])
             .unwrap();
+            if i == 0 {
+                capacity = doc.arena.capacity();
+            }
             let shown = hayro_edit::annotations(&doc.pdf.pages()[0]);
             assert_eq!(shown.len(), 1);
             assert_eq!(shown[0].annotation.ink[0].len(), i % 50 + 1);
         }
         assert_eq!(doc.arena.capacity(), capacity);
-        assert_eq!(doc.arena.base().as_ptr(), base);
+        assert_eq!(doc.source().as_ptr(), base);
         assert_eq!(doc.source(), blank_page());
     }
 
@@ -878,7 +1014,7 @@ mod tests {
         ] {
             let len = bytes.len();
             let mut doc = PdfDocument::new_with_password(bytes, "").unwrap();
-            let (capacity, base) = (doc.arena.capacity(), doc.arena.base().as_ptr());
+            let base = doc.source().as_ptr();
             let page = doc.page_count() / 2;
             let stroke = |i: usize| {
                 let ink = vec![
@@ -905,6 +1041,7 @@ mod tests {
                 doc.set_layer(&stroke(i)).unwrap();
             }
             let verified = start.elapsed() / runs as u32;
+            let capacity = doc.arena.capacity();
 
             // The same path without the postcondition: write, append, open.
             doc.set_layer(&[]).unwrap();
@@ -913,7 +1050,7 @@ mod tests {
             for i in 0..runs {
                 let layer = doc.user_layer(&stroke(i)).unwrap();
                 let mut expected = None;
-                let view = doc.arena.append_with(|at| {
+                let (view, offset) = doc.arena.append_with(|at| {
                     let editor = doc.editor.get().unwrap().as_ref().unwrap();
                     let update = layer
                         .write(&editor.pdf, &editor.editable, at, None)
@@ -921,9 +1058,9 @@ mod tests {
                     expected = Some(update.expected);
                     update.bytes
                 });
-                let pdf = Pdf::new(view).unwrap();
-                let t = Instant::now();
                 let editor = doc.editor.get().unwrap().as_ref().unwrap();
+                let pdf = Pdf::with_update(&editor.pdf, view, offset).unwrap();
+                let t = Instant::now();
                 expected.unwrap().verify(&editor.pdf, &pdf).unwrap();
                 verify += t.elapsed();
             }
@@ -935,7 +1072,7 @@ mod tests {
                 total - verify,
             );
             assert_eq!(doc.arena.capacity(), capacity, "the arena moved");
-            assert_eq!(doc.arena.base().as_ptr(), base, "the base was copied");
+            assert_eq!(doc.source().as_ptr(), base, "the base was copied");
         }
     }
 }

@@ -5,6 +5,7 @@ use crate::{
 };
 use rustc_hash::FxHashMap;
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::device::{color, fill_rule};
 use crate::fonts::{Faces, FontGlyph};
@@ -91,6 +92,20 @@ impl Page {
         cache: &InterpreterCache<'a>,
         render_content: RenderContent,
     ) -> Drawing {
+        Self::read_content_cancellable(pdf, index, cache, render_content, None)
+            .expect("uncancellable read_content cannot be cancelled")
+    }
+
+    pub(crate) fn read_content_cancellable<'a>(
+        pdf: &'a Pdf,
+        index: usize,
+        cache: &InterpreterCache<'a>,
+        render_content: RenderContent,
+        cancel: Option<Arc<AtomicBool>>,
+    ) -> Result<Drawing, ()> {
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(());
+        }
         let page = &pdf.pages()[index];
         let (w, h) = page.render_dimensions();
         let mut list = Self::default();
@@ -102,16 +117,20 @@ impl Page {
             page.xref(),
             InterpreterSettings {
                 render_content,
+                cancel: cancel.clone(),
                 ..Default::default()
             },
         );
         interpret_page(page, &mut ctx, &mut list);
+        if cancel.as_ref().is_some_and(|c| c.load(Ordering::Relaxed)) {
+            return Err(());
+        }
         list.ids = FxHashMap::default();
-        if list.complex {
+        Ok(if list.complex {
             Drawing::Full
         } else {
             Drawing::Simple(Box::new((list, Rasterizer::default())))
-        }
+        })
     }
 
     fn read<'a>(pdf: &'a Pdf, index: usize, cache: &InterpreterCache<'a>) -> Drawing {

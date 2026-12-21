@@ -1,6 +1,9 @@
 //! Collect the text layer in drawing order, using the same transform as the scene.
-use crate::document::{Content, PdfDocument, interpret};
-use crate::{Document, device::UNITS_PER_EM};
+use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
+
+use crate::document::{RendererContent, interpret_cancellable};
+use crate::{CancelToken, Document, Renderer, SnapshotError, device::UNITS_PER_EM};
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro_interpret::util::x_y_advances;
@@ -22,25 +25,80 @@ impl Document {
     /// drawing order and come from one interpretation of the page; other
     /// formats give their own text, in reading order.
     pub fn text_layer(&self, page: usize) -> TextLayer {
-        match &self.content {
-            Content::Pdf(pdf) => pdf.text_layer(page),
-            Content::Laid(laid) => laid.source.text(page),
-        }
+        self.renderer().text_layer(page)
+    }
+
+    /// Cancellable text and image coverage for a page.
+    pub fn text_layer_cancellable(
+        &self,
+        page: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<TextLayer, SnapshotError> {
+        self.renderer().text_layer_cancellable(page, cancel)
     }
 }
 
-impl PdfDocument {
-    /// Text and image coverage in a single interpretation of the page.
-    pub(crate) fn text_layer(&self, page: usize) -> TextLayer {
-        let bounds = self.page_size(page).to_rect();
-        let mut device = TextDevice {
-            bounds,
-            ..Default::default()
-        };
-        interpret(&self.pdf.pages()[page], bounds, &mut device);
-        TextLayer {
-            lines: device.lines,
-            image_fraction: device.image_fraction,
+impl Renderer {
+    /// The page's lines: in drawing order for a PDF, where fonts without a
+    /// Unicode mapping may yield no text.
+    pub fn text_lines(&self, page: usize) -> Vec<TextLine> {
+        self.text_layer(page).lines
+    }
+
+    /// The page's text and how much of it images cover.
+    pub fn text_layer(&self, page: usize) -> TextLayer {
+        self.text_layer_cancellable(page, None).unwrap_or_default()
+    }
+
+    /// The page's text and image coverage, returning [`SnapshotError::Cancelled`]
+    /// if `cancel` is triggered.
+    pub fn text_layer_cancellable(
+        &self,
+        page: usize,
+        cancel: Option<&CancelToken>,
+    ) -> Result<TextLayer, SnapshotError> {
+        let cancel_flag: Option<Arc<AtomicBool>> = cancel.map(|c| Arc::clone(&c.0));
+        if cancel_flag
+            .as_ref()
+            .is_some_and(|c| c.load(Ordering::Relaxed))
+        {
+            return Err(SnapshotError::Cancelled);
+        }
+        match &self.content {
+            RendererContent::Pdf(pdf) => {
+                let Some(p) = pdf.pdf.pages().get(page) else {
+                    return Err(SnapshotError::Invalid);
+                };
+                let bounds = self.page_size(page).to_rect();
+                let mut device = TextDevice {
+                    bounds,
+                    ..Default::default()
+                };
+                interpret_cancellable(p, bounds, &mut device, cancel_flag.clone());
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    return Err(SnapshotError::Cancelled);
+                }
+                Ok(TextLayer {
+                    lines: device.lines,
+                    image_fraction: device.image_fraction,
+                })
+            }
+            RendererContent::Laid(laid) => {
+                if page >= laid.source.page_count() {
+                    return Err(SnapshotError::Invalid);
+                }
+                let layer = laid.source.text(page);
+                if cancel_flag
+                    .as_ref()
+                    .is_some_and(|c| c.load(Ordering::Relaxed))
+                {
+                    return Err(SnapshotError::Cancelled);
+                }
+                Ok(layer)
+            }
         }
     }
 }

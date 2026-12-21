@@ -908,6 +908,7 @@ impl Rasterizer {
         self.fit_with_hinting(page, glyphs, zoom, true);
     }
 
+    #[cfg(not(target_arch = "wasm32"))]
     pub fn fit_with_hinting(
         &mut self,
         page: &Page,
@@ -915,9 +916,24 @@ impl Rasterizer {
         zoom: f64,
         hint: bool,
     ) {
+        let _ = self.fit_with_hinting_cancellable(page, glyphs, zoom, hint, None);
+    }
+
+    pub fn fit_with_hinting_cancellable(
+        &mut self,
+        page: &Page,
+        glyphs: &mut GlyphCache,
+        zoom: f64,
+        hint: bool,
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if is_cancelled() {
+            return false;
+        }
         let key_zoom = if hint { zoom } else { -zoom };
         if key_zoom == self.fitted_zoom && self.fitted_generation == glyphs.generation {
-            return;
+            return true;
         }
         if glyphs.hinted.len() > MAX_HINTED_OUTLINES {
             glyphs.hinted.clear();
@@ -933,9 +949,11 @@ impl Rasterizer {
         {
             glyphs.clear_rasters();
         }
-        self.fitted_zoom = key_zoom;
-        self.fitted_generation = glyphs.generation;
-        for op in &page.ops {
+        for (i, op) in page.ops.iter().enumerate() {
+            if i & 255 == 0 && is_cancelled() {
+                self.fitted_zoom = 0.0;
+                return false;
+            }
             if let Op::Glyph {
                 index,
                 transform,
@@ -951,6 +969,9 @@ impl Rasterizer {
                 glyphs.ensure_outline(page, *index, pb);
             }
         }
+        self.fitted_zoom = key_zoom;
+        self.fitted_generation = glyphs.generation;
+        true
     }
 
     pub fn page(
@@ -961,10 +982,13 @@ impl Rasterizer {
         paper: Rect,
         zoom: f64,
     ) {
-        self.page_with_hinting(out, page, glyphs, paper, zoom, true);
+        let _ = self.page_with_hinting_cancellable(out, page, glyphs, paper, zoom, true, None);
     }
 
-    pub fn page_with_hinting(
+    /// Rasterizes `page` into `out`, aborting promptly and returning `false`
+    /// if `cancel` is set. Caches remain consistent after cancellation.
+    #[allow(clippy::too_many_arguments)]
+    pub fn page_with_hinting_cancellable(
         &mut self,
         out: &mut Coverage,
         page: &Page,
@@ -972,7 +996,12 @@ impl Rasterizer {
         paper: Rect,
         zoom: f64,
         hint: bool,
-    ) {
+        cancel: Option<&std::sync::atomic::AtomicBool>,
+    ) -> bool {
+        let is_cancelled = || cancel.is_some_and(|c| c.load(std::sync::atomic::Ordering::Relaxed));
+        if is_cancelled() {
+            return false;
+        }
         let (w, _h) = out.size;
         let onto = Affine::translate(paper.origin().to_vec2()) * Affine::scale(zoom);
         let white = out.white;
@@ -994,14 +1023,16 @@ impl Rasterizer {
             }
         }
         if dirty_count == 0 {
-            return;
+            return true;
         }
         let dirty_viewport = Rect::new(0., dirty_y0, w.into(), dirty_y1);
         let band_y_mod4 = out.bands.first().map_or(0, |b| b.top.rem_euclid(4));
         let sub_y_steps: u8 = if hint { 4 } else { 2 };
         let sub_y_f = f64::from(sub_y_steps);
 
-        self.fit_with_hinting(page, glyphs, zoom, hint);
+        if !self.fit_with_hinting_cancellable(page, glyphs, zoom, hint, cancel) {
+            return false;
+        }
         if glyphs.base_table.len() >= MAX_CACHED_BASES
             || glyphs.raster_bytes >= MAX_GLYPH_RASTER_BYTES
         {
@@ -1231,6 +1262,9 @@ impl Rasterizer {
         }
 
         // Rasterize all missing base glyphs in parallel (at most 1 per (glyph, sub_x, sub_y)).
+        if is_cancelled() {
+            return false;
+        }
         if !missing_keys.is_empty() {
             let hinted_ref = &glyphs.hinted;
             let unhinted_ref = &glyphs.unhinted;
@@ -1329,7 +1363,7 @@ impl Rasterizer {
         let w_i32 = w as i32;
 
         let draw_band = |band: &mut Band| {
-            if !needs_drawing(band) {
+            if !needs_drawing(band) || is_cancelled() {
                 return;
             }
             for &id in &band.used_glyphs {
@@ -1375,7 +1409,10 @@ impl Rasterizer {
             let band_bounds = Rect::new(0., y, w.into(), bottom);
             let mut outer = band_bounds.intersect(paper);
             let mut crosses_sheet = false;
-            for draw in &draws {
+            for (op_idx, draw) in draws.iter().enumerate() {
+                if op_idx & 255 == 0 && is_cancelled() {
+                    return;
+                }
                 match draw {
                     Draw::Clip(..) | Draw::Rect(_) => {
                         clips.push((band.runs.len(), draw, outer));
@@ -1576,6 +1613,7 @@ impl Rasterizer {
         if budget_hit || glyphs.raster_bytes > MAX_GLYPH_RASTER_BYTES {
             glyphs.clear_rasters();
         }
+        !is_cancelled()
     }
 }
 

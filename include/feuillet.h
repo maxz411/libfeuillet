@@ -13,6 +13,16 @@ FeuilletDocument *feuillet_open(const uint8_t *bytes, size_t length);
 typedef struct { FeuilletDocument *document; bool password_required; } FeuilletOpenResult;
 FeuilletOpenResult feuillet_open_with_password(const uint8_t *bytes, size_t length,
     const uint8_t *password, size_t password_length);
+// Opens a PDF directly from caller-owned memory (such as an mmap'd file)
+// without copying it. On success (document != NULL), release(release_context)
+// is called once on an arbitrary thread after feuillet_close and after every
+// FeuilletRenderer and FeuilletHitTester derived from it have been released.
+// On failure, release is not called and the caller retains ownership.
+// release may be NULL if the memory outlives the process.
+typedef void (*FeuilletReleaseCallback)(void *context);
+FeuilletOpenResult feuillet_open_borrowed(const uint8_t *bytes, size_t length,
+    const uint8_t *password, size_t password_length,
+    FeuilletReleaseCallback release, void *release_context);
 void feuillet_close(FeuilletDocument *document);
 // Original input bytes of a file of any format, still encrypted for a
 // protected PDF. Borrowed and read-only until feuillet_close. Do not modify or
@@ -288,4 +298,67 @@ size_t feuillet_outline(const FeuilletDocument *document, void *context,
 typedef void (*FeuilletLinkVisitor)(void *context, double left, double top, double right,
     double bottom, const uint8_t *url, size_t url_length, FeuilletDestination destination);
 size_t feuillet_links(const FeuilletDocument *document, size_t page, void *context,
+    FeuilletLinkVisitor visit);
+
+// Immutable, thread-safe snapshot of what the document currently displays for
+// concurrent page rendering, text extraction, links, and outline reads across
+// threads. Many threads may call renderer entry points on the same
+// FeuilletRenderer at once, even while the document changes its layer or after
+// feuillet_close. Later feuillet_set_layer calls do not affect existing
+// renderers; take a new handle after each layer change. Release each handle once.
+typedef struct FeuilletRenderer FeuilletRenderer;
+FeuilletRenderer *feuillet_renderer(const FeuilletDocument *document);
+void feuillet_renderer_release(FeuilletRenderer *renderer);
+size_t feuillet_renderer_count(const FeuilletRenderer *renderer);
+FeuilletSize feuillet_renderer_page_size(const FeuilletRenderer *renderer, size_t page);
+// Cancellation token shared across threads to abort an in-flight render or
+// text extraction. Safe to call feuillet_cancel from any thread. Keep token
+// alive until every call that was passed it has returned, then release once.
+typedef struct FeuilletCancelToken FeuilletCancelToken;
+FeuilletCancelToken *feuillet_cancel_token_new(void);
+void feuillet_cancel(const FeuilletCancelToken *token);
+void feuillet_cancel_token_release(FeuilletCancelToken *token);
+typedef enum {
+    FEUILLET_PIXEL_FORMAT_RGBA8 = 0,
+    FEUILLET_PIXEL_FORMAT_BGRA8 = 1
+} FeuilletPixelFormat;
+typedef enum {
+    FEUILLET_RENDER_OK = 0,
+    FEUILLET_RENDER_INVALID = 1,
+    FEUILLET_RENDER_CANCELLED = 2
+} FeuilletRenderStatus;
+typedef struct { uint16_t width, height; } FeuilletPixelSize;
+// Exact pixel dimensions produced by feuillet_render_into or
+// feuillet_renderer_snapshot for the given normalized region and longest_edge.
+// Returns {0,0} on invalid arguments.
+FeuilletPixelSize feuillet_snapshot_size(const FeuilletRenderer *renderer, size_t page,
+    double left, double top, double right, double bottom, uint16_t longest_edge);
+// Renders directly into a caller-owned pixel buffer (for example a locked
+// IOSurface) without allocating an intermediate full-page image on unannotated
+// pages. stride is bytes per row (multiple of 4, at least width * 4), and
+// length must be at least height * stride. Writes only the first width * 4
+// bytes of each row and leaves trailing padding bytes [width * 4, stride) and
+// any bytes past height * stride untouched. cancel may be NULL. On
+// FEUILLET_RENDER_CANCELLED, pixel contents within those width * 4 bytes per
+// row are unspecified and internal caches remain consistent.
+FeuilletRenderStatus feuillet_render_into(const FeuilletRenderer *renderer, size_t page,
+    double left, double top, double right, double bottom, uint16_t longest_edge,
+    uint8_t *pixels, size_t length, size_t stride, FeuilletPixelFormat format,
+    const FeuilletCancelToken *cancel);
+// Thread-safe, cancellable owning snapshot (same semantics as feuillet_snapshot).
+// cancel may be NULL. Returns NULL on invalid arguments or cancellation.
+FeuilletSnapshot *feuillet_renderer_snapshot(const FeuilletRenderer *renderer, size_t page,
+    double left, double top, double right, double bottom, uint16_t longest_edge,
+    const FeuilletCancelToken *cancel);
+// Thread-safe, cancellable text extraction from a FeuilletRenderer. cancel may
+// be NULL. If cancelled, visits no lines and returns {0,0}.
+FeuilletTextLayer feuillet_renderer_text_layer(const FeuilletRenderer *renderer, size_t page,
+    void *context, FeuilletLineVisitor visit, const FeuilletCancelToken *cancel);
+FeuilletTextLayer feuillet_renderer_text_layout(const FeuilletRenderer *renderer, size_t page,
+    void *context, FeuilletLayoutVisitor visit, const FeuilletCancelToken *cancel);
+// Thread-safe outline and link reads from a FeuilletRenderer (same semantics as
+// feuillet_outline and feuillet_links).
+size_t feuillet_renderer_outline(const FeuilletRenderer *renderer, void *context,
+    FeuilletOutlineVisitor visit);
+size_t feuillet_renderer_links(const FeuilletRenderer *renderer, size_t page, void *context,
     FeuilletLinkVisitor visit);

@@ -2,6 +2,7 @@
 //! frame or snapshot without changing the public API.
 
 use std::collections::VecDeque;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use crate::build::{Drawing, Page as BuiltPage};
@@ -73,18 +74,26 @@ impl OwnedSourceCache {
     }
 
     /// Look up or parse the base page (`RenderContent::PAGE`) for snapshot
-    /// rendering, returning `Some(...)` for a simple page or `None` when the
-    /// full renderer should handle it.
-    pub(crate) fn snapshot_drawing(
+    /// rendering, returning `Ok(Some(...))` for a simple page, `Ok(None)` when
+    /// the full renderer should handle it, or `Err(())` if cancelled before
+    /// completion (leaving caches untouched).
+    pub(crate) fn snapshot_drawing_cancellable(
         &mut self,
         index: usize,
-    ) -> Option<(
-        &mut BuiltPage,
-        &mut crate::coverage::Rasterizer,
-        &mut GlyphCache,
-        &mut Coverage,
-    )> {
+        cancel: Option<&Arc<AtomicBool>>,
+    ) -> Result<
+        Option<(
+            &mut BuiltPage,
+            &mut crate::coverage::Rasterizer,
+            &mut GlyphCache,
+            &mut Coverage,
+        )>,
+        (),
+    > {
         if !self.snapshot_pages.contains_key(&index) {
+            if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
+                return Err(());
+            }
             if self.snapshot_pages.len() >= MAX_SNAPSHOT_PAGES {
                 self.snapshot_pages.clear();
                 self.snapshot_glyphs.clear();
@@ -98,12 +107,19 @@ impl OwnedSourceCache {
             let drawing = if page.page_stream().is_some_and(stream_has_complex_ops) {
                 Drawing::Full
             } else {
+                let drawing = BuiltPage::read_content_cancellable(
+                    pdf,
+                    index,
+                    &self.interpreter,
+                    RenderContent::PAGE,
+                    cancel.cloned(),
+                )?;
                 self.interpreted_pages.insert(index);
-                BuiltPage::read_content(pdf, index, &self.interpreter, RenderContent::PAGE)
+                drawing
             };
             self.snapshot_pages.insert(index, drawing);
         }
-        match self.snapshot_pages.get_mut(&index).unwrap() {
+        Ok(match self.snapshot_pages.get_mut(&index).unwrap() {
             Drawing::Simple(pair) => {
                 let (page, rasterizer) = &mut **pair;
                 Some((
@@ -114,7 +130,7 @@ impl OwnedSourceCache {
                 ))
             }
             Drawing::Full => None,
-        }
+        })
     }
 
     /// Run `f` with a page from `self.pdf` and the persistent `RenderCache`.
@@ -162,28 +178,32 @@ impl OwnedSourceCache {
 }
 
 /// Pool of [`OwnedSourceCache`]s for one `Document::source`.
-/// Under serial use, a single cache is checked out and returned with no
-/// contention; concurrent callers each get their own cache.
-pub(crate) struct SourceCachePool {
+/// Cheaply cloneable so concurrent [`Renderer`](crate::Renderer) handles share
+/// warm font/outline/page caches across threads without blocking each other.
+#[derive(Clone)]
+pub(crate) struct SourceCachePool(Arc<SourceCachePoolInner>);
+
+struct SourceCachePoolInner {
     pdf: Arc<Pdf>,
     pool: Mutex<Vec<OwnedSourceCache>>,
 }
 
 impl SourceCachePool {
     pub(crate) fn new(pdf: Arc<Pdf>) -> Self {
-        Self {
+        Self(Arc::new(SourceCachePoolInner {
             pdf,
             pool: Mutex::new(Vec::new()),
-        }
+        }))
     }
 
     pub(crate) fn checkout(&self) -> SourceCacheGuard<'_> {
         let cache = self
+            .0
             .pool
             .lock()
             .ok()
             .and_then(|mut pool| pool.pop())
-            .unwrap_or_else(|| OwnedSourceCache::new(Arc::clone(&self.pdf)));
+            .unwrap_or_else(|| OwnedSourceCache::new(Arc::clone(&self.0.pdf)));
         SourceCacheGuard {
             pool: self,
             cache: Some(cache),
@@ -212,7 +232,7 @@ impl std::ops::DerefMut for SourceCacheGuard<'_> {
 impl Drop for SourceCacheGuard<'_> {
     fn drop(&mut self) {
         if let Some(cache) = self.cache.take()
-            && let Ok(mut pool) = self.pool.pool.lock()
+            && let Ok(mut pool) = self.pool.0.pool.lock()
             && pool.len() < 2
         {
             pool.push(cache);
@@ -246,8 +266,8 @@ struct SnapshotLru {
     bytes: usize,
 }
 
-#[derive(Default)]
-pub(crate) struct SnapshotCache(Mutex<SnapshotLru>);
+#[derive(Clone, Default)]
+pub(crate) struct SnapshotCache(Arc<Mutex<SnapshotLru>>);
 
 impl SnapshotCache {
     pub(crate) fn get(&self, key: SnapshotKey) -> Option<Arc<BaseSnapshot>> {

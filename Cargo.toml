@@ -36,9 +36,9 @@ feuillet-markdown = { path = "markdown", optional = true }
 feuillet-epub = { path = "epub", optional = true }
 feuillet-djvu = { path = "djvu", optional = true }
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
-hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "2ded81e148871f42c9158cad93209a26318f7fb7", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-hayro = { git = "https://github.com/maxz411/hayro", rev = "2ded81e148871f42c9158cad93209a26318f7fb7", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "2ded81e148871f42c9158cad93209a26318f7fb7" }
+hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "d64cd77061bcc7f49bd5189bbfcf3ceb51b5823e", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "d64cd77061bcc7f49bd5189bbfcf3ceb51b5823e", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "d64cd77061bcc7f49bd5189bbfcf3ceb51b5823e", default-features = false }
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 rustc-hash = "2"
@@ -49,7 +49,8 @@ thiserror = "2"
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-hayro = { git = "https://github.com/maxz411/hayro", rev = "2ded81e148871f42c9158cad93209a26318f7fb7", default-features = false, features = ["parallel"] }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "d64cd77061bcc7f49bd5189bbfcf3ceb51b5823e", default-features = false, features = ["parallel"] }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "d64cd77061bcc7f49bd5189bbfcf3ceb51b5823e", default-features = false, features = ["parallel"] }
 rayon = "1.12"
 vello_cpu = { version = "0.4.0", default-features = false, features = ["multithreading"] }
 
