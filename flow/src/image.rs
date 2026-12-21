@@ -153,14 +153,35 @@ fn cache_put(key: u128, pixels: Arc<Vec<u8>>) {
 }
 
 /// FNV-1a over 128 bits.
+/// A 128-bit key for the encoded bytes: two lanes of folded multiplies
+/// over 16 bytes at a time, much faster than a byte-at-a-time hash on
+/// pictures of megabytes.
 fn hash(bytes: &[u8]) -> u128 {
-    const PRIME: u128 = 0x0000000001000000000000000000013B;
-    let mut hash: u128 = 0x6c62272e07bb014262b821756295c58d;
-    for &byte in bytes {
-        hash ^= u128::from(byte);
-        hash = hash.wrapping_mul(PRIME);
+    const K: [u64; 4] = [
+        0x243f_6a88_85a3_08d3,
+        0x1319_8a2e_0370_7344,
+        0xa409_3822_299f_31d0,
+        0x082e_fa98_ec4e_6c89,
+    ];
+    fn fold(a: u64, b: u64) -> u64 {
+        let product = u128::from(a) * u128::from(b);
+        (product as u64) ^ (product >> 64) as u64
     }
-    hash
+    let word = |half: &[u8]| u64::from_le_bytes(half.try_into().expect("eight bytes"));
+    let (mut a, mut b) = (K[0] ^ bytes.len() as u64, K[1]);
+    let mut step = |chunk: &[u8; 16]| {
+        let (x, y) = (word(&chunk[..8]), word(&chunk[8..]));
+        a = fold(x ^ K[2], y ^ a);
+        b = fold(y ^ K[3], x ^ b);
+    };
+    let (chunks, rest) = bytes.as_chunks::<16>();
+    chunks.iter().for_each(&mut step);
+    let mut tail = [0u8; 16];
+    tail[..rest.len()].copy_from_slice(rest);
+    step(&tail);
+    let high = fold(a ^ K[0], b ^ K[3]);
+    let low = fold(b ^ K[1], a ^ K[2]);
+    (u128::from(high) << 64) | u128::from(low)
 }
 
 fn header(bytes: &[u8]) -> Option<(Kind, u32, u32)> {

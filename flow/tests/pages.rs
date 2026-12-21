@@ -170,6 +170,91 @@ fn each_section_starts_a_new_page_and_breaks_are_honoured() {
 }
 
 #[test]
+fn a_section_with_nothing_to_show_takes_no_page() {
+    let source = lay_out(
+        book(vec![
+            vec![],
+            vec![paragraph("one", 0)],
+            vec![text("  ", 0)],
+            vec![paragraph("two", 0)],
+            vec![],
+        ]),
+        &options(),
+    );
+    assert_eq!(all_text(&*source), "one | two");
+    // Locations in an empty section go to the next page shown.
+    let at = |section| source.resolve(Location { section, offset: 0 }).page;
+    assert_eq!([at(0), at(1), at(2), at(3), at(4)], [0, 0, 1, 1, 1]);
+    // A book of nothing still has its page.
+    assert_eq!(
+        lay_out(book(vec![vec![], vec![]]), &options()).page_count(),
+        1
+    );
+}
+
+#[test]
+fn text_inside_a_superscript_stays_raised() {
+    use feuillet_flow::tree::VerticalAlign;
+    let raised = style(|s| {
+        s.vertical_align = VerticalAlign::Super;
+        s.font_size = 12.;
+    });
+    let inner = element(
+        Display::Inline,
+        style(|s| s.font_size = 12.),
+        vec![text("er", 1)],
+    );
+    let source = lay_out(
+        book(vec![vec![block(vec![
+            text("1", 0),
+            element(Display::Inline, raised, vec![inner]),
+            text(" trimestre", 3),
+        ])]]),
+        &options(),
+    );
+    // The drawn baselines, run by run: "1", "er", " trimestre".
+    let baselines: Vec<(usize, f32)> = source
+        .drawing(0)
+        .ops
+        .iter()
+        .filter_map(|op| match op {
+            Op::Glyphs(run) => Some((run.glyphs.len(), run.glyphs[0].y)),
+            _ => None,
+        })
+        .collect();
+    let [(1, one), (2, er), (_, rest)] = baselines[..] else {
+        panic!("{baselines:?}");
+    };
+    assert!(er < one - 2., "{baselines:?}");
+    assert_eq!(one, rest);
+}
+
+#[test]
+fn the_body_background_fills_every_page() {
+    let body = element(
+        Display::Block,
+        style(|s| s.background = Some([245, 245, 245, 255])),
+        vec![paragraph(&words(400, 1), 0)],
+    );
+    let source = lay_out(book(vec![vec![body]]), &options());
+    assert!(source.page_count() > 1);
+    for page in 0..source.page_count() {
+        let rects: Vec<_> = source
+            .drawing(page)
+            .ops
+            .into_iter()
+            .filter_map(|op| match op {
+                Op::Rect { rect, .. } => Some(rect),
+                _ => None,
+            })
+            .collect();
+        // One rectangle, the whole page; the body's box paints none.
+        assert_eq!(rects.len(), 1, "page {page}");
+        assert_eq!((rects[0].width(), rects[0].height()), (300., 400.));
+    }
+}
+
+#[test]
 fn a_heading_stays_with_the_next_block() {
     // Fill the first page nearly to the bottom, then a heading.
     let filler: Vec<_> = (0..3)

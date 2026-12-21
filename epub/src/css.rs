@@ -637,6 +637,9 @@ impl Computed {
         Self {
             style: Style {
                 language,
+                // `vertical-align`'s initial value: only rows and row groups
+                // make it `middle`, for the `td` and `th` in them.
+                cell_align: CellAlign::Baseline,
                 ..Style::default()
             },
             display: Display::Inline,
@@ -674,7 +677,8 @@ impl Computed {
                 word_spacing: p.word_spacing,
                 white_space: p.white_space,
                 // Cells inherit it from their row and row group, as the
-                // user agent's `td, th { vertical-align: inherit }` does.
+                // user agent's `td, th { vertical-align: inherit }` does
+                // (and, less exactly, everything else in them).
                 cell_align: p.cell_align,
                 direction: p.direction,
                 language: p.language.clone(),

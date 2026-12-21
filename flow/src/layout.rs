@@ -69,6 +69,44 @@ pub(crate) struct Context<'a> {
     pub images: HashMap<Arc<str>, Option<Arc<Image>>>,
     #[cfg_attr(not(feature = "math"), allow(dead_code))]
     pub glyphs: Glyphs,
+    /// The address of the element whose background fills the page instead
+    /// of its box, or 0; see [`canvas`].
+    pub canvas: usize,
+}
+
+/// The element whose background is the page's, as CSS propagates the root
+/// element's background, or else the body's, to the canvas: the first of
+/// the section's top two levels of lone blocks that has one.
+pub(crate) fn canvas(nodes: &[Node]) -> Option<(&Element, Rgba)> {
+    let mut nodes = nodes;
+    for _ in 0..2 {
+        let mut content = nodes.iter().filter(|node| match node {
+            Node::Text(text) => !text.text.trim().is_empty(),
+            _ => true,
+        });
+        let (Some(Node::Element(element)), None) = (content.next(), content.next()) else {
+            return None;
+        };
+        if element.display != Display::Block {
+            return None;
+        }
+        if let Some(background) = element.style.background {
+            return Some((element, background));
+        }
+        let Body::Children(children) = &element.body else {
+            return None;
+        };
+        nodes = children;
+    }
+    None
+}
+
+impl Context<'_> {
+    /// The background an element's box paints: none for the canvas's.
+    fn background(&self, element: &Element) -> Option<Rgba> {
+        let canvas = std::ptr::from_ref(element) as usize == self.canvas;
+        element.style.background.filter(|_| !canvas)
+    }
 }
 
 impl Context<'_> {
@@ -275,7 +313,8 @@ impl Builder {
         if let Some(id) = &element.id {
             self.fragments.push((id.clone(), x));
         }
-        let decorated = style.background.is_some() || style.border.iter().any(|b| b.width > 0.);
+        let background = cx.background(element);
+        let decorated = background.is_some() || style.border.iter().any(|b| b.width > 0.);
         let decoration = decorated.then(|| {
             self.flow.decorations.push(Decoration {
                 rect: Rect::ZERO,
@@ -283,7 +322,7 @@ impl Builder {
                     let border = style.border[side];
                     (cx.px(border.width), color(border.color))
                 }),
-                background: style.background.map(color),
+                background: background.map(color),
             });
             self.flow.decorations.len() - 1
         });
@@ -964,7 +1003,7 @@ impl<'a> Spine<'a> {
             };
             let style = &element.style;
             let plain = element.display == Display::Block
-                && style.background.is_none()
+                && cx.background(element).is_none()
                 && style.border.iter().all(|border| border.width <= 0.)
                 && cx.length(style.padding[0], spine.width) == 0.
                 && cx.length(style.padding[2], spine.width) == 0.
@@ -1242,9 +1281,18 @@ struct Paragraph {
 
 impl Paragraph {
     fn new(style: Arc<Style>, width: f64) -> Self {
+        // A block's `vertical-align` places it in a table row, not its text.
+        let root = if style.vertical_align == VerticalAlign::Baseline {
+            style.clone()
+        } else {
+            Arc::new(Style {
+                vertical_align: VerticalAlign::Baseline,
+                ..(*style).clone()
+            })
+        };
         Self {
             spans: vec![Span {
-                style: style.clone(),
+                style: root,
                 link: None,
                 backgrounds: Vec::new(),
             }],
@@ -1280,8 +1328,20 @@ impl Paragraph {
         if let Some(background) = element.style.background {
             backgrounds.push((id, background));
         }
+        // Text inside a raised or lowered element moves with it: a child
+        // on the baseline sits on its parent's shifted one.
+        let style = if element.style.vertical_align == VerticalAlign::Baseline
+            && parent.style.vertical_align != VerticalAlign::Baseline
+        {
+            Arc::new(Style {
+                vertical_align: parent.style.vertical_align,
+                ..(*element.style).clone()
+            })
+        } else {
+            element.style.clone()
+        };
         let span = Span {
-            style: element.style.clone(),
+            style,
             link: element
                 .link
                 .clone()
@@ -1510,7 +1570,7 @@ impl Paragraph {
             return None;
         }
         let scale = cx.scale;
-        let root = self.style.clone();
+        let root = self.spans[0].style.clone();
         let fallbacks = cx.fonts.fallbacks.clone();
         let mut builder = cx
             .layout
@@ -1590,6 +1650,8 @@ impl Paragraph {
         let mut glyph_ops = Vec::new();
         let mut decorations = Vec::new();
         let mut image_area = 0.;
+        // How far up and down the line draws, for pages that cut it.
+        let mut drawn = (f64::INFINITY, f64::NEG_INFINITY);
         let mut extend = |span: &Span, rect: Rect, link_rect: Rect| {
             for &(id, rgba) in &span.backgrounds {
                 match backgrounds.iter_mut().find(|(other, _, _)| *other == id) {
@@ -1634,6 +1696,8 @@ impl Paragraph {
                         })
                         .collect();
                     if !glyphs.is_empty() && style.color[3] > 0 {
+                        drawn.0 = drawn.0.min(baseline - f64::from(metrics.ascent));
+                        drawn.1 = drawn.1.max(baseline + f64::from(metrics.descent));
                         glyph_ops.push(Op::Glyphs(Box::new(GlyphRun {
                             font: run.font().clone(),
                             size: run.font_size(),
@@ -1678,6 +1742,9 @@ impl Paragraph {
                         top + f64::from(placed.y + placed.height),
                     );
                     let line_rect = Rect::new(rect.x0, line_top, rect.x1, line_bottom);
+                    if !matches!(object.kind, InlineKind::Spacer) {
+                        drawn = (drawn.0.min(rect.y0), drawn.1.max(rect.y1));
+                    }
                     match &object.kind {
                         InlineKind::Spacer => extend(
                             span,
@@ -1720,10 +1787,16 @@ impl Paragraph {
         ops.extend(glyph_ops);
         ops.extend(decorations);
         let _ = cx;
+        // Underlines and backgrounds stay within the line box.
+        let (top, bottom) = if drawn.0 < drawn.1 {
+            (drawn.0.max(line_top), drawn.1.min(line_bottom))
+        } else {
+            (line_top, line_top)
+        };
         Item {
             slice,
-            top: line_top,
-            bottom: line_bottom,
+            top,
+            bottom,
             ops,
             lines: self
                 .text_line(line, x, content_top, content_bottom)

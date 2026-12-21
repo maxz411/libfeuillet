@@ -149,6 +149,7 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
     ranges.push(start..nodes.len());
     let scale = cx.scale;
     let max_height = cx.max_height;
+    let canvas = cx.canvas;
     let content = cx.content;
     let fonts = &*cx.fonts;
     let chunk = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>),
@@ -161,6 +162,7 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
             max_height,
             images: Default::default(),
             glyphs: Default::default(),
+            canvas,
         };
         layout::Builder::chunk(&mut cx, &nodes[range], spine)
     };
@@ -223,7 +225,12 @@ fn lay_out_section(
         max_height: height,
         images: Default::default(),
         glyphs: Default::default(),
+        canvas: 0,
     };
+    let background = layout::canvas(&section.nodes).map(|(element, background)| {
+        cx.canvas = std::ptr::from_ref(element) as usize;
+        background
+    });
     let spine = layout::Spine::find(&cx, &section.nodes, origin.x, width);
     let flow =
         if cfg!(not(target_arch = "wasm32")) && fixed.is_none() && spine.nodes.len() > 2 * CHUNK {
@@ -242,5 +249,7 @@ fn lay_out_section(
         }],
         None => flow.paginate(height),
     };
-    source::SectionPages::new(flow, pages, size, origin, fixed.is_some())
+    let mut pages = source::SectionPages::new(flow, pages, size, origin, fixed.is_some());
+    pages.background = background.map(layout::color);
+    pages
 }

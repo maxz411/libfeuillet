@@ -509,6 +509,36 @@ fn computes_values() {
 }
 
 #[test]
+fn cells_take_their_alignment_from_their_row_as_in_css() {
+    use feuillet_flow::tree::CellAlign;
+    let book = chapter(
+        ".row { display: table-row } .cell { display: table-cell } tr.low { vertical-align: bottom }",
+        r#"<table><tr><td id="plain">a</td><td id="top" valign="top">b</td></tr>
+           <tr class="low"><td id="low">c</td><td id="own" style="vertical-align: baseline">d</td></tr></table>
+           <div class="row"><div class="cell" id="div">e</div></div>"#,
+    );
+    let section = book.section(0);
+    let align = |id| by_id(&section.nodes, id).style.cell_align;
+    assert_eq!(align("plain"), CellAlign::Middle);
+    assert_eq!(align("top"), CellAlign::Top);
+    assert_eq!(align("low"), CellAlign::Bottom);
+    assert_eq!(align("own"), CellAlign::Baseline);
+    // Not a `td`: CSS's initial value.
+    assert_eq!(align("div"), CellAlign::Baseline);
+}
+
+#[test]
+fn a_closed_details_shows_only_its_summary() {
+    let book = chapter(
+        "",
+        "<details><summary>More</summary><p>hidden</p></details>\
+         <details open><summary>Open</summary><p>shown</p></details>",
+    );
+    let section = book.section(0);
+    assert_eq!(text(&section.nodes), "MoreOpenshown");
+}
+
+#[test]
 fn builds_the_tree() {
     let body = r##"
         <p id="p1">Hello <a href="c2.xhtml#end">next</a> <a href="https://example.com/x">web</a>

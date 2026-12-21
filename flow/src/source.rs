@@ -28,6 +28,8 @@ pub(crate) struct SectionPages {
     pub fragments: HashMap<Arc<str>, (usize, Point)>,
     /// A fixed-layout page, clipped to its size.
     pub fixed: bool,
+    /// Fills the whole page: the root's or body's background.
+    pub background: Option<Color>,
 }
 
 impl SectionPages {
@@ -56,6 +58,14 @@ impl SectionPages {
                 .entry(fragment.id.clone())
                 .or_insert((page, Point::new(fragment.x, y)));
         }
+        // A reflowing section with nothing to show (an empty navigation
+        // document, a page of only white space) takes no page; links to it go
+        // to the next section's first page.
+        let (pages, fragments) = if !fixed && flow.items.is_empty() && flow.decorations.is_empty() {
+            (Vec::new(), HashMap::new())
+        } else {
+            (pages, fragments)
+        };
         Self {
             flow,
             pages,
@@ -65,6 +75,7 @@ impl SectionPages {
             by_source,
             fragments,
             fixed,
+            background: None,
         }
     }
 
@@ -94,6 +105,12 @@ impl FlowSource {
         sections: Vec<SectionPages>,
     ) -> Self {
         let reflows = sections.iter().any(|section| !section.fixed);
+        let mut sections = sections;
+        if sections.iter().all(|section| section.pages.is_empty()) {
+            // A document always has a page, if only a blank one.
+            let first = &mut sections[0];
+            first.pages = first.flow.paginate(first.size.height);
+        }
         let mut starts = Vec::with_capacity(sections.len() + 1);
         let mut total = 0;
         for section in &sections {
@@ -158,9 +175,15 @@ impl FlowSource {
             });
         }
         Some(Destination {
-            page: self.starts[index],
+            page: self.first_page(index),
             point: None,
         })
+    }
+
+    /// A section's first page, or the next shown one's for a section that
+    /// takes none.
+    fn first_page(&self, section: usize) -> usize {
+        self.starts[section].min(self.page_count() - 1)
     }
 
     fn end(&self) -> Destination {
@@ -192,6 +215,12 @@ impl Source for FlowSource {
         let dy = pages.origin.y - range.start;
         let shift = Affine::translate((0., dy));
         let mut ops = Vec::new();
+        if let Some(color) = pages.background {
+            ops.push(Op::Rect {
+                rect: Rect::from_origin_size(Point::ZERO, pages.size),
+                color,
+            });
+        }
         let clip = range.clip || pages.fixed;
         if clip {
             let bottom = if pages.fixed {
@@ -371,7 +400,7 @@ impl Source for FlowSource {
         let anchors = &pages.flow.anchors;
         if anchors.is_empty() {
             return Destination {
-                page: self.starts[index],
+                page: self.first_page(index),
                 point: None,
             };
         }

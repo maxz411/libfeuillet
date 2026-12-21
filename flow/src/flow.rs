@@ -221,7 +221,9 @@ impl Flow {
                 break;
             }
             if end == first {
-                // A slice taller than the page: show as much as fits.
+                // A slice taller than the page: show as much as fits, and the
+                // rest on the next page if anything is drawn there; a line box
+                // only a little taller than its picture ends here.
                 pages.push(PageRange {
                     start,
                     end: start + height,
@@ -229,6 +231,17 @@ impl Flow {
                     clip: true,
                 });
                 start += height;
+                let rest = self
+                    .items_in(&(first..first + 1))
+                    .iter()
+                    .any(|item| item.bottom > start + EPSILON && item.top < item.bottom);
+                if !rest {
+                    first += 1;
+                    match slices.get(first) {
+                        Some(slice) => start = slice.top,
+                        None => break,
+                    }
+                }
                 continue;
             }
             let next = if slices[end].gap == Gap::Page {

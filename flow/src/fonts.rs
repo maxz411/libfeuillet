@@ -2,9 +2,10 @@
 //! host's, then the system's.
 
 use std::borrow::Cow;
-use std::sync::Arc;
+use std::sync::{Arc, OnceLock};
 
 use feuillet_page::peniko::FontData;
+
 use parley::fontique::{Collection, CollectionOptions, FontInfoOverride, SourceCache};
 use parley::{FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily};
 
@@ -44,10 +45,17 @@ const GENERICS: [GenericFamily; 9] = [
 
 impl Fonts {
     pub fn new(embedded: &[FontFace], host: &[FontData]) -> Self {
-        let mut collection = Collection::new(CollectionOptions {
-            shared: false,
-            system_fonts: cfg!(feature = "system-fonts"),
-        });
+        // Finding the system's fonts takes tens of milliseconds, so it is
+        // done once; clones share it and keep their own registrations.
+        static BASE: OnceLock<Collection> = OnceLock::new();
+        let mut collection = BASE
+            .get_or_init(|| {
+                Collection::new(CollectionOptions {
+                    shared: false,
+                    system_fonts: cfg!(feature = "system-fonts"),
+                })
+            })
+            .clone();
         for face in embedded {
             collection.register_fonts(
                 face.data.data.clone(),

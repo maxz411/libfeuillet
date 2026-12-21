@@ -347,8 +347,21 @@ impl<'a> Builder<'a> {
         if list {
             self.counters.push(self.counter(id));
         }
+        // A closed `<details>` shows only its `<summary>`.
+        let closed = self
+            .dom
+            .element(id)
+            .is_some_and(|e| e.local() == "details" && e.attr("open").is_none());
         let mut kids = Vec::new();
         for &child in &self.dom.nodes[id].children {
+            if closed
+                && self
+                    .dom
+                    .element(child)
+                    .is_none_or(|e| e.local() != "summary")
+            {
+                continue;
+            }
             self.node(child, c, &mut kids);
         }
         if list {
@@ -665,14 +678,15 @@ struct Parts {
     after: Vec<Node>,
 }
 
-/// The `<image>` an `<svg>` wraps, if that is all it draws.
+/// The `<image>` an `<svg>` wraps, if that is all it draws besides
+/// rectangles: covers often lay the picture over a backdrop `<rect>`.
 pub fn svg_image(dom: &Dom, svg: Id) -> Option<Id> {
     let mut image = None;
     for id in dom.descendants(svg).skip(1) {
         let Some(e) = dom.element(id) else { continue };
         match e.local() {
             "image" if image.is_none() => image = Some(id),
-            "g" | "title" | "desc" | "defs" | "metadata" | "style" => {}
+            "g" | "title" | "desc" | "defs" | "metadata" | "style" | "rect" => {}
             _ => return None,
         }
     }
