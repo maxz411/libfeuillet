@@ -56,6 +56,7 @@ pub(crate) struct Coverage {
     pub size: (u32, u32),
     pub complex: Vec<(usize, Rect)>,
     pub bands: Vec<Band>,
+    spare_bands: Vec<Band>,
     previous: Option<(u32, f64, f64, Option<usize>)>,
     pub white: bool,
 }
@@ -78,17 +79,19 @@ impl Coverage {
     }
 
     /// Prepare fresh, uncached bands covering `(0, 0)..(w, h)` on white paper
-    /// for a standalone snapshot, reusing existing band allocations.
+    /// for a standalone snapshot, reusing existing band allocations across tall
+    /// and short renders without dropping warmed bands.
     pub fn reset_snapshot(&mut self, w: u32, h: u32) {
         self.size = (w, h);
         self.complex.clear();
         self.white = true;
         self.previous = None;
         let count = (h as usize).div_ceil(ROWS);
-        if self.bands.len() < count {
-            self.bands.resize_with(count, Band::default);
-        } else {
-            self.bands.truncate(count);
+        while self.bands.len() < count {
+            self.bands.push(self.spare_bands.pop().unwrap_or_default());
+        }
+        while self.bands.len() > count {
+            self.spare_bands.push(self.bands.pop().unwrap());
         }
         for (i, band) in self.bands.iter_mut().enumerate() {
             let top = (i * ROWS) as i32;
@@ -118,6 +121,7 @@ impl Coverage {
         let key = (w, request.zoom, request.origin.x, paper);
         let reusable = self.previous.replace(key) == Some(key);
         let mut old = std::mem::take(&mut self.bands);
+        old.append(&mut self.spare_bands);
         let first = (-request.origin.y / ROWS as f64).floor() * ROWS as f64;
         let offset = (first + request.origin.y) as i32;
         for i in 0..(h as usize + offset.unsigned_abs() as usize).div_ceil(ROWS) {
