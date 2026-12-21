@@ -426,3 +426,43 @@ fn a_hit_tester_keeps_what_was_displayed_and_crosses_threads() {
         .unwrap();
     assert_eq!((found, after.hits(0, at, 0.).len()), (1, 0));
 }
+
+#[test]
+fn hits_leave_out_what_the_renderer_leaves_out() {
+    let mut doc = document();
+    let unseen = Annotation {
+        flags: flags::NO_VIEW,
+        ..note(10., 150.)
+    };
+    doc.set_layer(&[Edit::Add {
+        page: 0,
+        annotation: unseen,
+    }])
+    .unwrap();
+    assert!(hits(&doc, 0, (20., 160.), 0.).is_empty());
+}
+
+#[test]
+fn a_layer_that_does_not_apply_changes_nothing() {
+    let mut doc = document();
+    let add = Edit::Add {
+        page: 0,
+        annotation: note(10., 150.),
+    };
+    doc.set_layer(std::slice::from_ref(&add)).unwrap();
+    let area = doc.page_size(0).to_rect();
+    let shown = doc.snapshot(0, area, 100).unwrap().pixels;
+    let missing = Edit::Remove {
+        page: 0,
+        object: ObjectIdentifier::new(99, 0),
+    };
+    assert!(matches!(
+        doc.set_layer(&[add, missing]),
+        Err(EditError::NotOnPage { .. })
+    ));
+    assert_eq!(
+        only(&hits(&doc, 0, (20., 160.), 0.)),
+        (Kind::Text, None, Some(0))
+    );
+    assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
+}

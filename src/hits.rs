@@ -82,7 +82,8 @@ impl HitTester {
         shown
             .into_iter()
             .rev()
-            .filter(|(.., a)| a.flags & flags::HIDDEN == 0)
+            // What the renderer leaves out can't be hit either.
+            .filter(|(.., a)| a.flags & (flags::HIDDEN | flags::NO_VIEW) == 0)
             .filter_map(|(object, edit, a)| {
                 let distance = a.distance(at) * scale;
                 (distance <= reach).then(|| Hit {
