@@ -16,9 +16,9 @@ crate-type = ["cdylib", "rlib"]
 
 [dependencies]
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
-hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "e885b2e47904166cac09c9d4306baf579dbc11b4" }
-hayro = { git = "https://github.com/maxz411/hayro", rev = "e885b2e47904166cac09c9d4306baf579dbc11b4" }
-hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "e885b2e47904166cac09c9d4306baf579dbc11b4" }
+hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "70130c9d19c627b74f09f7cfd070ecf73b051b7b" }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "70130c9d19c627b74f09f7cfd070ecf73b051b7b" }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "70130c9d19c627b74f09f7cfd070ecf73b051b7b" }
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 rustc-hash = "2"
