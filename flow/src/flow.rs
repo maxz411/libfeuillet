@@ -100,15 +100,24 @@ pub(crate) struct PageRange {
 const EPSILON: f64 = 0.01;
 
 impl Flow {
-    /// Moves another flow's content into this one at an offset, each piece
-    /// in the slice `slice_of` gives for its top once moved; a slice grows
-    /// to hold its items, so a page that shows a line shows all of it.
+    /// Moves another flow's content into this one at an offset, each of its
+    /// slices into the slice `slice_of` gives for the moved top of that
+    /// slice's first item; a slice grows to hold its items, so a page that
+    /// shows a line shows all of it.
     pub fn absorb(&mut self, other: Flow, dx: f64, dy: f64, slice_of: impl Fn(f64) -> usize) {
         let shift = Affine::translate((dx, dy));
+        // Each of the other flow's slices goes where its first item does,
+        // so a line's place and its drawing land on the same page.
+        let mut moved = vec![None; other.slices.len()];
+        let mut place = |local: usize, y: f64| match moved.get_mut(local) {
+            Some(Some(slice)) => *slice,
+            Some(entry) => *entry.insert(slice_of(y)),
+            None => slice_of(y),
+        };
         for mut item in other.items {
             item.top += dy;
             item.bottom += dy;
-            item.slice = slice_of(item.top);
+            item.slice = place(item.slice, item.top);
             if let Some(slice) = self.slices.get_mut(item.slice) {
                 slice.bottom = slice.bottom.max(item.bottom);
             }
@@ -132,13 +141,13 @@ impl Flow {
         for mut anchor in other.anchors {
             anchor.x += dx;
             anchor.y += dy;
-            anchor.slice = slice_of(anchor.y);
+            anchor.slice = place(anchor.slice, anchor.y);
             self.anchors.push(anchor);
         }
         for mut fragment in other.fragments {
             fragment.x += dx;
             fragment.y += dy;
-            fragment.slice = slice_of(fragment.y);
+            fragment.slice = place(fragment.slice, fragment.y);
             self.fragments.push(fragment);
         }
     }
@@ -238,16 +247,32 @@ impl Flow {
                 break;
             }
             if end == first {
-                // A slice taller than the page: show as much as fits, and the
-                // rest on the next page if anything is drawn there; a line box
-                // only a little taller than its picture ends here.
+                // A slice taller than the page (a tall table row): show what
+                // fits, cut between lines, and the rest on the next page if
+                // anything is drawn there. Only something taller than a page
+                // itself is cut through; a line box only a little taller than
+                // its picture ends here.
+                let items = self.items_in(&(first..first + 1));
+                let mut cut = start + height;
+                while let Some(top) = items
+                    .iter()
+                    .filter(|item| {
+                        item.top > start + EPSILON
+                            && item.top < cut - EPSILON
+                            && item.bottom > cut + EPSILON
+                    })
+                    .map(|item| item.top)
+                    .reduce(f64::min)
+                {
+                    cut = top;
+                }
                 pages.push(PageRange {
                     start,
-                    end: start + height,
+                    end: cut,
                     slices: first..first + 1,
                     clip: true,
                 });
-                start += height;
+                start = cut;
                 // The rest of the slice starts at its next drawn item; empty
                 // space before it is skipped.
                 let rest = self
@@ -310,6 +335,28 @@ pub(crate) fn translate(op: &mut Op, shift: Affine) {
         Op::Image(image) => image.transform = shift * image.transform,
         Op::PushClip(rect) => *rect = *rect + offset,
         Op::PopClip => {}
+    }
+}
+
+impl PageRange {
+    /// Whether a page shows any of an item: drawing, text and links agree.
+    pub fn shows(&self, item: &Item) -> bool {
+        item.bottom > self.start + EPSILON && item.top < self.end - EPSILON
+    }
+
+    /// Whether a line of an item the page shows is this page's: on a page
+    /// that cuts through an item, the page holding the line's middle.
+    pub fn owns(&self, line: &Line) -> bool {
+        let Some((top, bottom)) = line
+            .glyphs
+            .iter()
+            .map(|(_, rect)| (rect.y0, rect.y1))
+            .reduce(|a, b| (a.0.min(b.0), a.1.max(b.1)))
+        else {
+            return false;
+        };
+        let middle = (top + bottom) / 2.;
+        !self.clip || (middle >= self.start && middle < self.end)
     }
 }
 

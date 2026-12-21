@@ -522,3 +522,21 @@ fn deep_html_nests_no_deeper_than_the_limit() {
     assert!(depth(&section.nodes) <= 65, "{}", depth(&section.nodes));
     assert!(plain(&section.nodes).contains("deep words"));
 }
+
+#[test]
+fn an_html_table_caption_goes_before_the_table() {
+    let markdown = parse("<table><caption>Results</caption><tr><td>a</td></tr></table>\n");
+    let section = markdown.section(0);
+    let top: Vec<&Element> = elements(&section.nodes)
+        .into_iter()
+        .filter(|element| {
+            matches!(element.display, Display::Table { .. })
+                || plain(children(element)) == "Results"
+        })
+        .collect();
+    assert_eq!(top.len(), 2);
+    assert_eq!(plain(children(top[0])), "Results");
+    assert_eq!(top[0].style.text_align, TextAlign::Center);
+    assert!(matches!(top[1].display, Display::Table { .. }));
+    assert_eq!(plain(children(top[1])), "a");
+}

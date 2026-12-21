@@ -120,7 +120,9 @@ impl Dom {
 
 /// Decodes a content document's bytes: UTF-8 (lossily), or UTF-16 with a
 /// byte order mark. Returns the text and the offset of its first byte in the
-/// file, past a UTF-8 byte order mark.
+/// file, past a UTF-8 byte order mark. Source offsets, and so locations,
+/// count bytes of this UTF-8 text: the file's own bytes when it is UTF-8,
+/// but not a UTF-16 file's.
 pub fn decode(bytes: &[u8]) -> (Cow<'_, str>, u32) {
     if let Some(rest) = bytes.strip_prefix(b"\xEF\xBB\xBF") {
         return (String::from_utf8_lossy(rest), 3);

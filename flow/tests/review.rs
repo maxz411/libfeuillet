@@ -304,3 +304,158 @@ fn an_empty_anchor_before_a_page_break_lands_on_the_same_page_laid_out_either_wa
     };
     assert_eq!(goes(&*whole), goes(&*split));
 }
+
+#[test]
+fn a_row_taller_than_a_page_breaks_between_lines() {
+    let source = lay_out(
+        book(vec![vec![table(vec![row(vec![
+            cell(1, 1, vec![text(&words(900, 4), 0)]),
+            cell(1, 1, vec![text("side", 9000)]),
+        ])])]]),
+        &options(),
+    );
+    assert!(source.page_count() >= 2);
+    let mut text = Vec::new();
+    for page in 0..source.page_count() {
+        let clip = source.drawing(page).ops.iter().find_map(|op| match op {
+            Op::PushClip(rect) => Some(*rect),
+            _ => None,
+        });
+        for line in &source.text(page).lines {
+            // Each line whole on one page, inside what the page shows.
+            assert!(line.bounds.y0 >= 19.5, "page {page}: {:?}", line.bounds);
+            if let Some(clip) = clip {
+                assert!(
+                    line.bounds.y1 <= clip.y1 + 0.5,
+                    "page {page}: {:?}",
+                    line.bounds
+                );
+            }
+            if line.text != "side" {
+                text.push(line.text.clone());
+            }
+        }
+    }
+    assert_eq!(text.join(" "), words(900, 4));
+}
+
+#[cfg(feature = "math")]
+#[test]
+fn a_formula_written_over_two_lines_is_one_line_of_text() {
+    let formula = Node::Element(Element {
+        display: Display::Block,
+        style: Arc::new(Style::default()),
+        body: Body::Math(Math {
+            tex: "a +\n  b".into(),
+            display: true,
+        }),
+        id: None,
+        link: None,
+        source: 0,
+    });
+    let source = lay_out(book(vec![vec![formula]]), &options());
+    assert_eq!(lines(&source.text(0)), ["a + b"]);
+}
+
+/// A long section with the wrappers that must not be split wrongly: a link
+/// around everything, a right-to-left box with a left padding, and an empty
+/// anchor before a padded paragraph at a stretch's edge.
+fn long_section() -> Book {
+    let mut nodes: Vec<Node> = (0..47)
+        .map(|i| paragraph(&words(9, i), i as u32 * 100))
+        .collect();
+    nodes.push(Node::Element(Element {
+        display: Display::Inline,
+        style: Arc::new(Style::default()),
+        body: Body::Children(Vec::new()),
+        id: Some("mark".into()),
+        link: None,
+        source: 4700,
+    }));
+    nodes.push(element(
+        Display::Block,
+        style(|s| s.padding[0] = Length::Px(10.)),
+        vec![text("padded", 4800)],
+    ));
+    nodes.extend((0..150).map(|i| paragraph(&words(9, i + 1), 5000 + i as u32 * 100)));
+    let rtl = element(
+        Display::Block,
+        style(|s| {
+            s.direction = feuillet_flow::tree::Direction::Rtl;
+            s.padding[3] = Length::Px(30.);
+        }),
+        nodes,
+    );
+    let linked = Node::Element(Element {
+        display: Display::Block,
+        style: Arc::new(Style::default()),
+        body: Body::Children(vec![rtl]),
+        id: None,
+        link: Some(Target::Internal {
+            section: 0,
+            id: Some("mark".into()),
+        }),
+        source: 0,
+    });
+    book(vec![vec![linked]])
+}
+
+/// What a page draws, as text to compare.
+fn drawn(source: &dyn feuillet_page::Source, page: usize) -> Vec<String> {
+    source
+        .drawing(page)
+        .ops
+        .iter()
+        .map(|op| match op {
+            Op::Glyphs(run) => format!(
+                "glyphs {:?} {} {:?} {:?}",
+                run.transform.as_coeffs(),
+                run.size,
+                run.color,
+                run.glyphs
+            ),
+            Op::Rect { rect, color } => format!("rect {rect:?} {color:?}"),
+            Op::Path(path) => format!("path {:?} {:?}", path.transform.as_coeffs(), path.color),
+            Op::Image(image) => format!("image {:?}", image.transform.as_coeffs()),
+            Op::PushClip(rect) => format!("clip {rect:?}"),
+            Op::PopClip => "pop".into(),
+        })
+        .collect()
+}
+
+#[test]
+fn a_long_section_lays_out_the_same_on_one_thread_and_many() {
+    let on = |threads: usize| {
+        rayon::ThreadPoolBuilder::new()
+            .num_threads(threads)
+            .build()
+            .unwrap()
+            .install(|| lay_out(long_section(), &options()))
+    };
+    let one = on(1);
+    let many = on(8);
+    assert_eq!(one.page_count(), many.page_count());
+    assert!(one.page_count() > 5);
+    for page in 0..one.page_count() {
+        assert_eq!(
+            format!("{:?}", one.text(page)),
+            format!("{:?}", many.text(page)),
+            "page {page}"
+        );
+        assert_eq!(one.links(page), many.links(page), "page {page}");
+        assert_eq!(drawn(&*one, page), drawn(&*many, page), "page {page}");
+        for y in [0., 100., 250., 399.] {
+            let at = one.locate(page, y);
+            assert_eq!(at, many.locate(page, y));
+            assert_eq!(one.resolve(at), many.resolve(at));
+        }
+    }
+    // The link around everything is on every page.
+    for page in 0..one.page_count() {
+        assert!(!one.links(page).is_empty(), "page {page}");
+    }
+    // The left padding moves the text right, whatever the direction.
+    // (30px at 12pt text is 22.5pt.)
+    let line = &one.text(0).lines[0];
+    assert!((line.bounds.x0 - 42.5).abs() < 0.01, "{:?}", line.bounds);
+}

@@ -287,7 +287,7 @@ impl Source for FlowSource {
             );
         }
         for item in pages.flow.items_in(&range.slices) {
-            if range.clip && (item.bottom <= range.start || item.top >= range.end) {
+            if !range.shows(item) {
                 continue;
             }
             for op in &item.ops {
@@ -310,13 +310,16 @@ impl Source for FlowSource {
         let mut layer = TextLayer::default();
         let mut image_area = 0.;
         for item in pages.flow.items_in(&range.slices) {
-            if item.bottom <= range.start + 0.01 || item.top >= range.end - 0.01 {
+            if !range.shows(item) {
                 continue;
             }
             image_area += item.image_area;
-            layer
-                .lines
-                .extend(item.lines.iter().filter_map(|line| line.to_text_line(dy)));
+            layer.lines.extend(
+                item.lines
+                    .iter()
+                    .filter(|line| range.owns(line))
+                    .filter_map(|line| line.to_text_line(dy)),
+            );
         }
         layer.image_fraction = (image_area / pages.size.area()).min(1.);
         layer
@@ -327,10 +330,20 @@ impl Source for FlowSource {
         let pages = &self.sections[section];
         let range = &pages.pages[local];
         let dy = pages.origin.y - range.start;
-        let bounds = Rect::from_origin_size(Point::ZERO, pages.size);
+        // What the page shows of the column, clipped as it is drawn.
+        let bounds = if range.clip {
+            Rect::new(
+                0.,
+                pages.origin.y,
+                pages.size.width,
+                pages.origin.y + range.end - range.start,
+            )
+        } else {
+            Rect::from_origin_size(Point::ZERO, pages.size)
+        };
         let mut links = Vec::new();
         for item in pages.flow.items_in(&range.slices) {
-            if item.bottom <= range.start + 0.01 || item.top >= range.end - 0.01 {
+            if !range.shows(item) {
                 continue;
             }
             for (rect, target) in &item.links {

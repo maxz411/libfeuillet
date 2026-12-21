@@ -183,8 +183,9 @@ pub(crate) fn lay_out(
 /// How many top-level nodes a section's stretches hold, about.
 const CHUNK: usize = 48;
 
-/// Lays a long section out in stretches, side by side when there are
-/// threads, split before block-level nodes.
+/// Lays a section out in stretches split before block-level nodes, side by
+/// side when there are threads and in turn when there aren't: the same
+/// stretches joined the same way, so the pages never depend on the threads.
 fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow {
     let nodes = spine.nodes;
     let mut ranges = Vec::new();
@@ -197,40 +198,48 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
         }
     }
     ranges.push(start..nodes.len());
-    let scale = cx.scale;
-    let max_height = cx.max_height;
-    let canvas = cx.canvas;
-    let document = cx.document;
-    let content = cx.content;
-    let fonts = &*cx.fonts;
-    let chunk = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>),
-                 range: std::ops::Range<usize>| {
-        let mut cx = layout::Context {
-            fonts: &mut state.0,
-            layout: &mut state.1,
-            content,
-            scale,
-            max_height,
-            images: Default::default(),
-            glyphs: Default::default(),
-            canvas,
-            document,
-        };
-        layout::Builder::chunk(&mut cx, &nodes[range], spine)
-    };
-    let new_state = || (fonts.clone(), parley::LayoutContext::new());
-    #[cfg(not(target_arch = "wasm32"))]
-    let chunks = {
-        use rayon::prelude::*;
-        ranges.into_par_iter().map_init(new_state, chunk).collect()
-    };
+    // The first stretch (often the only one) reuses the section's fonts and
+    // caches; the others get their own, to lay out alongside it.
+    let first = ranges.remove(0);
     #[cfg(target_arch = "wasm32")]
-    let chunks = {
-        let mut state = new_state();
-        ranges
-            .into_iter()
-            .map(|range| chunk(&mut state, range))
-            .collect()
+    let chunks = std::iter::once(first)
+        .chain(ranges)
+        .map(|range| layout::Builder::chunk(cx, &nodes[range], spine))
+        .collect();
+    #[cfg(not(target_arch = "wasm32"))]
+    let chunks = if ranges.is_empty() {
+        vec![layout::Builder::chunk(cx, &nodes[first], spine)]
+    } else {
+        use rayon::prelude::*;
+        let fonts = cx.fonts.clone();
+        let (scale, max_height, canvas, document, content) =
+            (cx.scale, cx.max_height, cx.canvas, cx.document, cx.content);
+        let chunk = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>),
+                     range: std::ops::Range<usize>| {
+            let mut cx = layout::Context {
+                fonts: &mut state.0,
+                layout: &mut state.1,
+                content,
+                scale,
+                max_height,
+                images: Default::default(),
+                glyphs: Default::default(),
+                canvas,
+                document,
+            };
+            layout::Builder::chunk(&mut cx, &nodes[range], spine)
+        };
+        let new_state = || (fonts.clone(), parley::LayoutContext::new());
+        let (head, tail) = rayon::join(
+            || layout::Builder::chunk(cx, &nodes[first], spine),
+            || {
+                ranges
+                    .into_par_iter()
+                    .map_init(new_state, chunk)
+                    .collect::<Vec<_>>()
+            },
+        );
+        std::iter::once(head).chain(tail).collect()
     };
     let mut flow = layout::join(chunks, spine);
     flow.items.sort_by_key(|item| item.slice);
@@ -286,14 +295,7 @@ fn lay_out_section(
         background
     });
     let spine = layout::Spine::find(&cx, &section.nodes, origin.x, width);
-    let flow =
-        if cfg!(not(target_arch = "wasm32")) && fixed.is_none() && spine.nodes.len() > 2 * CHUNK {
-            lay_out_chunks(&mut cx, &spine)
-        } else {
-            let mut builder = layout::Builder::new();
-            builder.section(&mut cx, &section.nodes, origin.x, width);
-            builder.flow
-        };
+    let flow = lay_out_chunks(&mut cx, &spine);
     let pages = match fixed {
         Some(_) => vec![flow::PageRange {
             start: 0.,

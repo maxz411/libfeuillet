@@ -236,6 +236,9 @@ pub(crate) struct Builder {
     first_baseline: Option<f64>,
     /// The link of the `<a>` the blocks being laid out are inside.
     link: Option<Arc<Target>>,
+    /// Where the first slice's content starts, which ids waiting before it
+    /// mark.
+    first_top: Option<f64>,
 }
 
 struct OpenBox {
@@ -277,6 +280,7 @@ impl Builder {
             gap,
         });
         self.lead = f64::INFINITY;
+        self.first_top.get_or_insert(top);
         for (id, x) in self.fragments.drain(..) {
             self.flow.fragments.push(Fragment {
                 id,
@@ -577,10 +581,11 @@ impl Builder {
         let open = self.open_box(cx, element, x, available);
         let style = &element.style;
         let rtl = style.direction == Direction::Rtl;
-        let inset_start = cx.px(style.border[3].width) + cx.length(style.padding[3], available);
-        let inset_end = cx.px(style.border[1].width) + cx.length(style.padding[1], available);
-        let content_width = (open.width - inset_start - inset_end).max(1.);
-        let content_x = open.x + if rtl { inset_end } else { inset_start };
+        // Sides are physical, whatever the direction.
+        let inset_left = cx.px(style.border[3].width) + cx.length(style.padding[3], available);
+        let inset_right = cx.px(style.border[1].width) + cx.length(style.padding[1], available);
+        let content_width = (open.width - inset_left - inset_right).max(1.);
+        let content_x = open.x + inset_left;
         if let Display::ListItem(marker) = &element.display
             && *marker != Marker::None
         {
@@ -667,8 +672,8 @@ impl Builder {
                         bottom: rect.y1,
                         ops,
                         lines: vec![Line {
-                            glyphs: vec![(0..math.tex.trim().len(), rect)],
-                            text: math.tex.trim().to_string(),
+                            glyphs: vec![(0..one_line(&math.tex).len(), rect)],
+                            text: one_line(&math.tex),
                         }],
                         links: Vec::new(),
                         image_area: 0.,
@@ -988,21 +993,16 @@ impl Builder {
         self.close_box(cx, element, open, available);
     }
 
-    /// Lays out a fixed-layout page's content, or a flowing section.
-    pub fn section(&mut self, cx: &mut Context, nodes: &[Node], x: f64, width: f64) {
-        let root = Arc::new(Style::default());
-        self.children(cx, nodes, x, width, &root);
-        self.finish();
-    }
-
     /// Lays out a stretch of a section's top-level nodes, to be joined to
     /// the stretches around it with [`join`].
     pub fn chunk(cx: &mut Context, nodes: &[Node], spine: &Spine) -> Chunk {
         let mut builder = Builder::new();
+        builder.link = spine.link.clone();
         builder.children(cx, nodes, spine.x, spine.width, &spine.style);
         builder.flow.items.sort_by_key(|item| item.slice);
         Chunk {
             pending: std::mem::take(&mut builder.fragments),
+            first_top: builder.first_top,
             leading: builder.leading,
             trailing: builder.margin,
             gap: builder.gap,
@@ -1023,6 +1023,8 @@ pub(crate) struct Spine<'a> {
     /// The wrappers' top margins, which collapse with the content's.
     margin: Margin,
     fragments: Vec<(Arc<str>, f64)>,
+    /// The innermost wrapper's link, which its content is inside.
+    link: Option<Arc<Target>>,
 }
 
 impl<'a> Spine<'a> {
@@ -1034,6 +1036,7 @@ impl<'a> Spine<'a> {
             style: Arc::new(Style::default()),
             margin: Margin::default(),
             fragments: Vec::new(),
+            link: None,
         };
         loop {
             let mut content = spine.nodes.iter().filter(|node| match node {
@@ -1065,6 +1068,9 @@ impl<'a> Spine<'a> {
             if let Some(id) = &element.id {
                 spine.fragments.push((id.clone(), spine.x));
             }
+            if let Some(link) = &element.link {
+                spine.link = Some(Arc::new(link.clone()));
+            }
             spine.style = style.clone();
             spine.nodes = children;
         }
@@ -1082,6 +1088,8 @@ pub(crate) struct Chunk {
     y: f64,
     /// Ids after its last content, which mark the next chunk's start.
     pending: Vec<(Arc<str>, f64)>,
+    /// Where its first slice's content starts, as [`Builder::first_top`].
+    first_top: Option<f64>,
 }
 
 /// Stacks stretches laid out separately, collapsing the margins between
@@ -1110,12 +1118,15 @@ pub(crate) fn join(chunks: Vec<Chunk>, spine: &Spine) -> Flow {
             y + collapsed.total() - leading.total()
         };
         let slice = flow.slices.len();
+        // Where an id waiting before the chunk's first slice would have
+        // gone had the chunks been laid out as one.
+        let y_first = offset + chunk.first_top.unwrap_or(leading.total());
         for (id, x) in pending.drain(..) {
             flow.fragments.push(Fragment {
                 id,
                 slice,
                 x,
-                y: offset + leading.total(),
+                y: y_first,
             });
         }
         flow.append(chunk.flow, offset, gap);
@@ -1176,7 +1187,7 @@ fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize) -> Item {
     let lines = if alt.trim().is_empty() {
         Vec::new()
     } else {
-        let text = alt.split_whitespace().collect::<Vec<_>>().join(" ");
+        let text = one_line(alt);
         vec![Line {
             glyphs: vec![(0..text.len(), rect)],
             text,
@@ -1893,6 +1904,7 @@ impl Paragraph {
                 space = true;
                 continue;
             }
+            let object_text;
             let piece = if piece == "\u{FFFC}" {
                 match self
                     .objects
@@ -1900,8 +1912,12 @@ impl Paragraph {
                     .find(|object| object.index == range.start)
                     .map(|object| &object.kind)
                 {
-                    Some(InlineKind::Image(_, alt)) if !alt.trim().is_empty() => alt.trim(),
-                    Some(InlineKind::Formula(_, tex)) if !tex.trim().is_empty() => tex.trim(),
+                    Some(InlineKind::Image(_, text) | InlineKind::Formula(_, text))
+                        if !text.trim().is_empty() =>
+                    {
+                        object_text = one_line(text);
+                        &object_text
+                    }
                     Some(_) => continue,
                     None => piece,
                 }
@@ -1922,6 +1938,12 @@ impl Paragraph {
         }
         (!glyphs.is_empty()).then_some(Line { text, glyphs })
     }
+}
+
+/// Text written over several lines as one line of searchable text: its
+/// runs of white space each one space.
+fn one_line(text: &str) -> String {
+    text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
 /// Pushes the parley properties of `style` that differ from `root` (all of

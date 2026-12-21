@@ -78,6 +78,8 @@ struct Frame {
     children: Vec<Node>,
     /// Opened past [`MAX_DEPTH`]: its children join its parent's.
     flat: bool,
+    /// A table's captions, laid out before it.
+    captions: Vec<Node>,
 }
 
 /// How deep elements nest in the tree built, so laying out never recurses
@@ -95,6 +97,7 @@ impl Frame {
             source,
             children: Vec::new(),
             flat: false,
+            captions: Vec::new(),
         }
     }
 }
@@ -469,6 +472,7 @@ impl<'a> Builder<'a> {
             return;
         }
         let mut frame = self.stack.pop().expect("more than the body");
+        let caption = matches!(&frame.kind, Kind::Html { tag, .. } if tag == "caption");
         match frame.kind {
             Kind::Heading { level, text } => {
                 let text = text.split_whitespace().collect::<Vec<_>>().join(" ");
@@ -510,8 +514,10 @@ impl<'a> Builder<'a> {
         }
         if frame.flat {
             self.top().children.extend(frame.children);
+            self.top().children.extend(frame.captions);
             return;
         }
+        let captions = std::mem::take(&mut frame.captions);
         let element = Element {
             display: frame.display,
             style: frame.style,
@@ -520,6 +526,14 @@ impl<'a> Builder<'a> {
             link: frame.link,
             source: frame.source,
         };
+        // A caption goes beside its table, before it, as in the EPUB tree.
+        if caption && matches!(self.top().display, Display::Table { .. }) {
+            self.top().captions.push(Node::Element(element));
+            return;
+        }
+        for node in captions {
+            self.push_node(node);
+        }
         self.push_node(Node::Element(element));
     }
 
@@ -777,6 +791,13 @@ impl<'a> Builder<'a> {
                 (Display::Block, self.sheet.heading(&parent, level))
             }
             "table" => (Display::Table { collapse: true }, self.sheet.table(&parent)),
+            "caption" => {
+                let plain = self.sheet.plain(&parent);
+                (
+                    Display::Block,
+                    self.sheet.aligned(&plain, TextAlign::Center),
+                )
+            }
             "tr" => (Display::TableRow { header: false }, self.sheet.row(&parent)),
             "td" | "th" => {
                 let header = tag.name == "th";
