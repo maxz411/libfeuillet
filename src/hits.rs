@@ -1,35 +1,51 @@
 //! Hit-testing apart from the document, so it never waits on a render.
-use std::collections::BTreeMap;
-use std::sync::Arc;
+use std::collections::{BTreeMap, BTreeSet};
+use std::fmt;
+use std::sync::{Arc, OnceLock};
 
 use hayro_edit::{Annotation, Found, Kind, flags};
-use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
+use hayro_interpret::hayro_syntax::{Pdf, object::ObjectIdentifier};
 use vello::kurbo::{Affine, Point};
 
 /// What a [`Document`](crate::Document) displays at one moment, for
 /// hit-testing: the highlight, underline, strike-out, ink and note
 /// annotations on each page, without those flagged hidden and those without
 /// an appearance the renderer draws. Pages the displayed layer leaves alone
-/// show the opened file's; pages it edits show what the displayed PDF, once
-/// verified, reads back there. Annotations more than one page lists are never
-/// offered. It is immutable and holds its own references to the data it
-/// shares with the document, so it borrows nothing: it is cheap to make after
-/// each [`Document::set_layer`], keeps showing what it was made from after
-/// later layers and after the document is dropped, and can be queried from
-/// any thread while the document renders. After a later
-/// [`Document::set_layer`], even one that clears the layer, its
-/// [`Hit::edit`] indices still point into the edits of the layer it captured.
+/// show the opened file's (parsed lazily on first query per page); pages it
+/// edits show what the displayed PDF, once verified, reads back there.
+/// Annotations more than one page lists are never offered. It is immutable and
+/// holds its own references to the data it shares with the document, so it
+/// borrows nothing: it is cheap to make after each [`Document::set_layer`],
+/// keeps showing what it was made from after later layers and after the
+/// document is dropped, and can be queried from any thread while the document
+/// renders. After a later [`Document::set_layer`], even one that clears the
+/// layer, its [`Hit::edit`] indices still point into the edits of the layer it
+/// captured.
 ///
 /// [`Document::set_layer`]: crate::Document::set_layer
-#[derive(Clone, Debug)]
+#[derive(Clone)]
 pub struct HitTester {
+    /// Opened PDF for lazy per-page annotation parsing, or `None` for non-PDFs.
+    pub(crate) source: Option<Arc<Pdf>>,
     /// Each page's transform from user space to displayed points from its
     /// top left, and how much it scales lengths.
     pub(crate) spaces: Arc<[(Affine, f64)]>,
-    /// Each page's annotations in the opened file, in user space.
-    pub(crate) found: Vec<Arc<[Found]>>,
+    /// Each page's annotations in the opened file, in user space, parsed on
+    /// first use and shared with the document and other hit testers.
+    pub(crate) found: Arc<[OnceLock<Arc<[Found]>>]>,
+    /// Annotations more than one page lists, computed once on first use.
+    pub(crate) shared: Arc<OnceLock<BTreeSet<ObjectIdentifier>>>,
     /// What each page the displayed layer edits shows, in user space.
     pub(crate) edited: Arc<BTreeMap<usize, Arc<[Shown]>>>,
+}
+
+impl fmt::Debug for HitTester {
+    fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
+        f.debug_struct("HitTester")
+            .field("pages", &self.spaces.len())
+            .field("edited", &self.edited)
+            .finish()
+    }
 }
 
 /// An annotation a page displays, in drawing order.
@@ -67,8 +83,7 @@ impl HitTester {
     /// first, with both in displayed page points from its top left. An
     /// invalid page has none.
     pub fn hits(&self, page: usize, point: Point, reach: f64) -> Vec<Hit> {
-        let (Some(&(to_page, scale)), Some(found)) = (self.spaces.get(page), self.found.get(page))
-        else {
+        let Some(&(to_page, scale)) = self.spaces.get(page) else {
             return Vec::new();
         };
         let at = to_page.inverse() * point;
@@ -78,10 +93,22 @@ impl HitTester {
                 .iter()
                 .map(|s| (s.object, s.edit, &s.annotation, s.drawn))
                 .collect(),
-            None => found
-                .iter()
-                .map(|f| (Some(f.object), None, &f.annotation, f.has_appearance))
-                .collect(),
+            None => {
+                let (Some(source), Some(slot)) = (&self.source, self.found.get(page)) else {
+                    return Vec::new();
+                };
+                let found = slot.get_or_init(|| {
+                    let shared = self.shared.get_or_init(|| hayro_edit::shared(source));
+                    hayro_edit::annotations(&source.pages()[page])
+                        .into_iter()
+                        .filter(|f| !shared.contains(&f.object))
+                        .collect()
+                });
+                found
+                    .iter()
+                    .map(|f| (Some(f.object), None, &f.annotation, f.has_appearance))
+                    .collect()
+            }
         };
         shown
             .into_iter()

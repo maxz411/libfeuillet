@@ -1,12 +1,13 @@
 //! Software rendering without a wgpu adapter.
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::build::{Drawing, Page as BuiltPage};
-use crate::cache::{BaseSnapshot, ContextGuard, MAX_SNAPSHOT_PAGES, SnapshotCache, SnapshotKey};
+use crate::cache::{BaseSnapshot, ContextGuard, MAX_SNAPSHOT_PAGES, SnapshotKey};
 use crate::coverage::{Band, Coverage, GlyphCache, ROWS, Rasterizer, SOLID};
-use crate::document::{Content, PdfDocument};
+use crate::document::{Content, PdfRenderer, RendererContent};
 use crate::laid::Laid;
-use crate::{Document, Viewport};
+use crate::{Document, Link, OutlineEntry, Renderer, Viewport};
 use hayro::vello_cpu::{
     Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, TargetInit,
     peniko::{self, ImageAlphaType, ImageQuality, ImageSampler},
@@ -18,7 +19,7 @@ use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Rect as P
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{RectExt, TransformExt};
 use hayro_interpret::{InterpreterSettings, RenderContent};
-use vello::kurbo::{Affine, Rect};
+use vello::kurbo::{Affine, Rect, Size};
 use vello::peniko::Color;
 
 /// A viewer that draws directly to an RGBA pixel buffer on the CPU.
@@ -312,8 +313,12 @@ fn blend(pixel: &mut [u8; 4], color: [u8; 4], alpha: u8) {
 }
 
 fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
+    compose_strided(data, pixels, data.size.0 as usize, top, false);
+}
+
+fn compose_strided(data: &Band, pixels: &mut [[u8; 4]], stride_px: usize, top: i32, bgra: bool) {
     let w = data.size.0 as usize;
-    let h = (pixels.len() / w) as i32;
+    let h = (pixels.len() / stride_px) as i32;
     let alphas = &data.storage.alphas;
     for &[pos, width, offset, rgba] in &data.runs {
         let x = (pos & 65535) as usize;
@@ -321,14 +326,19 @@ fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
         if y + 4 <= 0 || y >= h {
             continue;
         }
-        let color = rgba.to_le_bytes();
+        let raw = rgba.to_le_bytes();
+        let color = if bgra {
+            [raw[2], raw[1], raw[0], raw[3]]
+        } else {
+            raw
+        };
         let width = (width as usize).min(w - x);
         let row_start = (-y).max(0);
         let row_end = 4.min(h - y);
 
         if offset == SOLID {
             for row in row_start..row_end {
-                let start = (y + row) as usize * w + x;
+                let start = (y + row) as usize * stride_px + x;
                 let dst = &mut pixels[start..start + width];
                 if color[3] == 255 {
                     dst.fill(color);
@@ -347,7 +357,7 @@ fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
 
         if color == [0, 0, 0, 255] {
             for row in row_start..row_end {
-                let start = (y + row) as usize * w + x;
+                let start = (y + row) as usize * stride_px + x;
                 let r = row as usize;
                 let dst = &mut pixels[start..start + width];
                 for (pixel, sample) in dst.iter_mut().zip(cols) {
@@ -365,7 +375,7 @@ fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
             }
         } else if color[3] == 255 {
             for row in row_start..row_end {
-                let start = (y + row) as usize * w + x;
+                let start = (y + row) as usize * stride_px + x;
                 let r = row as usize;
                 let dst = &mut pixels[start..start + width];
                 for (pixel, sample) in dst.iter_mut().zip(cols) {
@@ -375,7 +385,7 @@ fn compose(data: &Band, pixels: &mut [[u8; 4]], top: i32) {
         } else {
             let ca = u16::from(color[3]);
             for row in row_start..row_end {
-                let start = (y + row) as usize * w + x;
+                let start = (y + row) as usize * stride_px + x;
                 let r = row as usize;
                 let dst = &mut pixels[start..start + width];
                 for (pixel, sample) in dst.iter_mut().zip(cols) {
@@ -392,6 +402,52 @@ pub struct Snapshot {
     pub width: u16,
     pub height: u16,
     pub pixels: Vec<u8>,
+}
+
+/// Thread-safe cancellation token passed to cancellable render and text APIs.
+#[derive(Clone, Default)]
+pub struct CancelToken(pub(crate) Arc<AtomicBool>);
+
+impl CancelToken {
+    pub fn new() -> Self {
+        Self(Arc::new(AtomicBool::new(false)))
+    }
+
+    pub fn cancel(&self) {
+        self.0.store(true, Ordering::Relaxed);
+    }
+
+    pub fn is_cancelled(&self) -> bool {
+        self.0.load(Ordering::Relaxed)
+    }
+}
+
+/// Pixel channel order for [`RenderTarget`].
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PixelFormat {
+    /// Opaque 8-bit RGBA (`[R, G, B, 255]`).
+    Rgba8,
+    /// Opaque 8-bit BGRA (`[B, G, R, 255]`), matching macOS `32BGRA` IOSurfaces.
+    Bgra8,
+}
+
+/// Caller-owned pixel buffer rendered into without an intermediate full-page
+/// copy.
+pub struct RenderTarget<'a> {
+    pub pixels: &'a mut [u8],
+    /// Distance in bytes between consecutive rows. Must be a multiple of 4 and
+    /// at least `width * 4`.
+    pub stride: usize,
+    pub format: PixelFormat,
+}
+
+/// Why a cancellable snapshot, direct render, or text extraction did not finish.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
+pub enum SnapshotError {
+    #[error("invalid page, region, or target buffer")]
+    Invalid,
+    #[error("render cancelled")]
+    Cancelled,
 }
 
 pub(crate) const ANNOT_HIDDEN: u32 = 1 << 1;
@@ -480,9 +536,97 @@ fn annotation_dirty_bounds(
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1, needs_backdrop))
 }
 
-/// Composites a simple page's coverage over white paper for a snapshot.
-fn compose_simple(
-    snapshots: &SnapshotCache,
+#[inline]
+fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
+    cancel.is_some_and(CancelToken::is_cancelled)
+}
+
+fn swap_rb_row(row: &mut [[u8; 4]]) {
+    for px in row {
+        px.swap(0, 2);
+    }
+}
+
+fn swap_rb_strided(buf: &mut [u8], width: usize, height: usize, stride: usize) {
+    let stride_px = stride / 4;
+    let dst: &mut [[u8; 4]] = bytemuck::cast_slice_mut(buf);
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        if height > ROWS
+            && let Some(pool) = crate::coverage::POOL.as_ref()
+        {
+            pool.install(|| {
+                dst.par_chunks_mut(stride_px * ROWS).for_each(|chunk| {
+                    for row in chunk.chunks_mut(stride_px) {
+                        swap_rb_row(&mut row[..width]);
+                    }
+                });
+            });
+            return;
+        }
+    }
+    for row in dst.chunks_mut(stride_px).take(height) {
+        swap_rb_row(&mut row[..width]);
+    }
+}
+
+fn blit_rgba_to_strided(
+    src: &[u8],
+    width: usize,
+    height: usize,
+    dst: &mut [u8],
+    stride: usize,
+    format: PixelFormat,
+) {
+    let row_bytes = width * 4;
+    match format {
+        PixelFormat::Rgba8 => {
+            if stride == row_bytes {
+                dst[..src.len()].copy_from_slice(src);
+            } else {
+                for row in 0..height {
+                    let s = row * row_bytes;
+                    let d = row * stride;
+                    dst[d..d + row_bytes].copy_from_slice(&src[s..s + row_bytes]);
+                }
+            }
+        }
+        PixelFormat::Bgra8 => {
+            let copy_row = |src_row: &[u8], dst_row: &mut [u8]| {
+                let s: &[[u8; 4]] = bytemuck::cast_slice(src_row);
+                let d: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst_row);
+                for (dp, &sp) in d.iter_mut().zip(s) {
+                    *dp = [sp[2], sp[1], sp[0], sp[3]];
+                }
+            };
+            #[cfg(not(target_arch = "wasm32"))]
+            {
+                use rayon::prelude::*;
+                if height > ROWS
+                    && let Some(pool) = crate::coverage::POOL.as_ref()
+                {
+                    pool.install(|| {
+                        dst.par_chunks_mut(stride)
+                            .zip(src.par_chunks(row_bytes))
+                            .for_each(|(dst_row, src_row)| {
+                                copy_row(src_row, &mut dst_row[..row_bytes]);
+                            });
+                    });
+                    return;
+                }
+            }
+            for row in 0..height {
+                let s = row * row_bytes;
+                let d = row * stride;
+                copy_row(&src[s..s + row_bytes], &mut dst[d..d + row_bytes]);
+            }
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn compose_simple_into(
     (built_page, rasterizer, glyphs, coverage): (
         &mut BuiltPage,
         &mut Rasterizer,
@@ -492,14 +636,23 @@ fn compose_simple(
     (width, height): (u16, u16),
     paper: Rect,
     scale: f64,
-) -> Vec<u8> {
+    dst: &mut [u8],
+    stride: usize,
+    format: PixelFormat,
+    cancel: Option<&CancelToken>,
+) -> Result<(), SnapshotError> {
+    let cancel_ref = cancel.map(|c| c.0.as_ref());
     coverage.reset_snapshot(u32::from(width), u32::from(height));
-    rasterizer.page_with_hinting(coverage, built_page, glyphs, paper, scale, false);
-    let w = usize::from(width);
-    let h = usize::from(height);
-    let mut out = snapshots.take_buffer(w * h * 4);
+    if !rasterizer.page_with_hinting_cancellable(
+        coverage, built_page, glyphs, paper, scale, false, cancel_ref,
+    ) {
+        return Err(SnapshotError::Cancelled);
+    }
+    let stride_px = stride / 4;
+    let bgra = format == PixelFormat::Bgra8;
     let bands = &coverage.bands;
-    let stride = w * ROWS;
+    let chunk_elems = stride_px * ROWS;
+    let dst_pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst);
     #[cfg(not(target_arch = "wasm32"))]
     {
         use rayon::prelude::*;
@@ -507,35 +660,41 @@ fn compose_simple(
             && let Some(pool) = crate::coverage::POOL.as_ref()
         {
             pool.install(|| {
-                bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
-                    .par_chunks_mut(stride)
+                dst_pixels
+                    .par_chunks_mut(chunk_elems)
                     .enumerate()
                     .for_each(|(i, chunk)| {
+                        if is_cancelled(cancel) {
+                            return;
+                        }
                         bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
-                        compose(&bands[i], chunk, (i * ROWS) as i32);
+                        compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
                     });
             });
         } else {
-            out.fill(255);
-            for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
-                .chunks_mut(stride)
-                .enumerate()
-            {
-                compose(&bands[i], chunk, (i * ROWS) as i32);
+            for (i, chunk) in dst_pixels.chunks_mut(chunk_elems).enumerate() {
+                if is_cancelled(cancel) {
+                    return Err(SnapshotError::Cancelled);
+                }
+                bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+                compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
             }
         }
     }
     #[cfg(target_arch = "wasm32")]
     {
-        out.fill(255);
-        for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
-            .chunks_mut(stride)
-            .enumerate()
-        {
-            compose(&bands[i], chunk, (i * ROWS) as i32);
+        for (i, chunk) in dst_pixels.chunks_mut(chunk_elems).enumerate() {
+            if is_cancelled(cancel) {
+                return Err(SnapshotError::Cancelled);
+            }
+            bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+            compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
         }
     }
-    out
+    if is_cancelled(cancel) {
+        return Err(SnapshotError::Cancelled);
+    }
+    Ok(())
 }
 
 fn clone_pixels(src: &[u8]) -> Vec<u8> {
@@ -562,23 +721,182 @@ fn snapshot_size(bounds: Rect, region: Rect, edge: u16) -> Option<(u16, u16, f64
     Some((width, height, scale))
 }
 
+fn validate_target(width: u16, height: u16, target: &RenderTarget<'_>) -> Option<usize> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let min_stride = w.checked_mul(4)?;
+    if target.stride < min_stride || !target.stride.is_multiple_of(4) {
+        return None;
+    }
+    let required = target.stride.checked_mul(h)?;
+    if target.pixels.len() < required {
+        return None;
+    }
+    Some(required)
+}
+
 impl Document {
+    /// Exact `(width, height)` in pixels that [`Self::snapshot`] or
+    /// [`Self::render_into`] will produce for `region` and `edge`.
+    pub fn snapshot_dimensions(&self, index: usize, region: Rect, edge: u16) -> Option<(u16, u16)> {
+        self.renderer().snapshot_dimensions(index, region, edge)
+    }
+
     /// Render a region in displayed page points, without rasterizing the rest of
     /// the page. The longest edge is `edge` pixels. Invalid regions return None.
     pub fn snapshot(&self, index: usize, region: Rect, edge: u16) -> Option<Snapshot> {
+        self.renderer().snapshot(index, region, edge)
+    }
+
+    /// Render a region in displayed page points into an owned RGBA8 buffer,
+    /// aborting promptly if `cancel` is set.
+    pub fn snapshot_cancellable(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Snapshot, SnapshotError> {
+        self.renderer()
+            .snapshot_cancellable(index, region, edge, cancel)
+    }
+
+    /// Render a region directly into a caller-owned buffer.
+    pub fn render_into(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        target: &mut RenderTarget<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(u16, u16), SnapshotError> {
+        self.renderer()
+            .render_into(index, region, edge, target, cancel)
+    }
+}
+
+impl Renderer {
+    pub fn page_count(&self) -> usize {
         match &self.content {
-            Content::Pdf(pdf) => pdf.snapshot(index, region, edge),
-            Content::Laid(laid) => laid_snapshot(laid, index, region, edge),
+            RendererContent::Pdf(pdf) => pdf.pdf.pages().len(),
+            RendererContent::Laid(laid) => laid.source.page_count(),
+        }
+    }
+
+    /// Displayed size of a page in points (after rotation for a PDF).
+    pub fn page_size(&self, page: usize) -> Size {
+        match &self.content {
+            RendererContent::Pdf(pdf) => {
+                let (width, height) = pdf.pdf.pages()[page].render_dimensions();
+                Size::new(f64::from(width), f64::from(height))
+            }
+            RendererContent::Laid(laid) => laid.source.page_size(page),
+        }
+    }
+
+    /// The table of contents, top level first.
+    pub fn outline(&self) -> Vec<OutlineEntry> {
+        match &self.content {
+            RendererContent::Pdf(pdf) => {
+                let pages = pdf
+                    .page_objects
+                    .get_or_init(|| crate::navigation::page_objects(&pdf.source));
+                crate::navigation::Navigator::new(&pdf.source, pages).outline()
+            }
+            RendererContent::Laid(laid) => laid.source.outline(),
+        }
+    }
+
+    /// A page's links, later ones on top where they overlap. An invalid page
+    /// has none.
+    pub fn links(&self, page: usize) -> Vec<Link> {
+        if page >= self.page_count() {
+            return Vec::new();
+        }
+        match &self.content {
+            RendererContent::Pdf(pdf) => {
+                let pages = pdf
+                    .page_objects
+                    .get_or_init(|| crate::navigation::page_objects(&pdf.source));
+                crate::navigation::Navigator::new(&pdf.source, pages).links(page)
+            }
+            RendererContent::Laid(laid) => laid.source.links(page),
+        }
+    }
+
+    /// Exact `(width, height)` in pixels that [`Self::snapshot`] or
+    /// [`Self::render_into`] will produce for `region` and `edge`.
+    pub fn snapshot_dimensions(&self, index: usize, region: Rect, edge: u16) -> Option<(u16, u16)> {
+        if index >= self.page_count() {
+            return None;
+        }
+        let bounds = self.page_size(index).to_rect();
+        let (width, height, _) = snapshot_size(bounds, region, edge)?;
+        Some((width, height))
+    }
+
+    /// Render a region in displayed page points into an owned RGBA8 buffer.
+    pub fn snapshot(&self, index: usize, region: Rect, edge: u16) -> Option<Snapshot> {
+        self.snapshot_cancellable(index, region, edge, None).ok()
+    }
+
+    /// Render a region in displayed page points into an owned RGBA8 buffer,
+    /// aborting promptly if `cancel` is set.
+    pub fn snapshot_cancellable(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Snapshot, SnapshotError> {
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        match &self.content {
+            RendererContent::Pdf(pdf) => pdf.snapshot_cancellable(index, region, edge, cancel),
+            RendererContent::Laid(laid) => laid_snapshot(laid, index, region, edge, cancel),
+        }
+    }
+
+    /// Render a region directly into a caller-owned pixel buffer (e.g. a locked
+    /// IOSurface) without allocating an intermediate full-page image on
+    /// unannotated pages.
+    ///
+    /// On [`SnapshotError::Cancelled`], pixel contents in `target` are
+    /// unspecified and internal caches remain consistent.
+    pub fn render_into(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        target: &mut RenderTarget<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(u16, u16), SnapshotError> {
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        match &self.content {
+            RendererContent::Pdf(pdf) => pdf.render_into(index, region, edge, target, cancel),
+            RendererContent::Laid(laid) => {
+                laid_render_into(laid, index, region, edge, target, cancel)
+            }
         }
     }
 }
 
-fn laid_snapshot(laid: &Laid, index: usize, region: Rect, edge: u16) -> Option<Snapshot> {
+fn laid_snapshot(
+    laid: &Laid,
+    index: usize,
+    region: Rect,
+    edge: u16,
+    cancel: Option<&CancelToken>,
+) -> Result<Snapshot, SnapshotError> {
     if index >= laid.source.page_count() {
-        return None;
+        return Err(SnapshotError::Invalid);
     }
     let bounds = laid.source.page_size(index).to_rect();
-    let (width, height, scale) = snapshot_size(bounds, region, edge)?;
+    let (width, height, scale) =
+        snapshot_size(bounds, region, edge).ok_or(SnapshotError::Invalid)?;
     let key = SnapshotKey {
         page: index,
         region: [
@@ -592,52 +910,20 @@ fn laid_snapshot(laid: &Laid, index: usize, region: Rect, edge: u16) -> Option<S
     let base = if let Some(cached) = laid.snapshots.get(key) {
         cached
     } else {
-        let mut state = laid.snapshot_state.lock().ok()?;
-        let state = &mut *state;
-        if !state.pages.contains_key(&index) && state.pages.len() >= MAX_SNAPSHOT_PAGES {
-            state.pages.clear();
-            state.glyphs.clear();
-            state.coverage = Coverage::default();
-        }
-        let drawing = state.pages.entry(index).or_insert_with(|| laid.read(index));
-        let pixels = match drawing {
-            Drawing::Simple(pair) => {
-                let (page, rasterizer) = &mut **pair;
-                let paper = Rect::from_origin_size(
-                    (-region.x0 * scale, -region.y0 * scale),
-                    bounds.size() * scale,
-                );
-                compose_simple(
-                    &laid.snapshots,
-                    (page, rasterizer, &mut state.glyphs, &mut state.coverage),
-                    (width, height),
-                    paper,
-                    scale,
-                )
-            }
-            Drawing::Full => {
-                let mut guard = ContextGuard::checkout(width, height);
-                let (ctx, resources) = guard.parts();
-                let to_device =
-                    Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
-                let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
-                laid.new_frame();
-                laid.paint(index, ctx, to_device, visible);
-                ctx.flush();
-                let mut out = laid
-                    .snapshots
-                    .take_buffer(usize::from(width) * usize::from(height) * 4);
-                ctx.render_with(
-                    PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut out))?,
-                    resources,
-                    RasterizerSettings {
-                        target_init: TargetInit::Clear(Color::WHITE),
-                        ..Default::default()
-                    },
-                );
-                out
-            }
-        };
+        let mut pixels = laid
+            .snapshots
+            .take_buffer(usize::from(width) * usize::from(height) * 4);
+        laid_render_direct(
+            laid,
+            index,
+            region,
+            bounds,
+            (width, height, scale),
+            &mut pixels,
+            usize::from(width) * 4,
+            PixelFormat::Rgba8,
+            cancel,
+        )?;
         let base = Arc::new(BaseSnapshot {
             width,
             height,
@@ -646,28 +932,203 @@ fn laid_snapshot(laid: &Laid, index: usize, region: Rect, edge: u16) -> Option<S
         laid.snapshots.insert(key, Arc::clone(&base));
         base
     };
-    Some(Snapshot {
+    Ok(Snapshot {
         width: base.width,
         height: base.height,
         pixels: clone_pixels(&base.pixels),
     })
 }
 
-impl PdfDocument {
-    /// See [`Document::snapshot`].
-    pub(crate) fn snapshot(
+fn laid_render_into(
+    laid: &Laid,
+    index: usize,
+    region: Rect,
+    edge: u16,
+    target: &mut RenderTarget<'_>,
+    cancel: Option<&CancelToken>,
+) -> Result<(u16, u16), SnapshotError> {
+    if index >= laid.source.page_count() {
+        return Err(SnapshotError::Invalid);
+    }
+    let bounds = laid.source.page_size(index).to_rect();
+    let (width, height, scale) =
+        snapshot_size(bounds, region, edge).ok_or(SnapshotError::Invalid)?;
+    let required = validate_target(width, height, target).ok_or(SnapshotError::Invalid)?;
+    let dst = &mut target.pixels[..required];
+    let key = SnapshotKey {
+        page: index,
+        region: [
+            region.x0.to_bits(),
+            region.y0.to_bits(),
+            region.x1.to_bits(),
+            region.y1.to_bits(),
+        ],
+        edge,
+    };
+    if let Some(cached) = laid.snapshots.get(key) {
+        blit_rgba_to_strided(
+            &cached.pixels,
+            usize::from(width),
+            usize::from(height),
+            dst,
+            target.stride,
+            target.format,
+        );
+        return Ok((width, height));
+    }
+    laid_render_direct(
+        laid,
+        index,
+        region,
+        bounds,
+        (width, height, scale),
+        dst,
+        target.stride,
+        target.format,
+        cancel,
+    )?;
+    Ok((width, height))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn laid_render_direct(
+    laid: &Laid,
+    index: usize,
+    region: Rect,
+    bounds: Rect,
+    (width, height, scale): (u16, u16, f64),
+    dst: &mut [u8],
+    stride: usize,
+    format: PixelFormat,
+    cancel: Option<&CancelToken>,
+) -> Result<(), SnapshotError> {
+    if is_cancelled(cancel) {
+        return Err(SnapshotError::Cancelled);
+    }
+    let mut state_guard = laid
+        .snapshot_state
+        .lock()
+        .map_err(|_| SnapshotError::Invalid)?;
+    let state = &mut *state_guard;
+    if !state.pages.contains_key(&index) && state.pages.len() >= MAX_SNAPSHOT_PAGES {
+        state.pages.clear();
+        state.glyphs.clear();
+        state.coverage = Coverage::default();
+    }
+    let drawing = state.pages.entry(index).or_insert_with(|| laid.read(index));
+    match drawing {
+        Drawing::Simple(pair) => {
+            let (page, rasterizer) = &mut **pair;
+            let paper = Rect::from_origin_size(
+                (-region.x0 * scale, -region.y0 * scale),
+                bounds.size() * scale,
+            );
+            compose_simple_into(
+                (page, rasterizer, &mut state.glyphs, &mut state.coverage),
+                (width, height),
+                paper,
+                scale,
+                dst,
+                stride,
+                format,
+                cancel,
+            )
+        }
+        Drawing::Full => {
+            drop(state_guard);
+            let mut guard = ContextGuard::checkout(width, height);
+            let (ctx, resources) = guard.parts();
+            let to_device = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
+            let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
+            laid.new_frame();
+            laid.paint(index, ctx, to_device, visible);
+            if is_cancelled(cancel) {
+                return Err(SnapshotError::Cancelled);
+            }
+            ctx.flush();
+            if is_cancelled(cancel) {
+                return Err(SnapshotError::Cancelled);
+            }
+            render_vello_into(ctx, resources, width, height, dst, stride, format, cancel)
+        }
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn render_vello_into(
+    ctx: &mut hayro::vello_cpu::RenderContext,
+    resources: &mut hayro::vello_cpu::Resources,
+    width: u16,
+    height: u16,
+    dst: &mut [u8],
+    stride: usize,
+    format: PixelFormat,
+    cancel: Option<&CancelToken>,
+) -> Result<(), SnapshotError> {
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let stride_px = stride / 4;
+    let bgra = format == PixelFormat::Bgra8;
+    if let Ok(stride_u16) = u16::try_from(stride_px) {
+        let pixmap = PixmapMut::new(stride_u16, height, bytemuck::cast_slice_mut(dst))
+            .ok_or(SnapshotError::Invalid)?;
+        ctx.render_with(
+            pixmap,
+            resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(Color::WHITE),
+                ..Default::default()
+            },
+        );
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        if bgra {
+            swap_rb_strided(dst, w, h, stride);
+        }
+    } else {
+        let mut tmp = vec![0u8; w * h * 4];
+        let pixmap = PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut tmp))
+            .ok_or(SnapshotError::Invalid)?;
+        ctx.render_with(
+            pixmap,
+            resources,
+            RasterizerSettings {
+                target_init: TargetInit::Clear(Color::WHITE),
+                ..Default::default()
+            },
+        );
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        blit_rgba_to_strided(&tmp, w, h, dst, stride, format);
+    }
+    Ok(())
+}
+
+struct PdfSnapshotGeometry {
+    width: u16,
+    height: u16,
+    scale: f64,
+    bounds: Rect,
+    transform: Affine,
+    key: SnapshotKey,
+}
+
+impl PdfRenderer {
+    fn snapshot_geometry(
         &self,
         index: usize,
-        region: vello::kurbo::Rect,
+        region: Rect,
         edge: u16,
-    ) -> Option<Snapshot> {
+    ) -> Option<PdfSnapshotGeometry> {
         let page = self.pdf.pages().get(index)?;
-        let bounds = self.page_size(index).to_rect();
+        let (pw, ph) = page.render_dimensions();
+        let bounds = Size::new(f64::from(pw), f64::from(ph)).to_rect();
         let (width, height, scale) = snapshot_size(bounds, region, edge)?;
         let transform = Affine::scale(scale)
             * Affine::translate(-region.origin().to_vec2())
             * page.initial_transform(true).to_kurbo();
-
         let key = SnapshotKey {
             page: index,
             region: [
@@ -678,81 +1139,31 @@ impl PdfDocument {
             ],
             edge,
         };
+        Some(PdfSnapshotGeometry {
+            width,
+            height,
+            scale,
+            bounds,
+            transform,
+            key,
+        })
+    }
 
-        let annot_render_settings = hayro::RenderSettings {
-            hinting: false,
-            glyph_caching: false,
-            ..Default::default()
-        };
-
-        let base = if let Some(cached) = self.snapshots.get(key) {
-            cached
-        } else {
-            let mut source_cache = self.source_caches.checkout();
-            let pixels = match source_cache.snapshot_drawing(index) {
-                Some((built_page, rasterizer, glyphs, coverage)) => {
-                    let paper = Rect::from_origin_size(
-                        (-region.x0 * scale, -region.y0 * scale),
-                        bounds.size() * scale,
-                    );
-                    compose_simple(
-                        &self.snapshots,
-                        (built_page, rasterizer, glyphs, coverage),
-                        (width, height),
-                        paper,
-                        scale,
-                    )
-                }
-                None => {
-                    let mut guard = ContextGuard::checkout(width, height);
-                    let (ctx, resources) = guard.parts();
-                    let page_settings = InterpreterSettings {
-                        render_content: RenderContent::PAGE,
-                        ..Default::default()
-                    };
-                    let page_render_settings = hayro::RenderSettings {
-                        hinting: false,
-                        glyph_caching: true,
-                        ..Default::default()
-                    };
-                    source_cache.with_render(index, |src_page, cache| {
-                        hayro::render_into(
-                            src_page,
-                            cache,
-                            &page_settings,
-                            &page_render_settings,
-                            ctx,
-                            transform,
-                        );
-                    });
-                    ctx.flush();
-                    let mut out = self
-                        .snapshots
-                        .take_buffer(usize::from(width) * usize::from(height) * 4);
-                    ctx.render_with(
-                        PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut out))?,
-                        resources,
-                        RasterizerSettings {
-                            target_init: TargetInit::Clear(Color::WHITE),
-                            ..Default::default()
-                        },
-                    );
-                    out
-                }
-            };
-            let base = Arc::new(BaseSnapshot {
-                width,
-                height,
-                pixels,
-            });
-            self.snapshots.insert(key, Arc::clone(&base));
-            base
-        };
-
-        let Some((x0, y0, x1, y1, needs_backdrop)) =
-            annotation_dirty_bounds(page, transform, width, height)
+    fn snapshot_cancellable(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Snapshot, SnapshotError> {
+        let geom = self
+            .snapshot_geometry(index, region, edge)
+            .ok_or(SnapshotError::Invalid)?;
+        let page = &self.pdf.pages()[index];
+        let base = self.render_or_get_base(index, region, &geom, cancel)?;
+        let Some(annot) = annotation_dirty_bounds(page, geom.transform, geom.width, geom.height)
         else {
-            return Some(Snapshot {
+            return Ok(Snapshot {
                 width: base.width,
                 height: base.height,
                 pixels: clone_pixels(&base.pixels),
@@ -760,6 +1171,235 @@ impl PdfDocument {
         };
 
         let mut pixels = clone_pixels(&base.pixels);
+        let (x0, y0, x1, y1, needs_backdrop) = annot;
+        let sub_pixels = self.render_annotations_subrect(
+            page,
+            &pixels,
+            geom.width,
+            geom.transform,
+            (x0, y0, x1, y1, needs_backdrop),
+            cancel,
+        )?;
+        let row_bytes = usize::from(geom.width) * 4;
+        let bw = usize::from(x1 - x0);
+        let bh = usize::from(y1 - y0);
+        let sub_row_bytes = bw * 4;
+        for row in 0..bh {
+            let dst_off = (usize::from(y0) + row) * row_bytes + usize::from(x0) * 4;
+            let src_off = row * sub_row_bytes;
+            pixels[dst_off..dst_off + sub_row_bytes]
+                .copy_from_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
+        }
+
+        Ok(Snapshot {
+            width: geom.width,
+            height: geom.height,
+            pixels,
+        })
+    }
+
+    fn render_into(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        target: &mut RenderTarget<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(u16, u16), SnapshotError> {
+        let geom = self
+            .snapshot_geometry(index, region, edge)
+            .ok_or(SnapshotError::Invalid)?;
+        let required =
+            validate_target(geom.width, geom.height, target).ok_or(SnapshotError::Invalid)?;
+        let w = usize::from(geom.width);
+        let h = usize::from(geom.height);
+        let dst = &mut target.pixels[..required];
+
+        let page = &self.pdf.pages()[index];
+        let annot = annotation_dirty_bounds(page, geom.transform, geom.width, geom.height);
+
+        if annot.is_none() {
+            // Unannotated page: render straight into the caller's target without
+            // an intermediate full-page allocation.
+            if let Some(cached) = self.snapshots.get(geom.key) {
+                blit_rgba_to_strided(&cached.pixels, w, h, dst, target.stride, target.format);
+                return Ok((geom.width, geom.height));
+            }
+            self.render_base_directly(
+                index,
+                region,
+                &geom,
+                dst,
+                target.stride,
+                target.format,
+                cancel,
+            )?;
+            return Ok((geom.width, geom.height));
+        }
+
+        // Annotated page: cache the invariant PAGE base so annotation edits
+        // reuse it across `set_layer`, then composite only the dirty bbox.
+        let base = self.render_or_get_base(index, region, &geom, cancel)?;
+        let (x0, y0, x1, y1, needs_backdrop) = annot.unwrap();
+        let sub_pixels = self.render_annotations_subrect(
+            page,
+            &base.pixels,
+            geom.width,
+            geom.transform,
+            (x0, y0, x1, y1, needs_backdrop),
+            cancel,
+        )?;
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+
+        blit_rgba_to_strided(&base.pixels, w, h, dst, target.stride, target.format);
+
+        let bw = usize::from(x1 - x0);
+        let bh = usize::from(y1 - y0);
+        let sub_row_bytes = bw * 4;
+        for row in 0..bh {
+            let src_off = row * sub_row_bytes;
+            let dst_off = (usize::from(y0) + row) * target.stride + usize::from(x0) * 4;
+            match target.format {
+                PixelFormat::Rgba8 => {
+                    dst[dst_off..dst_off + sub_row_bytes]
+                        .copy_from_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
+                }
+                PixelFormat::Bgra8 => {
+                    let s: &[[u8; 4]] =
+                        bytemuck::cast_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
+                    let d: &mut [[u8; 4]] =
+                        bytemuck::cast_slice_mut(&mut dst[dst_off..dst_off + sub_row_bytes]);
+                    for (dp, &sp) in d.iter_mut().zip(s) {
+                        *dp = [sp[2], sp[1], sp[0], sp[3]];
+                    }
+                }
+            }
+        }
+
+        Ok((geom.width, geom.height))
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_base_directly(
+        &self,
+        index: usize,
+        region: Rect,
+        geom: &PdfSnapshotGeometry,
+        dst: &mut [u8],
+        stride: usize,
+        format: PixelFormat,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(), SnapshotError> {
+        let cancel_arc = cancel.map(|c| &c.0);
+        let mut source_cache = self.source_caches.checkout();
+        let simple = source_cache
+            .snapshot_drawing_cancellable(index, cancel_arc)
+            .map_err(|()| SnapshotError::Cancelled)?;
+
+        if let Some((built_page, rasterizer, glyphs, coverage)) = simple {
+            let paper = Rect::from_origin_size(
+                (-region.x0 * geom.scale, -region.y0 * geom.scale),
+                geom.bounds.size() * geom.scale,
+            );
+            return compose_simple_into(
+                (built_page, rasterizer, glyphs, coverage),
+                (geom.width, geom.height),
+                paper,
+                geom.scale,
+                dst,
+                stride,
+                format,
+                cancel,
+            );
+        }
+
+        let mut guard = ContextGuard::checkout(geom.width, geom.height);
+        let (ctx, resources) = guard.parts();
+        let page_settings = InterpreterSettings {
+            render_content: RenderContent::PAGE,
+            cancel: cancel_arc.cloned(),
+            ..Default::default()
+        };
+        let page_render_settings = hayro::RenderSettings {
+            hinting: false,
+            glyph_caching: true,
+            ..Default::default()
+        };
+        source_cache.with_render(index, |src_page, cache| {
+            hayro::render_into(
+                src_page,
+                cache,
+                &page_settings,
+                &page_render_settings,
+                ctx,
+                geom.transform,
+            );
+        });
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        ctx.flush();
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        render_vello_into(
+            ctx,
+            resources,
+            geom.width,
+            geom.height,
+            dst,
+            stride,
+            format,
+            cancel,
+        )
+    }
+
+    fn render_or_get_base(
+        &self,
+        index: usize,
+        region: Rect,
+        geom: &PdfSnapshotGeometry,
+        cancel: Option<&CancelToken>,
+    ) -> Result<Arc<BaseSnapshot>, SnapshotError> {
+        if let Some(cached) = self.snapshots.get(geom.key) {
+            return Ok(cached);
+        }
+        let w = usize::from(geom.width);
+        let h = usize::from(geom.height);
+        let mut pixels = self.snapshots.take_buffer(w * h * 4);
+        self.render_base_directly(
+            index,
+            region,
+            geom,
+            &mut pixels,
+            w * 4,
+            PixelFormat::Rgba8,
+            cancel,
+        )?;
+        let base = Arc::new(BaseSnapshot {
+            width: geom.width,
+            height: geom.height,
+            pixels,
+        });
+        self.snapshots.insert(geom.key, Arc::clone(&base));
+        Ok(base)
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    fn render_annotations_subrect(
+        &self,
+        page: &Page<'_>,
+        base_rgba: &[u8],
+        width: u16,
+        transform: Affine,
+        (x0, y0, x1, y1, needs_backdrop): (u16, u16, u16, u16, bool),
+        cancel: Option<&CancelToken>,
+    ) -> Result<Vec<u8>, SnapshotError> {
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
         let bw = x1 - x0;
         let bh = y1 - y0;
         let row_bytes = usize::from(width) * 4;
@@ -769,7 +1409,7 @@ impl PdfDocument {
             let src_off = (usize::from(y0) + row) * row_bytes + usize::from(x0) * 4;
             let dst_off = row * sub_row_bytes;
             sub_pixels[dst_off..dst_off + sub_row_bytes]
-                .copy_from_slice(&pixels[src_off..src_off + sub_row_bytes]);
+                .copy_from_slice(&base_rgba[src_off..src_off + sub_row_bytes]);
         }
 
         let sub_transform = Affine::translate((-f64::from(x0), -f64::from(y0))) * transform;
@@ -802,6 +1442,12 @@ impl PdfDocument {
 
         let annot_settings = InterpreterSettings {
             render_content: RenderContent::ANNOTATIONS,
+            cancel: cancel.map(|c| Arc::clone(&c.0)),
+            ..Default::default()
+        };
+        let annot_render_settings = hayro::RenderSettings {
+            hinting: false,
+            glyph_caching: false,
             ..Default::default()
         };
         hayro::render_into(
@@ -812,7 +1458,13 @@ impl PdfDocument {
             ctx,
             sub_transform,
         );
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
         ctx.flush();
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
 
         let target_init = if needs_backdrop {
             TargetInit::Clear(Color::WHITE)
@@ -820,26 +1472,18 @@ impl PdfDocument {
             TargetInit::SrcOver
         };
         ctx.render_with(
-            PixmapMut::new(bw, bh, bytemuck::cast_slice_mut(&mut sub_pixels))?,
+            PixmapMut::new(bw, bh, bytemuck::cast_slice_mut(&mut sub_pixels))
+                .ok_or(SnapshotError::Invalid)?,
             resources,
             RasterizerSettings {
                 target_init,
                 ..Default::default()
             },
         );
-
-        for row in 0..usize::from(bh) {
-            let dst_off = (usize::from(y0) + row) * row_bytes + usize::from(x0) * 4;
-            let src_off = row * sub_row_bytes;
-            pixels[dst_off..dst_off + sub_row_bytes]
-                .copy_from_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
         }
-
-        Some(Snapshot {
-            width,
-            height,
-            pixels,
-        })
+        Ok(sub_pixels)
     }
 }
 

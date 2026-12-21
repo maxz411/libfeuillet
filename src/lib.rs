@@ -41,8 +41,8 @@ mod web;
 #[cfg(target_arch = "wasm32")]
 mod web_cpu;
 
-pub use cpu::{Cpu, CpuViewer, Snapshot};
-pub use document::{Document, EditError};
+pub use cpu::{CancelToken, Cpu, CpuViewer, PixelFormat, RenderTarget, Snapshot, SnapshotError};
+pub use document::{Document, EditError, Renderer};
 pub use feuillet_page as page;
 pub use feuillet_page::{
     Action, Destination, Format, LayoutOptions, Link, Location, Margins, OpenError, OutlineEntry,

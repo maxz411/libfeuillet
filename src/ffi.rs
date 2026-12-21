@@ -1,14 +1,14 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
-use crate::arena::AppendArena;
 use crate::formats::FileKind;
 use crate::{
-    Action, Annotation, DecryptionError, Destination, Document, Edit, EditError, Format, HitTester,
-    Kind, LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier, OpenError, OpenOptions,
-    OutlineEntry, Resources, Snapshot, TextLine,
+    Action, Annotation, CancelToken, DecryptionError, Destination, Document, Edit, EditError,
+    Format, HitTester, Kind, LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier,
+    OpenError, OpenOptions, OutlineEntry, PixelFormat, RenderTarget, Renderer, Resources, Snapshot,
+    SnapshotError, TextLine,
     kurbo::{Point, Rect, Size},
 };
 use std::{
-    ffi::c_int,
+    ffi::{c_int, c_void},
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
 };
@@ -52,13 +52,78 @@ unsafe extern "C" fn feuillet_open_with_password(
         };
         // SAFETY: as above, for the PDF data.
         let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-        // Room for the layer's update up front, so the document keeps this copy.
-        let Some(capacity) = length.checked_add(AppendArena::TAIL_CAPACITY) else {
+        match Document::new_with_password(data.to_vec(), password) {
+            Ok(doc) => FeuilletOpenResult {
+                document: Box::into_raw(Box::new(doc)),
+                password_required: false,
+            },
+            Err(err) => FeuilletOpenResult {
+                document: null_mut(),
+                password_required: err
+                    == LoadPdfError::Decryption(DecryptionError::PasswordProtected),
+            },
+        }
+    })
+    .unwrap_or_default()
+}
+
+type ReleaseFn = extern "C" fn(*mut c_void);
+
+struct BorrowedRelease {
+    release: Option<ReleaseFn>,
+    context: *mut c_void,
+}
+
+// SAFETY: the C caller contract guarantees `release(context)` may run on any
+// thread after the document and all derived handles have been released.
+unsafe impl Send for BorrowedRelease {}
+unsafe impl Sync for BorrowedRelease {}
+
+impl BorrowedRelease {
+    fn run(self) {
+        if let Some(f) = self.release {
+            f(self.context);
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_open_borrowed(
+    bytes: *const u8,
+    length: usize,
+    password: *const u8,
+    password_length: usize,
+    release: Option<ReleaseFn>,
+    release_context: *mut c_void,
+) -> FeuilletOpenResult {
+    catch_unwind(|| {
+        if (length > 0 && bytes.is_null()) || length > isize::MAX as usize {
             return FeuilletOpenResult::default();
+        }
+        let password = if password_length == 0 {
+            ""
+        } else {
+            if password.is_null() || password_length > isize::MAX as usize {
+                return FeuilletOpenResult::default();
+            }
+            // SAFETY: caller supplies readable UTF-8 password bytes for this call.
+            let raw = unsafe { std::slice::from_raw_parts(password, password_length) };
+            let Ok(password) = std::str::from_utf8(raw) else {
+                return FeuilletOpenResult::default();
+            };
+            password
         };
-        let mut copy = Vec::with_capacity(capacity);
-        copy.extend_from_slice(data);
-        match Document::new_with_password(copy, password) {
+        let cleanup = BorrowedRelease {
+            release,
+            context: release_context,
+        };
+        // SAFETY: caller guarantees `[bytes, bytes + length)` stays valid and
+        // immutable until `release(release_context)` runs (on success) or until
+        // this call returns (on failure).
+        let opened = unsafe {
+            Document::new_borrowed_with_password(bytes, length, password, move || cleanup.run())
+        };
+        match opened {
             Ok(doc) => FeuilletOpenResult {
                 document: Box::into_raw(Box::new(doc)),
                 password_required: false,
@@ -811,16 +876,7 @@ unsafe extern "C" fn feuillet_open_with(
             fonts: &[],
         };
         match FileKind::of(data, &options)? {
-            FileKind::Pdf { detected } => {
-                // Room for a PDF layer's update up front, so the document
-                // keeps this copy.
-                let capacity = length
-                    .checked_add(AppendArena::TAIL_CAPACITY)
-                    .ok_or_else(|| OpenError::Damaged("too large".into()))?;
-                let mut copy = Vec::with_capacity(capacity);
-                copy.extend_from_slice(data);
-                Document::open_pdf(copy, password, detected)
-            }
+            FileKind::Pdf { detected } => Document::open_pdf(data.to_vec(), password, detected),
             FileKind::Laid(format) => Document::open_laid(format, data.into(), &options),
         }
     };
@@ -1024,6 +1080,382 @@ extern "C" fn feuillet_links(
         for link in &links {
             let (url, to) = match &link.action {
                 Action::GoTo(to) => (None, destination(doc, *to)),
+                Action::Open(url) => (Some(url), FeuilletDestination::default()),
+            };
+            visit(
+                context,
+                link.rect.x0 / size.width,
+                link.rect.y0 / size.height,
+                link.rect.x1 / size.width,
+                link.rect.y1 / size.height,
+                url.map_or(std::ptr::null(), |url| url.as_ptr()),
+                url.map_or(0, String::len),
+                to,
+            );
+        }
+        Some(links.len())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+// --- Concurrent renderer, direct target rendering, and cancellation ---
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer(doc: Option<&Document>) -> *mut Renderer {
+    catch_unwind(AssertUnwindSafe(|| {
+        doc.map_or(null_mut(), |doc| Box::into_raw(Box::new(doc.renderer())))
+    }))
+    .unwrap_or(null_mut())
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_renderer_release(renderer: *mut Renderer) {
+    if !renderer.is_null() {
+        // SAFETY: `feuillet_renderer` boxed it, and it is released once.
+        drop(unsafe { Box::from_raw(renderer) });
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_count(renderer: Option<&Renderer>) -> usize {
+    renderer.map_or(0, Renderer::page_count)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_page_size(
+    renderer: Option<&Renderer>,
+    page: usize,
+) -> FeuilletSize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let renderer = renderer.filter(|r| page < r.page_count())?;
+        let size = renderer.page_size(page);
+        (size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0)
+            .then_some(FeuilletSize {
+                width: size.width,
+                height: size.height,
+            })
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_cancel_token_new() -> *mut CancelToken {
+    Box::into_raw(Box::new(CancelToken::new()))
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_cancel(token: Option<&CancelToken>) {
+    if let Some(token) = token {
+        token.cancel();
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_cancel_token_release(token: *mut CancelToken) {
+    if !token.is_null() {
+        // SAFETY: `feuillet_cancel_token_new` boxed it, and it is released once.
+        drop(unsafe { Box::from_raw(token) });
+    }
+}
+
+const PIXEL_FORMAT_RGBA8: c_int = 0;
+const PIXEL_FORMAT_BGRA8: c_int = 1;
+
+const RENDER_OK: c_int = 0;
+const RENDER_INVALID: c_int = 1;
+const RENDER_CANCELLED: c_int = 2;
+
+#[repr(C)]
+#[derive(Default)]
+struct FeuilletPixelSize {
+    width: u16,
+    height: u16,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_snapshot_size(
+    renderer: Option<&Renderer>,
+    page: usize,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    edge: u16,
+) -> FeuilletPixelSize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let renderer = renderer?;
+        if page >= renderer.page_count() {
+            return None;
+        }
+        let size = renderer.page_size(page);
+        let region = Rect::new(
+            left * size.width,
+            top * size.height,
+            right * size.width,
+            bottom * size.height,
+        );
+        let (width, height) = renderer.snapshot_dimensions(page, region, edge)?;
+        Some(FeuilletPixelSize { width, height })
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_render_into(
+    renderer: Option<&Renderer>,
+    page: usize,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    edge: u16,
+    pixels: *mut u8,
+    length: usize,
+    stride: usize,
+    format: c_int,
+    cancel: Option<&CancelToken>,
+) -> c_int {
+    catch_unwind(AssertUnwindSafe(|| {
+        let Some(renderer) = renderer else {
+            return RENDER_INVALID;
+        };
+        if pixels.is_null() || length > isize::MAX as usize || page >= renderer.page_count() {
+            return RENDER_INVALID;
+        }
+        let pixel_format = match format {
+            PIXEL_FORMAT_RGBA8 => PixelFormat::Rgba8,
+            PIXEL_FORMAT_BGRA8 => PixelFormat::Bgra8,
+            _ => return RENDER_INVALID,
+        };
+        let size = renderer.page_size(page);
+        let region = Rect::new(
+            left * size.width,
+            top * size.height,
+            right * size.width,
+            bottom * size.height,
+        );
+        // SAFETY: caller supplies a writable buffer of `length` bytes for this call.
+        let buf = unsafe { std::slice::from_raw_parts_mut(pixels, length) };
+        let mut target = RenderTarget {
+            pixels: buf,
+            stride,
+            format: pixel_format,
+        };
+        match renderer.render_into(page, region, edge, &mut target, cancel) {
+            Ok(_) => RENDER_OK,
+            Err(SnapshotError::Invalid) => RENDER_INVALID,
+            Err(SnapshotError::Cancelled) => RENDER_CANCELLED,
+        }
+    }))
+    .unwrap_or(RENDER_INVALID)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_snapshot(
+    renderer: Option<&Renderer>,
+    page: usize,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    edge: u16,
+    cancel: Option<&CancelToken>,
+) -> *mut Snapshot {
+    catch_unwind(AssertUnwindSafe(|| {
+        let renderer = renderer?;
+        if page >= renderer.page_count() {
+            return None;
+        }
+        let size = renderer.page_size(page);
+        let region = Rect::new(
+            left * size.width,
+            top * size.height,
+            right * size.width,
+            bottom * size.height,
+        );
+        renderer
+            .snapshot_cancellable(page, region, edge, cancel)
+            .ok()
+            .map(Box::new)
+            .map(Box::into_raw)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(null_mut())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_text_layer(
+    renderer: Option<&Renderer>,
+    page: usize,
+    context: *mut c_void,
+    visit: Option<LineVisitor>,
+    cancel: Option<&CancelToken>,
+) -> FeuilletTextLayer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
+        let size = renderer.page_size(page);
+        if !(size.width > 0.0 && size.height > 0.0) {
+            return None;
+        }
+        let layer = renderer.text_layer_cancellable(page, cancel).ok()?;
+        let lines = layer.lines.len();
+        for line in &layer.lines {
+            visit(
+                context,
+                line.text.as_ptr(),
+                line.text.len(),
+                line.bounds.x0 / size.width,
+                line.bounds.y0 / size.height,
+                line.bounds.x1 / size.width,
+                line.bounds.y1 / size.height,
+            );
+        }
+        Some(FeuilletTextLayer {
+            lines,
+            image_fraction: layer.image_fraction,
+        })
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_text_layout(
+    renderer: Option<&Renderer>,
+    page: usize,
+    context: *mut c_void,
+    visit: Option<LayoutVisitor>,
+    cancel: Option<&CancelToken>,
+) -> FeuilletTextLayer {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
+        let size = renderer.page_size(page);
+        if !(size.width > 0.0 && size.height > 0.0) {
+            return None;
+        }
+        let layer = renderer.text_layer_cancellable(page, cancel).ok()?;
+        let mut glyphs = Vec::new();
+        for line in &layer.lines {
+            glyphs.clear();
+            glyphs.extend(line.glyphs.iter().map(|g| FeuilletGlyph {
+                start: g.bytes.start,
+                end: g.bytes.end,
+                left: g.bounds.x0 / size.width,
+                top: g.bounds.y0 / size.height,
+                right: g.bounds.x1 / size.width,
+                bottom: g.bounds.y1 / size.height,
+            }));
+            visit(
+                context,
+                line.text.as_ptr(),
+                line.text.len(),
+                glyphs.as_ptr(),
+                glyphs.len(),
+            );
+        }
+        Some(FeuilletTextLayer {
+            lines: layer.lines.len(),
+            image_fraction: layer.image_fraction,
+        })
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+fn renderer_destination(renderer: &Renderer, to: Destination) -> FeuilletDestination {
+    let point = to
+        .point
+        .filter(|_| to.page < renderer.page_count())
+        .map(|point| {
+            let size = renderer.page_size(to.page);
+            (point.x / size.width, point.y / size.height)
+        });
+    match point {
+        Some((x, y)) if x.is_finite() && y.is_finite() => FeuilletDestination {
+            page: to.page,
+            x: x.clamp(0., 1.),
+            y: y.clamp(0., 1.),
+            has_point: true,
+        },
+        _ => FeuilletDestination {
+            page: to.page,
+            ..Default::default()
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_outline(
+    renderer: Option<&Renderer>,
+    context: *mut c_void,
+    visit: Option<OutlineVisitor>,
+) -> usize {
+    fn walk(
+        renderer: &Renderer,
+        entries: &[OutlineEntry],
+        depth: usize,
+        visit: &mut impl FnMut(usize, &OutlineEntry, Option<FeuilletDestination>),
+    ) -> usize {
+        entries
+            .iter()
+            .map(|entry| {
+                visit(
+                    depth,
+                    entry,
+                    entry
+                        .destination
+                        .map(|to| renderer_destination(renderer, to)),
+                );
+                1 + walk(renderer, &entry.children, depth + 1, visit)
+            })
+            .sum()
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let (renderer, visit) = (renderer?, visit?);
+        Some(walk(
+            renderer,
+            &renderer.outline(),
+            0,
+            &mut |depth, entry, to| {
+                visit(
+                    context,
+                    depth,
+                    entry.title.as_ptr(),
+                    entry.title.len(),
+                    to.is_some(),
+                    to.unwrap_or_default(),
+                );
+            },
+        ))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_links(
+    renderer: Option<&Renderer>,
+    page: usize,
+    context: *mut c_void,
+    visit: Option<LinkVisitor>,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
+        let size = renderer.page_size(page);
+        let links = renderer.links(page);
+        for link in &links {
+            let (url, to) = match &link.action {
+                Action::GoTo(to) => (None, renderer_destination(renderer, *to)),
                 Action::Open(url) => (Some(url), FeuilletDestination::default()),
             };
             visit(
