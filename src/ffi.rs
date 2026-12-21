@@ -1,8 +1,8 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
 use crate::arena::AppendArena;
 use crate::{
-    Action, Annotation, DecryptionError, Destination, Document, Edit, Format, HitTester, Kind,
-    LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier, OpenError, OpenOptions,
+    Action, Annotation, DecryptionError, Destination, Document, Edit, EditError, Format, HitTester,
+    Kind, LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier, OpenError, OpenOptions,
     OutlineEntry, Resources, Snapshot, TextLine,
     kurbo::{Point, Rect, Size},
 };
@@ -613,6 +613,7 @@ extern "C" fn feuillet_edit_status(doc: Option<&Document>) -> c_int {
     catch_unwind(AssertUnwindSafe(|| {
         let doc = doc?;
         Some(match doc.edit_error() {
+            Some(EditError::Unsupported) => 4,
             Some(_) => 3,
             None if !doc.may_annotate() => 2,
             None => 1,

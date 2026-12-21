@@ -41,6 +41,8 @@ hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "ecea1ff3be6f5a53
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 rustc-hash = "2"
+# The version hayro reads fonts with, for the glyph runs of other formats.
+skrifa = "0.50.0"
 thiserror = "2"
 # The host app picks the wgpu backends; vello only asks for what it needs.
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }

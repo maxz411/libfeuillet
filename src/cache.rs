@@ -17,7 +17,7 @@ use hayro_interpret::hayro_syntax::page::{Page, Resources};
 use hayro_interpret::{InterpreterCache, RenderContent};
 use rustc_hash::{FxHashMap, FxHashSet};
 
-const MAX_SNAPSHOT_PAGES: usize = 24;
+pub(crate) const MAX_SNAPSHOT_PAGES: usize = 24;
 const MAX_RENDER_CACHE_CALLS: usize = 256;
 const MAX_FORM_SCAN_DEPTH: usize = 16;
 

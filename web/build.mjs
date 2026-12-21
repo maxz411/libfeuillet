@@ -17,7 +17,8 @@ function run(cmd, ...args) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });
 }
 
-run("cargo", "build", "--locked", "--release", "--lib", "--target", target);
+// Extra arguments, such as `--features epub,markdown`, go to Cargo.
+run("cargo", "build", "--locked", "--release", "--lib", "--target", target, ...process.argv.slice(2));
 run("wasm-bindgen", "--target", "web", "--out-dir", "pkg", "--out-name", crate.name,
   join(directory, target, "release", "feuillet.wasm"));
 

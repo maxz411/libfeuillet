@@ -255,10 +255,9 @@ FeuilletLocation feuillet_carry(const FeuilletDocument *from, FeuilletLocation l
 // The table of contents, each entry before its children, which have a depth
 // one greater; top-level entries have depth 0. title is UTF-8 without a
 // terminator, borrowed for the callback, trimmed and never empty. An entry
-// without a destination only groups its children. Returns the number of
-// entries. Visits nothing and returns 0 for a PDF, whose outline the host
-// still reads itself, and for a null handle. Do not close or reenter the
-// document in visit.
+// without a destination only groups its children. A PDF's is its outline as
+// the opened file has it. Returns the number of entries, 0 for a null handle.
+// Do not close or reenter the document in visit.
 typedef void (*FeuilletOutlineVisitor)(void *context, size_t depth, const uint8_t *title,
     size_t title_length, bool has_destination, FeuilletDestination destination);
 size_t feuillet_outline(const FeuilletDocument *document, void *context,
@@ -269,10 +268,9 @@ size_t feuillet_outline(const FeuilletDocument *document, void *context,
 // outside it (url is UTF-8 without a terminator, borrowed for the callback,
 // exactly as the document wrote it: a URL with a scheme, or a path relative
 // to the document; destination is then zero). libfeuillet never fetches a
-// url: the host decides what to open. Returns the number of links. Visits
-// nothing and returns 0 for a PDF, whose links the host still reads itself,
-// and for an invalid page or handle. Do not close or reenter the document in
-// visit.
+// url: the host decides what to open. A PDF's are its link annotations as the
+// opened file has them. Returns the number of links, 0 for an invalid page or
+// handle. Do not close or reenter the document in visit.
 typedef void (*FeuilletLinkVisitor)(void *context, double left, double top, double right,
     double bottom, const uint8_t *url, size_t url_length, FeuilletDestination destination);
 size_t feuillet_links(const FeuilletDocument *document, size_t page, void *context,

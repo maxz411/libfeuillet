@@ -1,8 +1,7 @@
 //! Opening a document of any format, and what every format answers.
 //!
-//! [`Document`] is still a PDF inside. What is here is the interface the
-//! other formats come in through, with the answers a PDF gives to it; the
-//! formats themselves arrive as [`Source`]s from [`source`].
+//! A [`Document`] is a PDF read through hayro, or the [`Source`] of another
+//! format.
 
 use std::sync::Arc;
 
@@ -11,6 +10,8 @@ use feuillet_page::{
     Destination, Format, LayoutOptions, Link, Location, OpenError, OutlineEntry, Resources, Source,
 };
 
+use crate::document::Content;
+use crate::laid::Laid;
 use crate::{DecryptionError, Document, LoadPdfError};
 
 /// How to open a file. The default detects the format, gives no password and
@@ -52,63 +53,103 @@ impl Document {
                     other => OpenError::Damaged(other.to_string()),
                 })
             }
-            // Until a document can hold a `Source`: see `source`.
-            _ => Err(OpenError::Unsupported),
+            format => {
+                let bytes: Arc<[u8]> = data.into();
+                let source = source(format, bytes.clone(), options)?;
+                Ok(Self::from_source(source, bytes))
+            }
         }
+    }
+
+    /// A document of pages from any [`Source`], such as a format libfeuillet
+    /// doesn't read itself. `bytes` is the file it was opened from, which
+    /// [`Document::carry`] compares for Markdown.
+    pub fn from_source(source: Arc<dyn Source>, bytes: Arc<[u8]>) -> Self {
+        Self::from_laid(Laid::new(source, bytes, Arc::default()))
     }
 
     /// The file's format.
     ///
     /// Only a PDF takes annotations. For any other kind `annotations` is
     /// empty, `hit_tester` hits nothing, `may_annotate` is false,
-    /// `encryption` is `None`, `edit_error` is `Some(EditError::Unsupported)`
-    /// (a case libfeuillet's own `EditError` gains, beside hayro-edit's), and
-    /// `set_layer` and `save` return that error, except that an empty
+    /// `encryption` is `None`, `edit_error` is `Some(EditError::Unsupported)`,
+    /// and `set_layer` and `save` return that error, except that an empty
     /// `set_layer` succeeds and changes nothing.
     pub fn format(&self) -> Format {
-        Format::Pdf
+        match &self.content {
+            Content::Pdf(_) => Format::Pdf,
+            Content::Laid(laid) => laid.source.format(),
+        }
     }
 
-    /// The table of contents. Empty for a PDF for now: hosts still read a
-    /// PDF's own outline themselves.
+    /// The table of contents, top level first. A PDF's is its outline, as the
+    /// opened file has it.
     pub fn outline(&self) -> Vec<OutlineEntry> {
-        Vec::new()
+        match &self.content {
+            Content::Pdf(pdf) => pdf.navigator().outline(),
+            Content::Laid(laid) => laid.source.outline(),
+        }
     }
 
-    /// A page's links. Empty for a PDF for now, as for [`Document::outline`].
-    pub fn links(&self, _page: usize) -> Vec<Link> {
-        Vec::new()
+    /// A page's links, later ones on top where they overlap. An invalid page
+    /// has none.
+    pub fn links(&self, page: usize) -> Vec<Link> {
+        if page >= self.page_count() {
+            return Vec::new();
+        }
+        match &self.content {
+            Content::Pdf(pdf) => pdf.navigator().links(page),
+            Content::Laid(laid) => laid.source.links(page),
+        }
     }
 
     /// The location of what is shown `y` points down a page, to find again
     /// with [`Document::resolve`] in this document or one
-    /// [relaid](Document::relaid) from it.
+    /// [relaid](Document::relaid) from it. An invalid page is the last one.
     pub fn locate(&self, page: usize, y: f64) -> Location {
-        Location::on_page(page, y, self.page_size(page).height)
+        let page = page.min(self.page_count().saturating_sub(1));
+        match &self.content {
+            Content::Laid(laid) => laid.source.locate(page, y),
+            Content::Pdf(_) => Location::on_page(page, y, self.page_size(page).height),
+        }
     }
 
     /// Where a location is now: its page and a point on it.
     pub fn resolve(&self, location: Location) -> Destination {
-        if self.page_count() == 0 {
-            return Destination {
+        match &self.content {
+            Content::Laid(laid) => laid.source.resolve(location),
+            Content::Pdf(_) if self.page_count() == 0 => Destination {
                 page: 0,
                 point: None,
-            };
+            },
+            Content::Pdf(_) => {
+                location.page_position(self.page_count(), |page| self.page_size(page))
+            }
         }
-        location.page_position(self.page_count(), |page| self.page_size(page))
     }
 
     /// The options an EPUB or Markdown document's pages were laid out with,
     /// or `None` for a document whose pages are the file's own.
     pub fn layout(&self) -> Option<LayoutOptions> {
-        None
+        match &self.content {
+            Content::Pdf(_) => None,
+            Content::Laid(laid) => laid.source.layout(),
+        }
     }
 
     /// The same EPUB or Markdown document on other pages, sharing what was
     /// parsed. `None` exactly when [`Document::layout`] is. The new document
     /// is independent of this one, which stays as it is.
-    pub fn relaid(&self, _options: &LayoutOptions) -> Option<Self> {
-        None
+    pub fn relaid(&self, options: &LayoutOptions) -> Option<Self> {
+        let Content::Laid(laid) = &self.content else {
+            return None;
+        };
+        let source = laid.source.relaid(&options.normalized())?;
+        Some(Self::from_laid(Laid::new(
+            source,
+            laid.bytes.clone(),
+            laid.shared.clone(),
+        )))
     }
 
     /// Where a location in this document is in `onto`, a later version of
@@ -116,14 +157,20 @@ impl Document {
     /// ([`Location::carried`] over the two files' bytes); for every other
     /// kind, and between documents of different kinds, the location is
     /// returned unchanged.
-    pub fn carry(&self, location: Location, _onto: &Self) -> Location {
-        location
+    pub fn carry(&self, location: Location, onto: &Self) -> Location {
+        match (&self.content, &onto.content) {
+            (Content::Laid(from), Content::Laid(to))
+                if from.source.format() == Format::Markdown
+                    && to.source.format() == Format::Markdown =>
+            {
+                location.carried(&from.bytes, &to.bytes)
+            }
+            _ => location,
+        }
     }
 }
 
-/// Opens a format that isn't PDF as a [`Source`]. [`Document::open`] holds
-/// and draws the result once a document is no longer only a PDF.
-#[allow(dead_code)]
+/// Opens a format that isn't PDF as a [`Source`].
 pub(crate) fn source(
     format: Format,
     bytes: Arc<[u8]>,
@@ -176,13 +223,16 @@ mod tests {
             Document::open(b"# Notes\n".to_vec(), &OpenOptions::default()).err(),
             Some(OpenError::Unsupported)
         );
-        let named = OpenOptions {
-            format: Some(Format::Markdown),
-            ..Default::default()
-        };
-        assert_eq!(
-            Document::open(b"# Notes\n".to_vec(), &named).err(),
-            Some(OpenError::Unsupported)
-        );
+        #[cfg(not(feature = "markdown"))]
+        {
+            let named = OpenOptions {
+                format: Some(Format::Markdown),
+                ..Default::default()
+            };
+            assert_eq!(
+                Document::open(b"# Notes\n".to_vec(), &named).err(),
+                Some(OpenError::Unsupported)
+            );
+        }
     }
 }

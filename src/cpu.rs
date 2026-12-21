@@ -1,11 +1,12 @@
 //! Software rendering without a wgpu adapter.
 use std::sync::Arc;
 
-use crate::{
-    Document, Viewport,
-    cache::{BaseSnapshot, ContextGuard, SnapshotKey},
-    coverage::{Band, Coverage, ROWS, SOLID},
-};
+use crate::build::{Drawing, Page as BuiltPage};
+use crate::cache::{BaseSnapshot, ContextGuard, MAX_SNAPSHOT_PAGES, SnapshotCache, SnapshotKey};
+use crate::coverage::{Band, Coverage, GlyphCache, ROWS, Rasterizer, SOLID};
+use crate::document::{Content, PdfDocument};
+use crate::laid::Laid;
+use crate::{Document, Viewport};
 use hayro::vello_cpu::{
     Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, TargetInit,
     peniko::{self, ImageAlphaType, ImageQuality, ImageSampler},
@@ -35,6 +36,18 @@ impl CpuViewer {
     pub fn open(&mut self, document: Document) {
         self.coverage = Coverage::default();
         self.replace(document);
+    }
+
+    /// Lays an EPUB or Markdown document out again with `options`, keeping
+    /// what is at the top of the viewport there. Returns false, changing
+    /// nothing, for a document whose pages are the file's own.
+    pub fn relayout(&mut self, options: &crate::LayoutOptions) -> bool {
+        let Some((document, location)) = self.relaid(options) else {
+            return false;
+        };
+        self.open(document);
+        self.go_to_location(location);
+        true
     }
 
     /// Replaces the document's layer as [`Document::set_layer`] does, so the
@@ -101,80 +114,108 @@ impl CpuViewer {
                     let dx0 = cx0 as f64;
                     let mut guard = ContextGuard::checkout(cw as u16, dirty_h);
                     let (ctx, resources) = guard.parts();
-                    let has_edits = !self.document.layer.edits.is_empty();
-                    let mut source_cache = self.document.source_caches.checkout();
-                    let annot_cache = has_edits.then(hayro::RenderCache::new);
-                    let page_settings = InterpreterSettings {
-                        render_content: RenderContent::PAGE,
-                        ..Default::default()
-                    };
-                    let annot_settings = InterpreterSettings {
-                        render_content: RenderContent::ANNOTATIONS,
-                        ..Default::default()
-                    };
                     let zoom = self.zoom();
+                    match &self.document.content {
+                        Content::Pdf(document) => {
+                            let has_edits = !document.layer.edits.is_empty();
+                            let mut source_cache = document.source_caches.checkout();
+                            let annot_cache = has_edits.then(hayro::RenderCache::new);
+                            let page_settings = InterpreterSettings {
+                                render_content: RenderContent::PAGE,
+                                ..Default::default()
+                            };
+                            let annot_settings = InterpreterSettings {
+                                render_content: RenderContent::ANNOTATIONS,
+                                ..Default::default()
+                            };
 
-                    for &(i, paper, stroked_text) in &self.coverage.complex {
-                        if paper.y1 <= dy0 || paper.y0 >= dy1 {
-                            continue;
+                            for &(i, paper, stroked_text) in &self.coverage.complex {
+                                if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                                    continue;
+                                }
+                                let shifted_paper = Rect::new(
+                                    paper.x0 - dx0,
+                                    paper.y0 - dy0,
+                                    paper.x1 - dx0,
+                                    paper.y1 - dy0,
+                                );
+                                ctx.take_current_state();
+                                ctx.reset_mask();
+                                ctx.set_paint(Color::WHITE);
+                                ctx.fill_rect(&shifted_paper);
+                                // Hayro fits fills only. On pages with stroked text use
+                                // the original contours for both passes, without cache snapping.
+                                let render_settings = hayro::RenderSettings {
+                                    hinting: !stroked_text,
+                                    glyph_caching: !stroked_text,
+                                    ..Default::default()
+                                };
+                                if !has_edits {
+                                    source_cache.with_render(i, |page, cache| {
+                                        let transform =
+                                            Affine::translate(shifted_paper.origin().to_vec2())
+                                                * Affine::scale(zoom)
+                                                * page.initial_transform(true).to_kurbo();
+                                        hayro::render_into(
+                                            page,
+                                            cache,
+                                            &Default::default(),
+                                            &render_settings,
+                                            ctx,
+                                            transform,
+                                        );
+                                    });
+                                } else {
+                                    source_cache.with_render(i, |page, cache| {
+                                        let transform =
+                                            Affine::translate(shifted_paper.origin().to_vec2())
+                                                * Affine::scale(zoom)
+                                                * page.initial_transform(true).to_kurbo();
+                                        hayro::render_into(
+                                            page,
+                                            cache,
+                                            &page_settings,
+                                            &render_settings,
+                                            ctx,
+                                            transform,
+                                        );
+                                    });
+                                    let page = &document.pdf.pages()[i];
+                                    let transform =
+                                        Affine::translate(shifted_paper.origin().to_vec2())
+                                            * Affine::scale(zoom)
+                                            * page.initial_transform(true).to_kurbo();
+                                    hayro::render_into(
+                                        page,
+                                        annot_cache.as_ref().unwrap(),
+                                        &annot_settings,
+                                        &render_settings,
+                                        ctx,
+                                        transform,
+                                    );
+                                }
+                            }
                         }
-                        let shifted_paper = Rect::new(
-                            paper.x0 - dx0,
-                            paper.y0 - dy0,
-                            paper.x1 - dx0,
-                            paper.y1 - dy0,
-                        );
-                        ctx.take_current_state();
-                        ctx.reset_mask();
-                        ctx.set_paint(Color::WHITE);
-                        ctx.fill_rect(&shifted_paper);
-                        // Hayro fits fills only. On pages with stroked text use
-                        // the original contours for both passes, without cache snapping.
-                        let render_settings = hayro::RenderSettings {
-                            hinting: !stroked_text,
-                            glyph_caching: !stroked_text,
-                            ..Default::default()
-                        };
-                        if !has_edits {
-                            source_cache.with_render(i, |page, cache| {
-                                let transform = Affine::translate(shifted_paper.origin().to_vec2())
-                                    * Affine::scale(zoom)
-                                    * page.initial_transform(true).to_kurbo();
-                                hayro::render_into(
-                                    page,
-                                    cache,
-                                    &Default::default(),
-                                    &render_settings,
-                                    ctx,
-                                    transform,
+                        Content::Laid(laid) => {
+                            let visible = Rect::new(0., 0., cw as f64, f64::from(dirty_h));
+                            for &(i, paper, _) in &self.coverage.complex {
+                                if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                                    continue;
+                                }
+                                let shifted_paper = Rect::new(
+                                    paper.x0 - dx0,
+                                    paper.y0 - dy0,
+                                    paper.x1 - dx0,
+                                    paper.y1 - dy0,
                                 );
-                            });
-                        } else {
-                            source_cache.with_render(i, |page, cache| {
-                                let transform = Affine::translate(shifted_paper.origin().to_vec2())
-                                    * Affine::scale(zoom)
-                                    * page.initial_transform(true).to_kurbo();
-                                hayro::render_into(
-                                    page,
-                                    cache,
-                                    &page_settings,
-                                    &render_settings,
-                                    ctx,
-                                    transform,
-                                );
-                            });
-                            let page = &self.document.pdf.pages()[i];
-                            let transform = Affine::translate(shifted_paper.origin().to_vec2())
-                                * Affine::scale(zoom)
-                                * page.initial_transform(true).to_kurbo();
-                            hayro::render_into(
-                                page,
-                                annot_cache.as_ref().unwrap(),
-                                &annot_settings,
-                                &render_settings,
-                                ctx,
-                                transform,
-                            );
+                                ctx.take_current_state();
+                                ctx.reset_mask();
+                                ctx.set_paint(Color::WHITE);
+                                ctx.fill_rect(&shifted_paper);
+                                let to_device = Affine::translate(shifted_paper.origin().to_vec2())
+                                    * Affine::scale(zoom);
+                                laid.paint(i, ctx, to_device, visible.intersect(shifted_paper));
+                            }
                         }
                     }
                     ctx.flush();
@@ -441,14 +482,181 @@ fn annotation_dirty_bounds(
     (x1 > x0 && y1 > y0).then_some((x0, y0, x1, y1, needs_backdrop))
 }
 
+/// Composites a simple page's coverage over white paper for a snapshot.
+fn compose_simple(
+    snapshots: &SnapshotCache,
+    (built_page, rasterizer, glyphs, coverage): (
+        &mut BuiltPage,
+        &mut Rasterizer,
+        &mut GlyphCache,
+        &mut Coverage,
+    ),
+    (width, height): (u16, u16),
+    paper: Rect,
+    scale: f64,
+) -> Vec<u8> {
+    coverage.reset_snapshot(u32::from(width), u32::from(height));
+    rasterizer.page_with_hinting(coverage, built_page, glyphs, paper, scale, false);
+    let w = usize::from(width);
+    let h = usize::from(height);
+    let mut out = snapshots.take_buffer(w * h * 4);
+    let bands = &coverage.bands;
+    let stride = w * ROWS;
+    #[cfg(not(target_arch = "wasm32"))]
+    {
+        use rayon::prelude::*;
+        if bands.len() > 1
+            && let Some(pool) = crate::coverage::POOL.as_ref()
+        {
+            pool.install(|| {
+                bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
+                    .par_chunks_mut(stride)
+                    .enumerate()
+                    .for_each(|(i, chunk)| {
+                        bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+                        compose(&bands[i], chunk, (i * ROWS) as i32);
+                    });
+            });
+        } else {
+            out.fill(255);
+            for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
+                .chunks_mut(stride)
+                .enumerate()
+            {
+                compose(&bands[i], chunk, (i * ROWS) as i32);
+            }
+        }
+    }
+    #[cfg(target_arch = "wasm32")]
+    {
+        out.fill(255);
+        for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
+            .chunks_mut(stride)
+            .enumerate()
+        {
+            compose(&bands[i], chunk, (i * ROWS) as i32);
+        }
+    }
+    out
+}
+
 fn clone_pixels(src: &[u8]) -> Vec<u8> {
     src.to_vec()
+}
+
+/// A snapshot's size in pixels and scale in pixels per point, or `None` for
+/// an invalid region.
+fn snapshot_size(bounds: Rect, region: Rect, edge: u16) -> Option<(u16, u16, f64)> {
+    if !(1..=4096).contains(&edge)
+        || !region.is_finite()
+        || region.width() <= 0.
+        || region.height() <= 0.
+        || region.intersect(bounds) != region
+    {
+        return None;
+    }
+    let scale = f64::from(edge) / region.width().max(region.height());
+    if !scale.is_finite() {
+        return None;
+    }
+    let width = (region.width() * scale).round().max(1.) as u16;
+    let height = (region.height() * scale).round().max(1.) as u16;
+    Some((width, height, scale))
 }
 
 impl Document {
     /// Render a region in displayed page points, without rasterizing the rest of
     /// the page. The longest edge is `edge` pixels. Invalid regions return None.
-    pub fn snapshot(
+    pub fn snapshot(&self, index: usize, region: Rect, edge: u16) -> Option<Snapshot> {
+        match &self.content {
+            Content::Pdf(pdf) => pdf.snapshot(index, region, edge),
+            Content::Laid(laid) => laid_snapshot(laid, index, region, edge),
+        }
+    }
+}
+
+fn laid_snapshot(laid: &Laid, index: usize, region: Rect, edge: u16) -> Option<Snapshot> {
+    if index >= laid.source.page_count() {
+        return None;
+    }
+    let bounds = laid.source.page_size(index).to_rect();
+    let (width, height, scale) = snapshot_size(bounds, region, edge)?;
+    let key = SnapshotKey {
+        page: index,
+        region: [
+            region.x0.to_bits(),
+            region.y0.to_bits(),
+            region.x1.to_bits(),
+            region.y1.to_bits(),
+        ],
+        edge,
+    };
+    let base = if let Some(cached) = laid.snapshots.get(key) {
+        cached
+    } else {
+        let mut state = laid.snapshot_state.lock().ok()?;
+        let state = &mut *state;
+        if !state.pages.contains_key(&index) && state.pages.len() >= MAX_SNAPSHOT_PAGES {
+            state.pages.clear();
+            state.glyphs.clear();
+            state.coverage = Coverage::default();
+        }
+        let drawing = state.pages.entry(index).or_insert_with(|| laid.read(index));
+        let pixels = match drawing {
+            Drawing::Simple(pair) => {
+                let (page, rasterizer) = &mut **pair;
+                let paper = Rect::from_origin_size(
+                    (-region.x0 * scale, -region.y0 * scale),
+                    bounds.size() * scale,
+                );
+                compose_simple(
+                    &laid.snapshots,
+                    (page, rasterizer, &mut state.glyphs, &mut state.coverage),
+                    (width, height),
+                    paper,
+                    scale,
+                )
+            }
+            Drawing::Full { .. } => {
+                let mut guard = ContextGuard::checkout(width, height);
+                let (ctx, resources) = guard.parts();
+                let to_device =
+                    Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
+                let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
+                laid.paint(index, ctx, to_device, visible);
+                ctx.flush();
+                let mut out = laid
+                    .snapshots
+                    .take_buffer(usize::from(width) * usize::from(height) * 4);
+                ctx.render_with(
+                    PixmapMut::new(width, height, bytemuck::cast_slice_mut(&mut out))?,
+                    resources,
+                    RasterizerSettings {
+                        target_init: TargetInit::Clear(Color::WHITE),
+                        ..Default::default()
+                    },
+                );
+                out
+            }
+        };
+        let base = Arc::new(BaseSnapshot {
+            width,
+            height,
+            pixels,
+        });
+        laid.snapshots.insert(key, Arc::clone(&base));
+        base
+    };
+    Some(Snapshot {
+        width: base.width,
+        height: base.height,
+        pixels: clone_pixels(&base.pixels),
+    })
+}
+
+impl PdfDocument {
+    /// See [`Document::snapshot`].
+    pub(crate) fn snapshot(
         &self,
         index: usize,
         region: vello::kurbo::Rect,
@@ -456,20 +664,7 @@ impl Document {
     ) -> Option<Snapshot> {
         let page = self.pdf.pages().get(index)?;
         let bounds = self.page_size(index).to_rect();
-        if !(1..=4096).contains(&edge)
-            || !region.is_finite()
-            || region.width() <= 0.
-            || region.height() <= 0.
-            || region.intersect(bounds) != region
-        {
-            return None;
-        }
-        let scale = f64::from(edge) / region.width().max(region.height());
-        if !scale.is_finite() {
-            return None;
-        }
-        let width = (region.width() * scale).round().max(1.) as u16;
-        let height = (region.height() * scale).round().max(1.) as u16;
+        let (width, height, scale) = snapshot_size(bounds, region, edge)?;
         let transform = Affine::scale(scale)
             * Affine::translate(-region.origin().to_vec2())
             * page.initial_transform(true).to_kurbo();
@@ -497,53 +692,17 @@ impl Document {
             let mut source_cache = self.source_caches.checkout();
             let pixels = match source_cache.snapshot_drawing(index) {
                 Ok((built_page, rasterizer, glyphs, coverage)) => {
-                    coverage.reset_snapshot(u32::from(width), u32::from(height));
                     let paper = Rect::from_origin_size(
                         (-region.x0 * scale, -region.y0 * scale),
                         bounds.size() * scale,
                     );
-                    rasterizer.page_with_hinting(coverage, built_page, glyphs, paper, scale, false);
-                    let w = usize::from(width);
-                    let h = usize::from(height);
-                    let mut out = self.snapshots.take_buffer(w * h * 4);
-                    let bands = &coverage.bands;
-                    let stride = w * ROWS;
-                    #[cfg(not(target_arch = "wasm32"))]
-                    {
-                        use rayon::prelude::*;
-                        if bands.len() > 1
-                            && let Some(pool) = crate::coverage::POOL.as_ref()
-                        {
-                            pool.install(|| {
-                                bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
-                                    .par_chunks_mut(stride)
-                                    .enumerate()
-                                    .for_each(|(i, chunk)| {
-                                        bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
-                                        compose(&bands[i], chunk, (i * ROWS) as i32);
-                                    });
-                            });
-                        } else {
-                            out.fill(255);
-                            for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
-                                .chunks_mut(stride)
-                                .enumerate()
-                            {
-                                compose(&bands[i], chunk, (i * ROWS) as i32);
-                            }
-                        }
-                    }
-                    #[cfg(target_arch = "wasm32")]
-                    {
-                        out.fill(255);
-                        for (i, chunk) in bytemuck::cast_slice_mut::<_, [u8; 4]>(&mut out)
-                            .chunks_mut(stride)
-                            .enumerate()
-                        {
-                            compose(&bands[i], chunk, (i * ROWS) as i32);
-                        }
-                    }
-                    out
+                    compose_simple(
+                        &self.snapshots,
+                        (built_page, rasterizer, glyphs, coverage),
+                        (width, height),
+                        paper,
+                        scale,
+                    )
                 }
                 Err(stroked_text) => {
                     let mut guard = ContextGuard::checkout(width, height);
@@ -743,7 +902,7 @@ mod tests {
         let cached = doc.snapshot(0, full, 800).unwrap();
 
         // Direct reference render using hayro::render_into
-        let page = &doc.pdf.pages()[0];
+        let page = &doc.pdf().unwrap().pdf.pages()[0];
         let scale = 800.0 / full.width().max(full.height());
         let mut ctx = hayro::vello_cpu::RenderContext::new(cached.width, cached.height);
         let transform = Affine::scale(scale) * page.initial_transform(true).to_kurbo();
@@ -807,7 +966,7 @@ mod tests {
     }
 
     fn render_direct(doc: &Document, page_index: usize, edge: u16, glyph_caching: bool) -> Vec<u8> {
-        let page = &doc.pdf.pages()[page_index];
+        let page = &doc.pdf().unwrap().pdf.pages()[page_index];
         let bounds = doc.page_size(page_index).to_rect();
         let scale = f64::from(edge) / bounds.width().max(bounds.height());
         let width = (bounds.width() * scale).round().max(1.) as u16;

@@ -1,4 +1,8 @@
-use crate::{Document, Edit, build::Pages, coverage::Coverage, gpu::Compositor};
+use crate::build::{Origin, Pages};
+use crate::document::Content;
+use crate::{
+    Destination, Document, Edit, LayoutOptions, Location, coverage::Coverage, gpu::Compositor,
+};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 use vello::kurbo::{Affine, Point, Rect, Size, Vec2};
@@ -63,8 +67,10 @@ impl<T> Viewport<T> {
     /// Replaces the document's layer as [`Document::set_layer`] does and drops
     /// cached drawings for the pages whose annotations changed.
     pub(crate) fn relayer(&mut self, edits: &[crate::Edit]) -> Result<(), crate::EditError> {
-        let mut dirty_pages: Vec<usize> = self
-            .document
+        let Content::Pdf(pdf) = &mut self.document.content else {
+            return self.document.set_layer(edits);
+        };
+        let mut dirty_pages: Vec<usize> = pdf
             .layer
             .edits
             .iter()
@@ -80,9 +86,9 @@ impl<T> Viewport<T> {
         }
         self.coverage.invalidate();
         self.shown = None;
-        let result = self.document.set_layer(edits);
+        let result = pdf.set_layer(edits);
         if let Some(ref mut drawings) = self.drawings {
-            drawings.set_pdf(self.document.pdf.clone(), Some(dirty_pages));
+            drawings.set_pdf(pdf.pdf.clone(), Some(dirty_pages));
         }
         result
     }
@@ -151,6 +157,41 @@ impl<T> Viewport<T> {
         }
     }
 
+    /// The location of what is at the top of the viewport, to come back to
+    /// with [`Viewport::go_to_location`], also after a relayout.
+    pub fn location(&self) -> Location {
+        let top = -self.origin().y / self.zoom;
+        let page = self
+            .pages
+            .partition_point(|page| page.y1 <= top)
+            .min(self.pages.len().saturating_sub(1));
+        let y0 = self.pages.get(page).map_or(0., |p| p.y0);
+        self.document.locate(page, (top - y0).max(0.))
+    }
+
+    /// Scrolls a destination to the top of the viewport: its point, or the
+    /// top of its page.
+    pub fn go_to_destination(&mut self, to: Destination) {
+        if let Some(page) = self.pages.get(to.page) {
+            let y = to
+                .point
+                .map_or(0., |point| point.y.clamp(0., page.height()));
+            self.scroll.y = (page.y0 + y) * self.zoom;
+            self.clamp_scroll();
+        }
+    }
+
+    /// Scrolls to where a location is in the document shown.
+    pub fn go_to_location(&mut self, location: Location) {
+        self.go_to_destination(self.document.resolve(location));
+    }
+
+    /// The document laid out on other pages, for [`Viewer::relayout`] and
+    /// [`CpuViewer::relayout`](crate::CpuViewer::relayout).
+    pub(crate) fn relaid(&self, options: &LayoutOptions) -> Option<(Document, Location)> {
+        Some((self.document.relaid(options)?, self.location()))
+    }
+
     fn key(&self) -> ((u32, u32), f64, Vec2) {
         (self.size, self.zoom, self.origin())
     }
@@ -195,14 +236,14 @@ impl<T> Viewport<T> {
             zoom: self.zoom,
             visible: visible.map(|i| (i, self.place(&self.pages[i]))).collect(),
         };
-        let drawings = self
-            .drawings
-            .get_or_insert_with(|| Pages::new(self.document.pdf.clone()));
-        self.coverage = drawings.prepare(
-            &self.document.pdf,
-            request,
-            std::mem::take(&mut self.coverage),
-        )?;
+        let document = &self.document;
+        let drawings = self.drawings.get_or_insert_with(|| {
+            Pages::new(match &document.content {
+                Content::Pdf(pdf) => Origin::Pdf(pdf.pdf.clone()),
+                Content::Laid(laid) => Origin::Laid(laid.clone()),
+            })
+        });
+        self.coverage = drawings.prepare(request, std::mem::take(&mut self.coverage))?;
         Ok(())
     }
     /// Where the column's top left corner falls in the viewport, in whole pixels so that
@@ -305,6 +346,18 @@ impl Viewer {
         self.backend.complex.clear();
         self.coverage = Coverage::default();
         self.replace(document);
+    }
+
+    /// Lays an EPUB or Markdown document out again with `options`, keeping
+    /// what is at the top of the viewport there. Returns false, changing
+    /// nothing, for a document whose pages are the file's own.
+    pub fn relayout(&mut self, options: &LayoutOptions) -> bool {
+        let Some((document, location)) = self.relaid(options) else {
+            return false;
+        };
+        self.open(document);
+        self.go_to_location(location);
+        true
     }
     /// Replaces the document's layer as [`Document::set_layer`] does, so the
     /// next render shows the edits.

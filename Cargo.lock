@@ -1381,6 +1381,7 @@ dependencies = [
  "pollster",
  "rayon",
  "rustc-hash 2.1.4",
+ "skrifa 0.50.0",
  "thiserror 2.0.21",
  "vello",
  "vello_common",

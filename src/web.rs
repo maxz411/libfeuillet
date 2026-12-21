@@ -1,18 +1,257 @@
 //! JavaScript bindings for a WebGPU canvas. The host owns layout, input and frame scheduling.
 
+use std::sync::Arc;
+
+use feuillet_page::peniko::{Blob, FontData};
 use wasm_bindgen::prelude::*;
+use web_sys::js_sys::{Array, Function, Object, Reflect, Uint8Array};
 use web_sys::{HtmlCanvasElement, OffscreenCanvas};
 
-use crate::kurbo::{Point, Vec2};
-use crate::{Document, LoadPdfError, wgpu};
+use crate::kurbo::{Point, Size, Vec2};
+use crate::{
+    Action, Destination, Document, Format, LayoutOptions, Location, Margins, OpenOptions,
+    OutlineEntry, Resources, wgpu,
+};
 
-pub(crate) fn document(bytes: Vec<u8>, password: Option<String>) -> Result<Document, JsError> {
-    Document::new_with_password(bytes, password.as_deref().unwrap_or_default()).map_err(|err| {
-        match err {
-            LoadPdfError::Decryption(reason) => JsError::from(reason),
-            LoadPdfError::Invalid => JsError::from(err),
+#[wasm_bindgen(typescript_custom_section)]
+const FORMAT_TYPES: &str = r#"
+/** How to open a file: its password, or these options. */
+export type Open = string | OpenOptions | undefined;
+export interface OpenOptions {
+  /** The file's format. Detected from its first bytes when left out, except Markdown, which must be named. */
+  format?: "pdf" | "djvu" | "epub" | "markdown";
+  /** For a protected PDF. */
+  password?: string;
+  /** The pages an EPUB or Markdown file is laid out into. */
+  layout?: Layout;
+  /**
+   * Reads a file a Markdown document refers to, such as an image beside it, by its path relative
+   * to the document ("images/plot.png"). Called synchronously while the file opens, once per path.
+   * Return undefined if there is none.
+   */
+  resources?: (path: string) => Uint8Array | undefined | null;
+  /** OpenType or TrueType fonts for EPUB and Markdown text. Pass at least one text face. */
+  fonts?: Uint8Array[];
+}
+/**
+ * Page size, margins and the size of normal text, in points. Missing or invalid values take
+ * the defaults (US Letter, 72 by 90 point margins, 12 point text); values are kept in range.
+ */
+export interface Layout {
+  pageWidth?: number;
+  pageHeight?: number;
+  marginTop?: number;
+  marginRight?: number;
+  marginBottom?: number;
+  marginLeft?: number;
+  fontSize?: number;
+}
+/** A position in the content that survives a relayout. Store both numbers; they are opaque. */
+export interface Location { section: number; offset: number; }
+/** A zero-based page and, when given, a point on it in points from its top left. */
+export interface Destination { page: number; x?: number; y?: number; }
+/** An area of a page in points from its top left: a jump within the document or a URL to open. */
+export interface Link { left: number; top: number; right: number; bottom: number; destination?: Destination; url?: string; }
+export interface OutlineEntry { title: string; destination?: Destination; children: OutlineEntry[]; }
+"#;
+
+/// The host's reader of the files a Markdown document refers to.
+struct HostResources(Function);
+
+impl Resources for HostResources {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        let file = self.0.call1(&JsValue::NULL, &path.into()).ok()?;
+        file.dyn_ref::<Uint8Array>().map(Uint8Array::to_vec)
+    }
+}
+
+fn get(object: &JsValue, key: &str) -> Option<JsValue> {
+    Reflect::get(object, &key.into())
+        .ok()
+        .filter(|v| !v.is_undefined() && !v.is_null())
+}
+
+pub(crate) fn layout_options(layout: &JsValue) -> LayoutOptions {
+    let number = |key| {
+        get(layout, key)
+            .and_then(|v| v.as_f64())
+            .unwrap_or(f64::NAN)
+    };
+    LayoutOptions {
+        page: Size::new(number("pageWidth"), number("pageHeight")),
+        margins: Margins {
+            top: number("marginTop"),
+            right: number("marginRight"),
+            bottom: number("marginBottom"),
+            left: number("marginLeft"),
+        },
+        font_size: number("fontSize"),
+    }
+    .normalized()
+}
+
+/// Opens a file with the host's options: a password, or an `OpenOptions`.
+pub(crate) fn document(bytes: Vec<u8>, open: Option<JsValue>) -> Result<Document, JsError> {
+    let open = open.unwrap_or_default();
+    let mut options = OpenOptions::default();
+    let password = open.as_string().unwrap_or_default();
+    options.password = &password;
+    let mut fonts = Vec::new();
+    let mut resources = None;
+    let named;
+    if open.is_object() {
+        named = get(&open, "password").and_then(|v| v.as_string());
+        if let Some(password) = &named {
+            options.password = password;
         }
+        options.format = match get(&open, "format").and_then(|v| v.as_string()).as_deref() {
+            None => None,
+            Some("pdf") => Some(Format::Pdf),
+            Some("djvu") => Some(Format::Djvu),
+            Some("epub") => Some(Format::Epub),
+            Some("markdown") => Some(Format::Markdown),
+            Some(other) => return Err(JsError::new(&format!("Unknown format {other:?}"))),
+        };
+        if let Some(layout) = get(&open, "layout") {
+            options.layout = layout_options(&layout);
+        }
+        if let Some(list) = get(&open, "fonts") {
+            for font in Array::from(&list).iter() {
+                let bytes = font
+                    .dyn_ref::<Uint8Array>()
+                    .ok_or_else(|| JsError::new("Fonts must be Uint8Arrays"))?
+                    .to_vec();
+                fonts.push(FontData::new(Blob::new(Arc::new(bytes)), 0));
+            }
+        }
+        resources = get(&open, "resources")
+            .and_then(|f| f.dyn_into::<Function>().ok())
+            .map(HostResources);
+    }
+    options.fonts = &fonts;
+    options.resources = resources.as_ref().map(|r| r as &dyn Resources);
+    Document::open(bytes, &options).map_err(JsError::from)
+}
+
+fn set(object: &Object, key: &str, value: impl Into<JsValue>) {
+    let _ = Reflect::set(object, &key.into(), &value.into());
+}
+
+fn destination(to: Destination) -> JsValue {
+    let object = Object::new();
+    set(&object, "page", to.page as f64);
+    if let Some(point) = to.point {
+        set(&object, "x", point.x);
+        set(&object, "y", point.y);
+    }
+    object.into()
+}
+
+pub(crate) fn parse_destination(value: &JsValue) -> Result<Destination, JsError> {
+    let page = get(value, "page")
+        .and_then(|v| v.as_f64())
+        .filter(|p| p.is_finite() && *p >= 0.)
+        .ok_or_else(|| JsError::new("Expected a destination with a page"))?;
+    let point = get(value, "x")
+        .and_then(|x| x.as_f64())
+        .zip(get(value, "y").and_then(|y| y.as_f64()))
+        .map(|(x, y)| Point::new(x, y))
+        .filter(|p| p.is_finite());
+    Ok(Destination {
+        page: page as usize,
+        point,
     })
+}
+
+fn outline_entries(entries: &[OutlineEntry]) -> Array {
+    entries
+        .iter()
+        .map(|entry| {
+            let object = Object::new();
+            set(&object, "title", entry.title.as_str());
+            if let Some(to) = entry.destination {
+                set(&object, "destination", destination(to));
+            }
+            set(&object, "children", outline_entries(&entry.children));
+            JsValue::from(object)
+        })
+        .collect()
+}
+
+pub(crate) fn outline(document: &Document) -> JsValue {
+    outline_entries(&document.outline()).into()
+}
+
+pub(crate) fn links(document: &Document, page: usize) -> JsValue {
+    document
+        .links(page)
+        .into_iter()
+        .map(|link| {
+            let object = Object::new();
+            set(&object, "left", link.rect.x0);
+            set(&object, "top", link.rect.y0);
+            set(&object, "right", link.rect.x1);
+            set(&object, "bottom", link.rect.y1);
+            match link.action {
+                Action::GoTo(to) => set(&object, "destination", destination(to)),
+                Action::Open(url) => set(&object, "url", url),
+            }
+            JsValue::from(object)
+        })
+        .collect::<Array>()
+        .into()
+}
+
+pub(crate) fn location(location: Location) -> JsValue {
+    let object = Object::new();
+    set(&object, "section", location.section);
+    set(&object, "offset", location.offset);
+    object.into()
+}
+
+pub(crate) fn parse_location(value: &JsValue) -> Result<Location, JsError> {
+    let number = |key| {
+        get(value, key)
+            .and_then(|v| v.as_f64())
+            .filter(|n| n.is_finite() && *n >= 0. && *n <= f64::from(u32::MAX))
+            .ok_or_else(|| JsError::new("Expected a location"))
+    };
+    Ok(Location {
+        section: number("section")? as u32,
+        offset: number("offset")? as u32,
+    })
+}
+
+pub(crate) fn layout(document: &Document) -> JsValue {
+    let Some(options) = document.layout() else {
+        return JsValue::UNDEFINED;
+    };
+    let object = Object::new();
+    set(&object, "pageWidth", options.page.width);
+    set(&object, "pageHeight", options.page.height);
+    set(&object, "marginTop", options.margins.top);
+    set(&object, "marginRight", options.margins.right);
+    set(&object, "marginBottom", options.margins.bottom);
+    set(&object, "marginLeft", options.margins.left);
+    set(&object, "fontSize", options.font_size);
+    object.into()
+}
+
+pub(crate) fn format_name(document: &Document) -> &'static str {
+    match document.format() {
+        Format::Pdf => "pdf",
+        Format::Djvu => "djvu",
+        Format::Epub => "epub",
+        Format::Markdown => "markdown",
+    }
+}
+
+pub(crate) fn page_size(document: &Document, page: usize) -> Result<Vec<f64>, JsError> {
+    if page >= document.page_count() {
+        return Err(JsError::new("Page index out of range"));
+    }
+    let size = document.page_size(page);
+    Ok(vec![size.width, size.height])
 }
 
 // Worker TypeScript libraries intentionally omit window-only constructors.
@@ -27,7 +266,7 @@ extern "C" {
     pub type Canvas;
 }
 
-/// A PDF viewer for an HTML canvas or an OffscreenCanvas in a worker.
+/// A document viewer for an HTML canvas or an OffscreenCanvas in a worker.
 #[wasm_bindgen]
 pub struct Viewer {
     viewer: crate::Viewer,
@@ -54,9 +293,9 @@ impl Viewer {
     pub async fn create(
         canvas: Canvas,
         bytes: Vec<u8>,
-        password: Option<String>,
+        #[wasm_bindgen(unchecked_optional_param_type = "Open")] open: Option<JsValue>,
     ) -> Result<Viewer, JsError> {
-        let document = document(bytes, password)?;
+        let document = document(bytes, open)?;
         // Acquiring a WebGPU context permanently selects the canvas's context
         // type. Keep it available to Canvas 2D if no GPU device can be opened.
         let instance = wgpu::Instance::default();
@@ -108,9 +347,81 @@ impl Viewer {
         })
     }
 
-    /// Replace the PDF, keeping the canvas, device and current zoom.
-    pub fn open(&mut self, bytes: Vec<u8>, password: Option<String>) -> Result<(), JsError> {
-        self.viewer.open(document(bytes, password)?);
+    /// Replace the document, keeping the canvas, device and current zoom.
+    pub fn open(
+        &mut self,
+        bytes: Vec<u8>,
+        #[wasm_bindgen(unchecked_optional_param_type = "Open")] open: Option<JsValue>,
+    ) -> Result<(), JsError> {
+        self.viewer.open(document(bytes, open)?);
+        Ok(())
+    }
+
+    /// The format of the open document.
+    #[wasm_bindgen(
+        getter,
+        unchecked_return_type = "\"pdf\" | \"djvu\" | \"epub\" | \"markdown\""
+    )]
+    pub fn format(&self) -> String {
+        format_name(self.viewer.document()).into()
+    }
+
+    /// An EPUB or Markdown document's layout; undefined when the pages are the file's own.
+    #[wasm_bindgen(getter, unchecked_return_type = "Layout | undefined")]
+    pub fn layout(&self) -> JsValue {
+        layout(self.viewer.document())
+    }
+
+    /// Lay an EPUB or Markdown document out again, keeping what is at the top of the canvas
+    /// there. Returns false, changing nothing, when the pages are the file's own.
+    pub fn relayout(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Layout")] layout: JsValue,
+    ) -> bool {
+        self.viewer.relayout(&layout_options(&layout))
+    }
+
+    /// A page's width and height in points.
+    #[wasm_bindgen(js_name = pageSize)]
+    pub fn page_size(&self, page: usize) -> Result<Vec<f64>, JsError> {
+        page_size(self.viewer.document(), page)
+    }
+
+    /// The table of contents.
+    #[wasm_bindgen(unchecked_return_type = "OutlineEntry[]")]
+    pub fn outline(&self) -> JsValue {
+        outline(self.viewer.document())
+    }
+
+    /// A page's links, later ones on top where they overlap.
+    #[wasm_bindgen(unchecked_return_type = "Link[]")]
+    pub fn links(&self, page: usize) -> JsValue {
+        links(self.viewer.document(), page)
+    }
+
+    /// What is at the top of the canvas, to come back to with goToLocation, also after relayout.
+    #[wasm_bindgen(unchecked_return_type = "Location")]
+    pub fn location(&self) -> JsValue {
+        location(self.viewer.location())
+    }
+
+    /// Scroll a location to the top of the canvas.
+    #[wasm_bindgen(js_name = goToLocation)]
+    pub fn go_to_location(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Location")] to: JsValue,
+    ) -> Result<(), JsError> {
+        self.viewer.go_to_location(parse_location(&to)?);
+        Ok(())
+    }
+
+    /// Scroll a destination, such as a link's or an outline entry's, to the top of the canvas.
+    #[wasm_bindgen(js_name = goToDestination)]
+    pub fn go_to_destination(
+        &mut self,
+        #[wasm_bindgen(unchecked_param_type = "Destination")] to: JsValue,
+    ) -> Result<(), JsError> {
+        self.viewer.go_to_destination(parse_destination(&to)?);
         Ok(())
     }
 

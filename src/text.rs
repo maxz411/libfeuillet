@@ -1,5 +1,6 @@
 //! Collect the text layer in drawing order, using the same transform as the scene.
-use crate::{Document, device::UNITS_PER_EM, document::interpret};
+use crate::document::{Content, PdfDocument, interpret};
+use crate::{Document, device::UNITS_PER_EM};
 use hayro_interpret::font::{Glyph, GlyphRun};
 use hayro_interpret::hayro_cmap::{BfString, WritingMode};
 use hayro_interpret::util::x_y_advances;
@@ -11,13 +12,26 @@ use vello::kurbo::{Affine, BezPath, Point, Rect, Vec2};
 pub use feuillet_page::{TextGlyph, TextLayer, TextLine};
 
 impl Document {
-    /// Lines in drawing order. Fonts without a Unicode mapping may yield no text.
+    /// The page's lines: in drawing order for a PDF, where fonts without a
+    /// Unicode mapping may yield no text.
     pub fn text_lines(&self, page: usize) -> Vec<TextLine> {
         self.text_layer(page).lines
     }
 
-    /// Text and image coverage in a single interpretation of the page.
+    /// The page's text and how much of it images cover. A PDF's lines are in
+    /// drawing order and come from one interpretation of the page; other
+    /// formats give their own text, in reading order.
     pub fn text_layer(&self, page: usize) -> TextLayer {
+        match &self.content {
+            Content::Pdf(pdf) => pdf.text_layer(page),
+            Content::Laid(laid) => laid.source.text(page),
+        }
+    }
+}
+
+impl PdfDocument {
+    /// Text and image coverage in a single interpretation of the page.
+    pub(crate) fn text_layer(&self, page: usize) -> TextLayer {
         let bounds = self.page_size(page).to_rect();
         let mut device = TextDevice {
             bounds,
