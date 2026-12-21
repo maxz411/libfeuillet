@@ -163,13 +163,16 @@ impl<'a> Navigator<'a> {
     }
 
     /// An explicit destination array, a named one, or a dictionary holding
-    /// one in `/D`.
+    /// one of those in `/D`.
     fn destination(&self, dest: Object<'a>) -> Option<Destination> {
         match dest {
             Object::Array(array) => self.explicit(&array),
             Object::Name(name) => self.named(name.as_ref()),
             Object::String(name) => self.named(name.as_bytes()),
-            Object::Dict(dict) => self.destination(dict.get::<Object<'_>>(D)?),
+            Object::Dict(dict) => match dict.get::<Object<'_>>(D)? {
+                Object::Dict(_) => None,
+                inner => self.destination(inner),
+            },
             _ => None,
         }
     }
@@ -212,25 +215,48 @@ impl<'a> Navigator<'a> {
             Some(Object::Number(n)) => Some(n.as_f64()),
             _ => None,
         };
-        let crop = p.intersected_crop_box().to_kurbo();
-        let (left, top) = match kind.as_slice() {
+        // The coordinates it gives, in PDF space: x then y.
+        let (xs, ys): (Vec<f64>, Vec<f64>) = match kind.as_slice() {
             b"XYZ" => {
                 let left = number(rest.next());
-                (left, number(rest.next()))
+                (
+                    left.into_iter().collect(),
+                    number(rest.next()).into_iter().collect(),
+                )
             }
-            b"FitH" | b"FitBH" => (None, number(rest.next())),
+            b"FitH" | b"FitBH" => (vec![], number(rest.next()).into_iter().collect()),
+            b"FitV" | b"FitBV" => (number(rest.next()).into_iter().collect(), vec![]),
             b"FitR" => {
-                let left = number(rest.next());
-                let _bottom = rest.next();
-                let _right = rest.next();
-                (left, number(rest.next()))
+                let [left, bottom, right, top] = [(); 4].map(|()| number(rest.next()));
+                (
+                    left.into_iter().chain(right).collect(),
+                    bottom.into_iter().chain(top).collect(),
+                )
             }
-            _ => (None, None),
+            _ => (vec![], vec![]),
         };
-        let point = top.map(|top| {
+        // The displayed top left of what it gives, an axis it leaves out
+        // spanning the page.
+        let point = (!xs.is_empty() || !ys.is_empty()).then(|| {
+            let crop = p.intersected_crop_box().to_kurbo();
+            let span = |given: Vec<f64>, low: f64, high: f64| {
+                if given.is_empty() {
+                    vec![low, high]
+                } else {
+                    given
+                }
+            };
+            let xs = span(xs, crop.x0, crop.x1);
+            let ys = span(ys, crop.y0, crop.y1);
             let to_page: Affine = p.initial_transform(true).to_kurbo();
             let (w, h) = p.render_dimensions();
-            let at = to_page * Point::new(left.unwrap_or(crop.x0), top);
+            let mut at = Point::new(f64::INFINITY, f64::INFINITY);
+            for &x in &xs {
+                for &y in &ys {
+                    let corner = to_page * Point::new(x, y);
+                    at = Point::new(at.x.min(corner.x), at.y.min(corner.y));
+                }
+            }
             Point::new(at.x.clamp(0., w.into()), at.y.clamp(0., h.into()))
         });
         Some(Destination {

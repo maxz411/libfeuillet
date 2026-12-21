@@ -353,6 +353,29 @@ fn draws_glyph_runs_paths_and_clips() {
     assert!(differs < 200, "{differs} channels differ");
 }
 
+/// Zoomed in, going to a point off to the side brings it into view; going
+/// to one already in view moves only down.
+#[test]
+fn goes_to_a_destination_across() {
+    let (document, _) = document();
+    let mut viewer = CpuViewer::new(document);
+    viewer.resize(200, 300);
+    viewer.zoom_to(4., Point::ZERO);
+    let green =
+        |viewer: &mut CpuViewer, x| near(pixel(viewer.render().unwrap(), 200, x, 40), [0, 160, 0]);
+    // The stroke runs from x 20 to the clip at 100, at y 200.
+    viewer.go_to_destination(Destination {
+        page: 0,
+        point: Some(Point::new(60., 190.)),
+    });
+    assert!(green(&mut viewer, 20) && !green(&mut viewer, 180));
+    viewer.go_to_destination(Destination {
+        page: 0,
+        point: Some(Point::new(80., 190.)),
+    });
+    assert!(green(&mut viewer, 20) && !green(&mut viewer, 180));
+}
+
 #[test]
 fn draws_pictures_at_the_reduction_shown() {
     let (document, picture) = document();
@@ -523,6 +546,11 @@ fn linked_pdf() -> Vec<u8> {
             .into(),
         "<< /Type /Annot /Subtype /Text /Rect [10 100 30 120] >>".into(),
     ];
+    pdf(&objects)
+}
+
+/// A PDF of these objects, the first its catalog.
+fn pdf(objects: &[String]) -> Vec<u8> {
     let mut pdf = "%PDF-1.7\n".to_string();
     let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
     for (i, object) in objects.iter().enumerate() {
@@ -535,6 +563,41 @@ fn linked_pdf() -> Vec<u8> {
         pdf.len()
     ));
     pdf.into_bytes()
+}
+
+/// Destinations on a rotated page come out as the displayed top left of
+/// what they give, and a `/D` that loops back on itself leads nowhere.
+#[test]
+fn reads_destinations_on_a_rotated_page() {
+    let document = Document::new(pdf(&[
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Annots [5 0 R 6 0 R 7 0 R] >>"
+            .into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 300 200] /Rotate 90 >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [10 250 60 270] /Dest [4 0 R /FitR 50 20 150 80] >>"
+            .into(),
+        "<< /Type /Annot /Subtype /Link /Rect [10 200 60 220] /Dest [4 0 R /FitV 100] >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [10 150 60 170] /A << /S /GoTo /D 8 0 R >> >>".into(),
+        "<< /D 8 0 R >>".into(),
+    ]))
+    .unwrap();
+    // The page turns a quarter clockwise: PDF y is displayed x, PDF x is
+    // displayed y.
+    let actions: Vec<_> = document.links(0).into_iter().map(|l| l.action).collect();
+    assert_eq!(
+        actions,
+        [
+            Action::GoTo(Destination {
+                page: 1,
+                point: Some(Point::new(20., 50.)),
+            }),
+            Action::GoTo(Destination {
+                page: 1,
+                point: Some(Point::new(0., 100.)),
+            }),
+        ]
+    );
 }
 
 #[test]
@@ -584,4 +647,30 @@ fn reads_a_pdfs_links_and_outline() {
             point: None,
         })
     );
+}
+
+/// An EPUB or Markdown file with no face to set its text in fails to open,
+/// rather than opening with all its text missing.
+#[cfg(feature = "markdown")]
+#[test]
+fn refuses_a_reflowed_book_with_no_fonts() {
+    use feuillet::{OpenError, OpenOptions};
+    let options = OpenOptions {
+        format: Some(Format::Markdown),
+        ..Default::default()
+    };
+    let opened = Document::open(b"# Notes\n\nText.\n".to_vec(), &options);
+    if cfg!(feature = "system-fonts") {
+        assert!(opened.is_ok());
+    } else {
+        assert!(matches!(opened, Err(OpenError::Unsupported(_))));
+    }
+    let tuffy: &[u8] = include_bytes!("../flow/tests/fonts/Tuffy.ttf");
+    let fonts = [FontData::new(Blob::new(Arc::new(tuffy.to_vec())), 0)];
+    let options = OpenOptions {
+        fonts: &fonts,
+        ..options
+    };
+    let document = Document::open(b"# Notes\n\nText.\n".to_vec(), &options).unwrap();
+    assert!(document.page_count() > 0);
 }

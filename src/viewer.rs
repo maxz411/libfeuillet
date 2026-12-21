@@ -31,6 +31,10 @@ pub struct Viewport<T> {
     zoom: f64,
     scroll: Vec2,
     shown: Option<((u32, u32), f64, Vec2)>,
+    /// The location a relayout went to, kept until the user moves so that
+    /// the next relayout starts from it, not from where the end of the
+    /// document clamped the view.
+    anchor: Option<Location>,
 }
 
 fn edit_page(edit: &Edit) -> usize {
@@ -53,6 +57,7 @@ impl<T> Viewport<T> {
             zoom: 1.,
             scroll: Vec2::ZERO,
             shown: None,
+            anchor: None,
         }
     }
     pub fn page_count(&self) -> usize {
@@ -100,6 +105,7 @@ impl<T> Viewport<T> {
         self.document = document;
         self.shown = None;
         self.scroll = Vec2::ZERO;
+        self.anchor = None;
     }
 
     /// Sets the size of the viewport, and so of the rendered texture, in pixels.
@@ -119,6 +125,7 @@ impl<T> Viewport<T> {
             return;
         }
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
+        self.anchor = None;
         let under_anchor = (anchor.to_vec2() - self.logical_origin()) / self.zoom;
         self.zoom = zoom;
         self.scroll = under_anchor * zoom - anchor.to_vec2();
@@ -138,6 +145,7 @@ impl<T> Viewport<T> {
             return;
         }
         self.scroll += delta;
+        self.anchor = None;
         self.clamp_scroll();
     }
 
@@ -153,6 +161,7 @@ impl<T> Viewport<T> {
     pub fn go_to(&mut self, page: usize) {
         if let Some(page) = self.pages.get(page) {
             self.scroll.y = page.y0 * self.zoom;
+            self.anchor = None;
             self.clamp_scroll();
         }
     }
@@ -171,13 +180,22 @@ impl<T> Viewport<T> {
     }
 
     /// Scrolls a destination to the top of the viewport: its point, or the
-    /// top of its page.
+    /// top of its page. A point left or right of the viewport is brought to
+    /// its left edge; one already in view keeps its place across.
     pub fn go_to_destination(&mut self, to: Destination) {
         if let Some(page) = self.pages.get(to.page) {
             let y = to
                 .point
                 .map_or(0., |point| point.y.clamp(0., page.height()));
             self.scroll.y = (page.y0 + y) * self.zoom;
+            if let Some(point) = to.point {
+                let x = (page.x0 + point.x.clamp(0., page.width())) * self.zoom
+                    + self.logical_origin().x;
+                if !(0. ..f64::from(self.size.0)).contains(&x) {
+                    self.scroll.x += x;
+                }
+            }
+            self.anchor = None;
             self.clamp_scroll();
         }
     }
@@ -190,7 +208,14 @@ impl<T> Viewport<T> {
     /// The document laid out on other pages, for [`Viewer::relayout`] and
     /// [`CpuViewer::relayout`](crate::CpuViewer::relayout).
     pub(crate) fn relaid(&self, options: &LayoutOptions) -> Option<(Document, Location)> {
-        Some((self.document.relaid(options)?, self.location()))
+        let location = self.anchor.unwrap_or_else(|| self.location());
+        Some((self.document.relaid(options)?, location))
+    }
+
+    /// Goes to the location a relayout kept, and holds on to it.
+    pub(crate) fn go_to_anchor(&mut self, location: Location) {
+        self.go_to_location(location);
+        self.anchor = Some(location);
     }
 
     fn key(&self) -> ((u32, u32), f64, Vec2) {
@@ -357,7 +382,7 @@ impl Viewer {
             return false;
         };
         self.open(document);
-        self.go_to_location(location);
+        self.go_to_anchor(location);
         true
     }
     /// Replaces the document's layer as [`Document::set_layer`] does, so the

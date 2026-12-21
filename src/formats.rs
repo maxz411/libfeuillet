@@ -31,7 +31,9 @@ pub struct OpenOptions<'a> {
     pub resources: Option<&'a dyn Resources>,
     /// The host's fonts for EPUB and Markdown text, tried after the fonts a
     /// book embeds and before the system's. A browser host passes at least
-    /// one text face; a native host needn't pass any.
+    /// one text face; a native host needn't pass any with `system-fonts`. A
+    /// book left with no face to set its text in is
+    /// [`OpenError::Unsupported`].
     pub fonts: &'a [FontData],
 }
 
@@ -181,22 +183,36 @@ pub(crate) fn source(
         #[cfg(feature = "djvu")]
         Format::Djvu => crate::djvu::open(bytes),
         #[cfg(feature = "epub")]
-        Format::Epub => Ok(feuillet_flow::layout(
-            Arc::new(feuillet_epub::Epub::open(bytes)?),
-            &options.layout,
-            options.fonts,
-        )),
+        Format::Epub => reflow(Arc::new(feuillet_epub::Epub::open(bytes)?), options),
         #[cfg(feature = "markdown")]
-        Format::Markdown => Ok(feuillet_flow::layout(
+        Format::Markdown => reflow(
             Arc::new(feuillet_markdown::Markdown::parse(
                 &bytes,
                 options.resources,
             )),
-            &options.layout,
-            options.fonts,
-        )),
+            options,
+        ),
         format => Err(OpenError::Unsupported(format!("{format:?} isn't built in"))),
     }
+}
+
+/// Lays out an EPUB or Markdown document, refusing one whose text would
+/// have no face to be set in.
+#[cfg(any(feature = "epub", feature = "markdown"))]
+fn reflow(
+    content: Arc<dyn feuillet_flow::Content>,
+    options: &OpenOptions<'_>,
+) -> Result<Arc<dyn Source>, OpenError> {
+    if !feuillet_flow::has_faces(&*content, options.fonts) {
+        return Err(OpenError::Unsupported(
+            "no fonts to set the text in: pass fonts, or build with system-fonts".into(),
+        ));
+    }
+    Ok(feuillet_flow::layout(
+        content,
+        &options.layout,
+        options.fonts,
+    ))
 }
 
 #[cfg(test)]

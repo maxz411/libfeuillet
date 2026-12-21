@@ -97,6 +97,17 @@ pub struct Heading {
     pub children: Vec<Heading>,
 }
 
+/// Whether `content` would have a face to set its text in: one it embeds,
+/// one of the host's `fonts`, or, with `system-fonts`, the system's.
+pub fn has_faces(content: &dyn Content, fonts: &[FontData]) -> bool {
+    fonts::Fonts::new(&content.fonts(), fonts)
+        .context
+        .collection
+        .family_names()
+        .next()
+        .is_some()
+}
+
 /// Lays a document out into pages.
 ///
 /// `fonts` are the host's own, used after the document's embedded fonts and

@@ -46,7 +46,7 @@ impl CpuViewer {
             return false;
         };
         self.open(document);
-        self.go_to_location(location);
+        self.go_to_anchor(location);
         true
     }
 

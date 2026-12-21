@@ -160,7 +160,10 @@ bool feuillet_permissions(const FeuilletDocument *document, uint32_t *permission
 // Formats other than PDF. Everything above works on a document of any format:
 // pages, snapshots and text are the same calls. PDF is always built in; DjVu,
 // EPUB and Markdown each need libfeuillet built with their cargo feature
-// (djvu, epub, markdown), and fail to open as unsupported without it.
+// (djvu, epub, markdown), and fail to open as unsupported without it. The C
+// API passes no fonts of its own, so EPUB and Markdown also need the
+// system-fonts feature, unless a book embeds its fonts: a file left with no
+// font to set its text in fails to open as unsupported.
 typedef enum {
     FEUILLET_FORMAT_DETECT, FEUILLET_FORMAT_PDF, FEUILLET_FORMAT_DJVU, FEUILLET_FORMAT_EPUB,
     FEUILLET_FORMAT_MARKDOWN
@@ -204,7 +207,8 @@ typedef struct {
     FeuilletResourceReader read_resource;
 } FeuilletOpenOptions;
 // PASSWORD: a PDF's password is missing or incorrect. UNSUPPORTED: the format
-// isn't recognised or isn't built in. PROTECTED: an EPUB with DRM, which is
+// isn't recognised or isn't built in, or an EPUB or Markdown file has no font
+// to set its text in. PROTECTED: an EPUB with DRM, which is
 // never decrypted. FIXED_LAYOUT: a fixed-layout EPUB whose pages aren't
 // single images. DAMAGED: anything else, including null bytes.
 typedef enum {

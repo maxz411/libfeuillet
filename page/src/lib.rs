@@ -187,7 +187,7 @@ impl Location {
         };
         Self {
             section: page.min(u32::MAX as usize) as u32,
-            offset: ((fraction * 65536.) as u32).min(65535),
+            offset: ((fraction * 65536.).round() as u32).min(65535),
         }
     }
 
