@@ -51,7 +51,7 @@ use feuillet_page::{Format, Resources};
 
 /// A parsed Markdown file.
 pub struct Markdown {
-    section: Section,
+    section: Arc<Section>,
     title: Option<String>,
     contents: Vec<Heading>,
     images: HashMap<Arc<str>, Arc<[u8]>>,
@@ -66,7 +66,7 @@ impl Markdown {
         let text = lossy(source);
         let built = builder::build(&text, resources);
         Self {
-            section: built.section,
+            section: Arc::new(built.section),
             title: built.title,
             contents: built.contents,
             images: built.images,
@@ -89,7 +89,7 @@ impl Content for Markdown {
         1
     }
 
-    fn section(&self, _index: usize) -> Section {
+    fn section(&self, _index: usize) -> Arc<Section> {
         self.section.clone()
     }
 

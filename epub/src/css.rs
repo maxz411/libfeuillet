@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use feuillet_flow::tree::{
-    Break, BreakInside, Direction, Family, FontStyle, Generic, Length, LineHeight, Rgba, Style,
-    TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Break, BreakInside, CellAlign, Direction, Family, FontStyle, Generic, Length, LineHeight, Rgba,
+    Style, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 use simplecss::Declaration;
 
@@ -673,6 +673,9 @@ impl Computed {
                 letter_spacing: p.letter_spacing,
                 word_spacing: p.word_spacing,
                 white_space: p.white_space,
+                // Cells inherit it from their row and row group, as the
+                // user agent's `td, th { vertical-align: inherit }` does.
+                cell_align: p.cell_align,
                 direction: p.direction,
                 language: p.language.clone(),
                 orphans: p.orphans,
@@ -861,6 +864,13 @@ impl Computed {
                 }
             }
             "vertical-align" => {
+                // A cell takes it as where its content sits in the row.
+                s.cell_align = match keyword.as_str() {
+                    "top" | "text-top" => CellAlign::Top,
+                    "middle" => CellAlign::Middle,
+                    "bottom" | "text-bottom" => CellAlign::Bottom,
+                    _ => CellAlign::Baseline,
+                };
                 s.vertical_align = match keyword.as_str() {
                     "sub" => VerticalAlign::Sub,
                     "super" => VerticalAlign::Super,
@@ -1094,7 +1104,10 @@ impl Computed {
             "letter-spacing" => s.letter_spacing = f.letter_spacing,
             "word-spacing" => s.word_spacing = f.word_spacing,
             "white-space" => s.white_space = f.white_space,
-            "vertical-align" => s.vertical_align = f.vertical_align,
+            "vertical-align" => {
+                s.vertical_align = f.vertical_align;
+                s.cell_align = f.cell_align;
+            }
             "direction" => s.direction = f.direction,
             "margin" => s.margin = f.margin,
             "padding" => s.padding = f.padding,

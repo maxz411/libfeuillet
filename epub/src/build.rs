@@ -132,6 +132,14 @@ impl<'a> Builder<'a> {
                 out += &format!("text-align:{align};");
             }
         }
+        if let Some(valign) = e.attr("valign")
+            && matches!(local, "td" | "th" | "tr" | "thead" | "tbody" | "tfoot")
+        {
+            let valign = valign.trim().to_ascii_lowercase();
+            if matches!(valign.as_str(), "top" | "middle" | "bottom" | "baseline") {
+                out += &format!("vertical-align:{valign};");
+            }
+        }
         if let Some(color) = e.attr("bgcolor") {
             out += &format!("background-color:{color};");
         }

@@ -18,8 +18,8 @@ use crate::flow::{Anchor, Decoration, Flow, Fragment, Gap, Item, Line, Slice};
 use crate::fonts::{Fonts, families, font_style};
 use crate::image::Image;
 use crate::tree::{
-    Body, Direction, Display, Element, Length, LineHeight, Marker, Node, Rgba, Style, Target,
-    TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Body, CellAlign, Direction, Display, Element, Length, LineHeight, Marker, Node, Rgba, Style,
+    Target, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 
 #[cfg(feature = "math")]
@@ -180,6 +180,8 @@ pub(crate) struct Builder {
     fragments: Vec<(Arc<str>, f64)>,
     /// The margins placed before the first content.
     leading: Option<Margin>,
+    /// The first line's baseline, for a table cell's baseline alignment.
+    first_baseline: Option<f64>,
 }
 
 struct OpenBox {
@@ -465,6 +467,7 @@ impl Builder {
                 }
             }
             let baseline = top + f64::from(metrics.baseline);
+            self.first_baseline.get_or_insert(baseline);
             let mut item = paragraph.line_item(cx, &line, x, top, slice);
             if index == 0 {
                 self.draw_markers(cx, &mut item, baseline);
@@ -748,9 +751,29 @@ impl Builder {
             if cell.rows == 1 {
                 heights[cell.row] = heights[cell.row].max(height);
             }
-            laid.push((builder.flow, height, insets));
+            // From the top of the cell's box.
+            let baseline = insets[0] + builder.first_baseline.unwrap_or(builder.y);
+            laid.push((builder.flow, height, insets, baseline));
         }
-        for (cell, (_, height, _)) in grid.cells.iter().zip(&laid) {
+        // Baseline-aligned cells share their first row's baseline, which can
+        // make the row taller.
+        let mut baselines = vec![None::<f64>; grid.rows.len()];
+        for (cell, (_, _, _, baseline)) in grid.cells.iter().zip(&laid) {
+            if cell.element.style.cell_align == CellAlign::Baseline {
+                let row = &mut baselines[cell.row];
+                *row = Some(row.map_or(*baseline, |row| row.max(*baseline)));
+            }
+        }
+        for (cell, (_, height, _, baseline)) in grid.cells.iter().zip(&laid) {
+            if let (CellAlign::Baseline, 1, Some(row)) = (
+                cell.element.style.cell_align,
+                cell.rows,
+                baselines[cell.row],
+            ) {
+                heights[cell.row] = heights[cell.row].max(row - baseline + height);
+            }
+        }
+        for (cell, (_, height, _, _)) in grid.cells.iter().zip(&laid) {
             if cell.rows > 1 {
                 let rows = cell.row..(cell.row + cell.rows).min(heights.len());
                 let have: f64 = heights[rows.clone()].iter().sum();
@@ -791,7 +814,7 @@ impl Builder {
                     background: Some(color(background)),
                 });
             }
-            for (cell, (_, _, _)) in grid.cells.iter().zip(&laid) {
+            for cell in &grid.cells {
                 if cell.row == index {
                     spanned_until = spanned_until.max(cell.row + cell.rows);
                 }
@@ -813,13 +836,20 @@ impl Builder {
             };
         }
         self.gap = Gap::Auto;
-        for (cell, (flow, _, insets)) in grid.cells.iter().zip(laid) {
+        for (cell, (flow, height, insets, baseline)) in grid.cells.iter().zip(laid) {
             let x0 = table_x + column_x[cell.column];
             let x1 = table_x + column_x[cell.column + cell.columns];
             let last_row = (cell.row + cell.rows).min(grid.rows.len());
             let y0 = row_y[cell.row];
             let y1 = row_y[last_row];
             let cell_style = &cell.element.style;
+            let room = (y1 - y0 - height).max(0.);
+            let shift = match cell_style.cell_align {
+                CellAlign::Top => 0.,
+                CellAlign::Middle => room / 2.,
+                CellAlign::Bottom => room,
+                CellAlign::Baseline => baselines[cell.row].map_or(0., |row| row - baseline),
+            };
             let borders = match &edges {
                 Some(edges) => edges.cell_borders(cell, &grid),
                 None => [0, 1, 2, 3].map(|side| {
@@ -852,8 +882,12 @@ impl Builder {
                     y: y0,
                 });
             }
-            self.flow
-                .absorb(flow, x0 + insets[3], y0 + insets[0], row_slices[cell.row]);
+            self.flow.absorb(
+                flow,
+                x0 + insets[3],
+                y0 + insets[0] + shift,
+                row_slices[cell.row],
+            );
         }
         self.y = row_y[grid.rows.len()];
         if let Some(index) = open.decoration {

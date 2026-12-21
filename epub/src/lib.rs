@@ -498,24 +498,24 @@ impl Content for Epub {
         self.book.sections.len().max(1)
     }
 
-    fn section(&self, index: usize) -> Section {
+    fn section(&self, index: usize) -> Arc<Section> {
         let Some(item) = self.book.sections.get(index) else {
-            return Section::default();
+            return Arc::default();
         };
         if let Some(page) = &item.fixed {
-            return page.section();
+            return Arc::new(page.section());
         }
         let Some(bytes) = self.read(&item.path) else {
-            return Section::default();
+            return Arc::default();
         };
         let (text, base) = dom::decode(&bytes);
         let dom = dom::parse(&text, base);
         let sheets = self.stylesheets(&dom, &item.path);
         let cascade = cascade::Cascade::new(&sheets);
-        Section {
+        Arc::new(Section {
             nodes: build::Builder::new(&dom, &cascade, &self.book, &item.path).build(),
             page: None,
-        }
+        })
     }
 
     fn resource(&self, source: &str) -> Option<Arc<[u8]>> {

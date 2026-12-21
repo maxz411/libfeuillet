@@ -385,7 +385,9 @@ fn a_table_breaks_between_rows_across_pages() {
     let text = layer
         .lines
         .iter()
-        .find(|l| l.bounds.y0 == label.bounds.y0 && l.text != "row_1")
+        .find(|l| {
+            l.bounds.y0 < label.bounds.y1 && l.bounds.y1 > label.bounds.y0 && l.text != "row_1"
+        })
         .unwrap();
     assert!(label.bounds.x1 < text.bounds.x0);
     assert!(text.bounds.x0 < 120., "{:?}", text.bounds);
@@ -397,6 +399,69 @@ fn a_table_breaks_between_rows_across_pages() {
         .filter(|op| matches!(op, Op::Rect { .. }))
         .count();
     assert!(rects > 10);
+}
+
+#[test]
+fn cells_sit_in_their_row_as_their_alignment_says() {
+    use feuillet_flow::tree::CellAlign;
+    let cell = |words: &str, at, align, size: f32| {
+        element(
+            Display::TableCell {
+                columns: 1,
+                rows: 1,
+            },
+            style(|s| {
+                s.cell_align = align;
+                s.font_size = size;
+            }),
+            vec![text(words, at)],
+        )
+    };
+    let row = element(
+        Display::TableRow { header: false },
+        Arc::new(Style::default()),
+        vec![
+            cell(&words(30, 3), 0, CellAlign::Top, 16.),
+            cell("top", 40, CellAlign::Top, 16.),
+            cell("middle", 50, CellAlign::Middle, 16.),
+            cell("bottom", 60, CellAlign::Bottom, 16.),
+            cell("big", 70, CellAlign::Baseline, 32.),
+            cell("base", 80, CellAlign::Baseline, 16.),
+        ],
+    );
+    let table = element(
+        Display::Table { collapse: false },
+        Arc::new(Style::default()),
+        vec![row],
+    );
+    let source = lay_out(book(vec![vec![table]]), &options());
+    let layer = source.text(0);
+    let line = |text: &str| layer.lines.iter().find(|l| l.text == text).unwrap().bounds;
+    let first = layer.lines.first().unwrap().bounds;
+    let last = layer
+        .lines
+        .iter()
+        .rfind(|l| l.bounds.x0 < first.x1)
+        .unwrap()
+        .bounds;
+    assert!(
+        last.y0 > first.y0 + 30.,
+        "the first cell is tallest: {first:?} {last:?}"
+    );
+    let (top, middle, bottom) = (line("top"), line("middle"), line("bottom"));
+    assert!((top.y0 - first.y0).abs() < 0.5, "{top:?}");
+    assert!((bottom.y1 - last.y1).abs() < 0.5, "{bottom:?}");
+    let centre = (first.y0 + last.y1) / 2.;
+    assert!(
+        ((middle.y0 + middle.y1) / 2. - centre).abs() < 1.,
+        "{middle:?}"
+    );
+    // Baselines line up: the small text's bottom sits near the big one's.
+    let (big, base) = (line("big"), line("base"));
+    assert!(
+        base.y1 < big.y1 && big.y1 - base.y1 < 4.,
+        "{big:?} {base:?}"
+    );
 }
 
 #[test]

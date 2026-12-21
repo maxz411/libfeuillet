@@ -68,7 +68,9 @@ pub struct Text {
     /// [`Location`](feuillet_page::Location): a place `n` bytes into `text`
     /// is at offset `source.start + min(n, source.len())`. Sources are
     /// Markdown or XHTML files, where text and source agree byte for byte
-    /// except at escapes and entities.
+    /// except at escapes and entities. An empty range marks text that isn't
+    /// in the file (alt text, generated markers and titles): locations skip
+    /// it.
     pub source: Range<u32>,
 }
 
@@ -216,6 +218,11 @@ pub struct Style {
     pub word_spacing: f32,
     pub white_space: WhiteSpace,
     pub vertical_align: VerticalAlign,
+    /// Where a table cell's content sits in its row when the row is taller.
+    /// Read on cells only; CSS's `vertical-align` on a cell, which a cell
+    /// inherits from its row and row group (`middle` unless they say
+    /// otherwise).
+    pub cell_align: CellAlign,
     pub direction: Direction,
     /// The content's language as a BCP 47 tag (`lang`, `xml:lang`), for
     /// shaping and line breaking.
@@ -268,6 +275,7 @@ impl Default for Style {
             word_spacing: 0.,
             white_space: WhiteSpace::Normal,
             vertical_align: VerticalAlign::Baseline,
+            cell_align: CellAlign::Middle,
             direction: Direction::Ltr,
             language: None,
             margin: [Length::Px(0.); 4],
@@ -378,6 +386,17 @@ pub enum VerticalAlign {
     Super,
     /// An image or formula centered on the middle of the text's x-height.
     Middle,
+}
+
+/// Where a table cell's content sits in its row.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum CellAlign {
+    Top,
+    Middle,
+    Bottom,
+    /// The first line's baseline lines up with the other baseline-aligned
+    /// cells' of the row; a cell without lines aligns its content's bottom.
+    Baseline,
 }
 
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]

@@ -39,9 +39,10 @@ pub trait Content: Send + Sync {
 
     /// A section's styled tree. Called once per section for each layout, in
     /// any order and concurrently, so an implementation can parse sections
-    /// on the layout's threads and keep none of them. A section that fails
-    /// to parse is an empty one. `index` is below [`Content::section_count`].
-    fn section(&self, index: usize) -> Section;
+    /// on the layout's threads and keep none of them, or keep them and hand
+    /// out the same `Arc` to every relayout. A section that fails to parse
+    /// is an empty one. `index` is below [`Content::section_count`].
+    fn section(&self, index: usize) -> Arc<Section>;
 
     /// The encoded bytes of the file an [`Image`](tree::Image) names, or
     /// `None` if it is missing. The layout decodes them when the page is
@@ -64,8 +65,9 @@ pub trait Content: Send + Sync {
 /// An embedded font and what the document calls it.
 #[derive(Clone)]
 pub struct FontFace {
-    /// The family name the document's styles use for it (`@font-face`'s
-    /// `font-family`), which need not be the name inside the font.
+    /// The family name the document's styles use for it: `@font-face`'s
+    /// `font-family`, which need not be the name inside the font, or for an
+    /// embedded font no `@font-face` declares, the family name inside it.
     pub family: Arc<str>,
     /// The weight and style the document declares for the face, or `None` to
     /// take them from the font.
@@ -192,7 +194,7 @@ fn lay_out_section(
     let section = if index < content.section_count() {
         content.section(index)
     } else {
-        Section::default()
+        Arc::default()
     };
     let fixed = section
         .page

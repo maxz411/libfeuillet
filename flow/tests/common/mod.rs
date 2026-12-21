@@ -31,8 +31,8 @@ impl Content for Book {
     fn section_count(&self) -> usize {
         self.sections.len()
     }
-    fn section(&self, index: usize) -> Section {
-        self.sections[index].clone()
+    fn section(&self, index: usize) -> Arc<Section> {
+        Arc::new(self.sections[index].clone())
     }
     fn resource(&self, source: &str) -> Option<Arc<[u8]>> {
         self.resources.get(source).cloned()

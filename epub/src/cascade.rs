@@ -47,6 +47,7 @@ thead { display: table-header-group }
 tbody { display: table-row-group }
 tfoot { display: table-footer-group }
 tr { display: table-row }
+thead, tbody, tfoot, tr { vertical-align: middle }
 td, th { display: table-cell; padding: 1px }
 th { font-weight: bold; text-align: center }
 p { margin: 1em 0 }

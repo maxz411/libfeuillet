@@ -399,7 +399,7 @@ fn cascades_selectors_specificity_and_importance() {
         <p id="four" style="color: teal !important" class="imp">d</p>
     </div>"##;
     let book = chapter(css, body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let style = |id| by_id(&nodes, id).style.clone();
     // Important author beats id; italic from the descendant rule; bold from
     // :first-child; 20px from the child rule.
@@ -445,7 +445,7 @@ fn computes_values() {
     let body = r#"<div id="big" class="big">x<div id="box" class="box">y</div></div>
         <p id="inh" class="inh unknown hsl">z</p><p class="dec">a<span id="under">b</span><sub id="sub">2</sub></p>"#;
     let book = chapter(css, body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let style = |id| by_id(&nodes, id).style.clone();
     let big = style("big");
     assert_eq!(big.font_size, 24.);
@@ -531,7 +531,7 @@ fn builds_the_tree() {
         <img src="data:image/png;base64,iVBORw0KGgo="/>
     "##;
     let book = chapter("", body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     assert_eq!(nodes.len(), 1, "the body");
     let body = match &nodes[0] {
         Node::Element(e) => e,
@@ -618,7 +618,7 @@ fn text_points_at_its_source() {
     let body = "<p id=\"a\">Caf\u{e9} &amp; <b>bar</b>\n baz</p><pre id=\"pre\">  x\n  y</pre>";
     let book = chapter("", body);
     let source = xhtml(r#"<link rel="stylesheet" href="../style.css"/>"#, body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let mut checked = 0;
     for e in elements(&nodes) {
         assert!(source[e.source as usize..].starts_with('<'));
@@ -644,7 +644,7 @@ fn text_points_at_its_source() {
 #[test]
 fn drops_collapsible_white_space_between_blocks() {
     let book = chapter("", "\n  <p>a</p>\n  <p>b <i>c</i> d</p>\n  ");
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let body = elements(&nodes)[0];
     assert_eq!(children(body).len(), 2);
     let second = match &children(body)[1] {
@@ -666,7 +666,7 @@ fn numbers_lists() {
         <ol type="a"><li id="alpha">x</li><li id="beta">y</li></ol>
     "#;
     let book = chapter(css, body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let marker = |id| match &by_id(&nodes, id).display {
         Display::ListItem(m) => m.clone(),
         other => panic!("{other:?}"),
@@ -705,7 +705,7 @@ fn builds_tables() {
         <div style="display: table-row" id="lost">row outside a table</div>
     "#;
     let book = chapter(css, body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let t = by_id(&nodes, "t");
     assert_eq!(t.display, Display::Table { collapse: true });
     assert_eq!(t.style.border[0].width, 1.);
@@ -837,7 +837,7 @@ fn survives_malformed_markup() {
     let body = r#"<p>unclosed <b>bold <i>both</p><table><tr><td>cell<p>in cell</table>
         <div><span>a<div>block in inline</div>b</span></div></body></html>trailing"#;
     let book = chapter("p { color: red; } } { broken ;; .x { color: blue", body);
-    let nodes = book.section(0).nodes;
+    let nodes = book.section(0).nodes.clone();
     let all = text(&nodes);
     for piece in [
         "unclosed",
