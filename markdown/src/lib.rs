@@ -29,12 +29,20 @@
 //!   items their number as [`Marker::Text`](tree::Marker::Text).
 //! - Tables are [`Display::Table`](tree::Display::Table) with `collapse`, a
 //!   header row, and each column's alignment as its cells' `text_align`.
-//! - Code blocks are `white_space: Pre` blocks, not highlighted.
-//! - Raw HTML: `<br>`, `<img>`, `<sub>`, `<sup>`, `<kbd>`, `<mark>`, `<u>`,
-//!   `<s>`, `<a>`, `<details>` (shown open) and `<summary>` map to the
-//!   elements they name. Any other tag is dropped and its text kept; HTML
-//!   comments are dropped whole.
+//! - Code blocks are `white_space: PreWrap` blocks, not highlighted: a page
+//!   can't scroll sideways, so long lines wrap.
+//! - Raw HTML: `<br>`, `<img>`, `<hr>`, `<a>`, the common inline tags
+//!   (`<b>`, `<i>`, `<code>`, `<kbd>`, `<mark>`, `<sub>`, `<sup>`, `<u>`,
+//!   `<s>` and their synonyms), `<p>`, `<div>` and `<h1>`–`<h6>` (with
+//!   `align`), `<details>` (shown open), `<summary>` and simple tables map to
+//!   the elements they name. Any other tag is dropped and its text kept;
+//!   comments, `<script>` and `<style>` are dropped whole.
 
+mod builder;
+mod html;
+mod style;
+
+use std::collections::HashMap;
 use std::sync::Arc;
 
 use feuillet_flow::tree::Section;
@@ -42,7 +50,12 @@ use feuillet_flow::{Content, Heading};
 use feuillet_page::{Format, Resources};
 
 /// A parsed Markdown file.
-pub struct Markdown {}
+pub struct Markdown {
+    section: Section,
+    title: Option<String>,
+    contents: Vec<Heading>,
+    images: HashMap<Arc<str>, Arc<[u8]>>,
+}
 
 impl Markdown {
     /// Parses a file. Never fails: any text is Markdown, and each byte that
@@ -50,14 +63,20 @@ impl Markdown {
     /// are always offsets into `source`. `resources` reads the images the
     /// file refers to; without it they show their alt text.
     pub fn parse(source: &[u8], resources: Option<&dyn Resources>) -> Self {
-        let _ = (source, resources);
-        Self {}
+        let text = lossy(source);
+        let built = builder::build(&text, resources);
+        Self {
+            section: built.section,
+            title: built.title,
+            contents: built.contents,
+            images: built.images,
+        }
     }
 
     /// The front matter's `title`, else the text of the first level-one
     /// heading, else `None`.
     pub fn title(&self) -> Option<&str> {
-        None
+        self.title.as_deref()
     }
 }
 
@@ -71,14 +90,27 @@ impl Content for Markdown {
     }
 
     fn section(&self, _index: usize) -> Section {
-        Section::default()
+        self.section.clone()
     }
 
-    fn resource(&self, _source: &str) -> Option<Arc<[u8]>> {
-        None
+    fn resource(&self, source: &str) -> Option<Arc<[u8]>> {
+        self.images.get(source).cloned()
     }
 
     fn contents(&self) -> Vec<Heading> {
-        Vec::new()
+        self.contents.clone()
     }
 }
+
+/// `source` as text of the same length: each byte of invalid UTF-8 is `?`.
+fn lossy(source: &[u8]) -> String {
+    let mut text = String::with_capacity(source.len());
+    for chunk in source.utf8_chunks() {
+        text.push_str(chunk.valid());
+        text.extend(std::iter::repeat_n('?', chunk.invalid().len()));
+    }
+    text
+}
+
+#[cfg(test)]
+mod tests;
