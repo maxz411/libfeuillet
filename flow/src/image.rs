@@ -28,11 +28,28 @@ pub(crate) struct Image {
 }
 
 impl Image {
-    /// Reads the size of the image `source` names, or `None` if it is
-    /// missing or isn't a picture this layout decodes.
-    pub fn open(content: &Arc<dyn Content>, source: &Arc<str>) -> Option<Arc<Self>> {
-        let bytes = content.resource(source)?;
-        let (kind, width, height) = header(&bytes)?;
+    /// Reads the size of the image `source` names from its header, or
+    /// `None` if it is missing or isn't a picture this layout decodes.
+    /// Reads no more of the file than the header needs. `document` names
+    /// the document, so the decoded pixels are keyed by it and the path.
+    pub fn open(content: &Arc<dyn Content>, source: &Arc<str>, document: u64) -> Option<Arc<Self>> {
+        // Most headers are in the first few kilobytes; a JPEG's can follow
+        // large Exif, XMP and colour-profile segments, which it skips by
+        // asking for the bytes up to the next segment.
+        let mut len = 4 << 10;
+        let header_of = loop {
+            let bytes = content.resource_prefix(source, len)?;
+            match header(&bytes) {
+                Header::Found(found) => break Some(found),
+                Header::Needs(more) if bytes.len() >= len && more > bytes.len() => {
+                    len = more + (4 << 10)
+                }
+                // Something unusual: look at the whole file once.
+                Header::Unknown if bytes.len() == len && len != usize::MAX => len = usize::MAX,
+                _ => break None,
+            }
+        };
+        let (kind, width, height) = header_of?;
         if width == 0 || height == 0 {
             return None;
         }
@@ -42,7 +59,7 @@ impl Image {
             kind,
             width,
             height,
-            key: hash(&bytes),
+            key: key(document, source),
         }))
     }
 
@@ -153,59 +170,83 @@ fn cache_put(key: u128, pixels: Arc<Vec<u8>>) {
 }
 
 /// FNV-1a over 128 bits.
-/// A 128-bit key for the encoded bytes: two lanes of folded multiplies
-/// over 16 bytes at a time, much faster than a byte-at-a-time hash on
-/// pictures of megabytes.
-fn hash(bytes: &[u8]) -> u128 {
-    const K: [u64; 4] = [
-        0x243f_6a88_85a3_08d3,
-        0x1319_8a2e_0370_7344,
-        0xa409_3822_299f_31d0,
-        0x082e_fa98_ec4e_6c89,
-    ];
-    fn fold(a: u64, b: u64) -> u64 {
-        let product = u128::from(a) * u128::from(b);
-        (product as u64) ^ (product >> 64) as u64
+/// A picture's cache key: its document and its path in it, which name the
+/// same bytes for as long as the process runs.
+fn key(document: u64, source: &str) -> u128 {
+    // FNV-1a over the path, the document in the top bits.
+    const PRIME: u64 = 0x0000_0100_0000_01b3;
+    let mut hash: u64 = 0xcbf2_9ce4_8422_2325;
+    for &byte in source.as_bytes() {
+        hash ^= u64::from(byte);
+        hash = hash.wrapping_mul(PRIME);
     }
-    let word = |half: &[u8]| u64::from_le_bytes(half.try_into().expect("eight bytes"));
-    let (mut a, mut b) = (K[0] ^ bytes.len() as u64, K[1]);
-    let mut step = |chunk: &[u8; 16]| {
-        let (x, y) = (word(&chunk[..8]), word(&chunk[8..]));
-        a = fold(x ^ K[2], y ^ a);
-        b = fold(y ^ K[3], x ^ b);
-    };
-    let (chunks, rest) = bytes.as_chunks::<16>();
-    chunks.iter().for_each(&mut step);
-    let mut tail = [0u8; 16];
-    tail[..rest.len()].copy_from_slice(rest);
-    step(&tail);
-    let high = fold(a ^ K[0], b ^ K[3]);
-    let low = fold(b ^ K[1], a ^ K[2]);
-    (u128::from(high) << 64) | u128::from(low)
+    (u128::from(document) << 64) | u128::from(hash)
 }
 
-fn header(bytes: &[u8]) -> Option<(Kind, u32, u32)> {
-    if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        let decoder = png::Decoder::new(Cursor::new(bytes));
-        let reader = decoder.read_info().ok()?;
-        let info = reader.info();
-        Some((Kind::Png, info.width, info.height))
-    } else if bytes.starts_with(&[0xFF, 0xD8]) {
-        let mut decoder =
-            zune_jpeg::JpegDecoder::new(zune_jpeg::zune_core::bytestream::ZCursor::new(bytes));
-        decoder.decode_headers().ok()?;
-        let info = decoder.info()?;
-        Some((Kind::Jpeg, u32::from(info.width), u32::from(info.height)))
+/// What a file's start says about the picture.
+enum Header {
+    Found((Kind, u32, u32)),
+    /// A JPEG whose frame header lies at or past this many bytes.
+    Needs(usize),
+    Unknown,
+}
+
+fn header(bytes: &[u8]) -> Header {
+    if bytes.starts_with(&[0xFF, 0xD8]) {
+        return jpeg_header(bytes);
+    }
+    let found = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
+        // The first chunk is always IHDR, starting with the size.
+        bytes
+            .get(12..24)
+            .filter(|ihdr| ihdr.starts_with(b"IHDR"))
+            .map(|ihdr| {
+                let width = u32::from_be_bytes([ihdr[4], ihdr[5], ihdr[6], ihdr[7]]);
+                let height = u32::from_be_bytes([ihdr[8], ihdr[9], ihdr[10], ihdr[11]]);
+                (Kind::Png, width, height)
+            })
     } else if bytes.starts_with(b"GIF8") && bytes.len() >= 10 {
         let width = u16::from_le_bytes([bytes[6], bytes[7]]);
         let height = u16::from_le_bytes([bytes[8], bytes[9]]);
         Some((Kind::Gif, u32::from(width), u32::from(height)))
     } else if bytes.len() >= 12 && &bytes[..4] == b"RIFF" && &bytes[8..12] == b"WEBP" {
-        let decoder = image_webp::WebPDecoder::new(Cursor::new(bytes)).ok()?;
-        let (width, height) = decoder.dimensions();
-        Some((Kind::Webp, width, height))
+        image_webp::WebPDecoder::new(Cursor::new(bytes))
+            .ok()
+            .map(|decoder| {
+                let (width, height) = decoder.dimensions();
+                (Kind::Webp, width, height)
+            })
     } else {
         None
+    };
+    found.map_or(Header::Unknown, Header::Found)
+}
+
+/// Walks a JPEG's segments to its frame header, which holds its size.
+fn jpeg_header(bytes: &[u8]) -> Header {
+    let mut at = 2;
+    loop {
+        let Some(&[0xFF, marker, high, low]) = bytes.get(at..at + 4) else {
+            return Header::Needs(at + 4);
+        };
+        let length = usize::from(u16::from_be_bytes([high, low]));
+        match marker {
+            // Fill bytes before a marker.
+            0xFF => at += 1,
+            // Start-of-frame markers, except DHT, JPG and DAC.
+            0xC0..=0xCF if !matches!(marker, 0xC4 | 0xC8 | 0xCC) => {
+                let Some(frame) = bytes.get(at + 4..at + 9) else {
+                    return Header::Needs(at + 9);
+                };
+                let height = u16::from_be_bytes([frame[1], frame[2]]);
+                let width = u16::from_be_bytes([frame[3], frame[4]]);
+                return Header::Found((Kind::Jpeg, u32::from(width), u32::from(height)));
+            }
+            // Start of scan or end of image before any frame.
+            0xDA | 0xD9 => return Header::Unknown,
+            _ if length < 2 => return Header::Unknown,
+            _ => at += 2 + length,
+        }
     }
 }
 

@@ -72,6 +72,8 @@ pub(crate) struct Context<'a> {
     /// The address of the element whose background fills the page instead
     /// of its box, or 0; see [`canvas`].
     pub canvas: usize,
+    /// Which document this is, for its pictures' cache keys.
+    pub document: u64,
 }
 
 /// The element whose background is the page's, as CSS propagates the root
@@ -126,7 +128,7 @@ impl Context<'_> {
         if let Some(image) = self.images.get(source) {
             return image.clone();
         }
-        let image = Image::open(self.content, source);
+        let image = Image::open(self.content, source, self.document);
         self.images.insert(source.clone(), image.clone());
         image
     }

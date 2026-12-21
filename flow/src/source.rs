@@ -89,6 +89,8 @@ pub(crate) struct FlowSource {
     pub format: Format,
     pub options: LayoutOptions,
     pub host_fonts: Vec<FontData>,
+    /// Kept by relayouts, so pictures already decoded are found again.
+    pub document: u64,
     pub sections: Vec<SectionPages>,
     /// The global index of each section's first page, and the page count
     /// at the end.
@@ -103,6 +105,7 @@ impl FlowSource {
         options: LayoutOptions,
         host_fonts: Vec<FontData>,
         sections: Vec<SectionPages>,
+        document: u64,
     ) -> Self {
         let reflows = sections.iter().any(|section| !section.fixed);
         let mut sections = sections;
@@ -123,6 +126,7 @@ impl FlowSource {
             content,
             options,
             host_fonts,
+            document,
             sections,
             starts,
             outline: Vec::new(),
@@ -440,7 +444,13 @@ impl Source for FlowSource {
     }
 
     fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
-        self.reflows
-            .then(|| crate::layout(self.content.clone(), options, &self.host_fonts))
+        self.reflows.then(|| {
+            crate::lay_out(
+                self.content.clone(),
+                options,
+                &self.host_fonts,
+                self.document,
+            )
+        })
     }
 }
