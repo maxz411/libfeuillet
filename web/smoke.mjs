@@ -28,6 +28,27 @@ function pdf(mediaBox = "100 100") {
   return data + xref + "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" + data.length + "\n%%EOF\n";
 }
 
+function linked() {
+  // Two pages, an outline entry for the second, and on the first a link to it and a web link.
+  const objects = [
+    "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>",
+    "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
+    "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>",
+    "<< /Type /Page /Parent 2 0 R >>",
+    "<< /Type /Outlines /First 6 0 R /Last 6 0 R >>",
+    "<< /Title (Second) /Parent 5 0 R /Dest [4 0 R /XYZ 0 200 0] >>",
+    "<< /Type /Annot /Subtype /Link /Rect [10 250 60 270] /Dest [4 0 R /Fit] >>",
+    "<< /Type /Annot /Subtype /Link /Rect [10 200 60 220] /A << /S /URI /URI (https://example.com/) >> >>",
+  ];
+  let data = "%PDF-1.7\n";
+  let xref = "xref\n0 9\n0000000000 65535 f \n";
+  objects.forEach((object, i) => {
+    xref += String(data.length).padStart(10, "0") + " 00000 n \n";
+    data += (i + 1) + " 0 obj\n" + object + "\nendobj\n";
+  });
+  return data + xref + "trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n" + data.length + "\n%%EOF\n";
+}
+
 const browser = await chromium.launch({
   channel: "chrome",
   args: [
@@ -53,7 +74,7 @@ try {
     await route.fulfill({ path: join(import.meta.dirname, "pkg", path) });
   });
   await page.goto("https://libfeuillet.test/");
-  await page.evaluate(async ([pdf, fractional, protectedPDF]) => {
+  await page.evaluate(async ([pdf, fractional, protectedPDF, linked]) => {
     const { default: init, Viewer, CpuViewer } = await import("/libfeuillet.js");
     await init();
     const bytes = new TextEncoder().encode(pdf);
@@ -159,6 +180,29 @@ try {
       check(failed && view.pageCount === 2, "wrong password changed the document");
       view.open(new Uint8Array(protectedPDF), "reader");
       check(view.pageCount === 1, "open with password");
+      view.open(new Uint8Array(protectedPDF), { password: "reader", format: "pdf" });
+      check(view.pageCount === 1 && view.format === "pdf", "open with options");
+      failed = false;
+      try { view.open(new TextEncoder().encode("# Notes"), { format: "markdown" }); } catch { failed = true; }
+      check(failed && view.pageCount === 1, "a format not built in must leave the document intact");
+
+      view.open(new TextEncoder().encode(linked));
+      check(view.layout === undefined && !view.relayout({ fontSize: 16 }), "PDF has no layout");
+      const [width, height] = view.pageSize(0);
+      check(width === 200 && height === 300, "page size");
+      const outline = view.outline();
+      check(outline.length === 1 && outline[0].title === "Second" && outline[0].children.length === 0, "outline");
+      check(outline[0].destination.page === 1 && outline[0].destination.y === 100, "outline destination");
+      const links = view.links(0);
+      check(links.length === 2 && view.links(1).length === 0, "links");
+      check(links[0].left === 10 && links[0].top === 30 && links[0].right === 60 && links[0].bottom === 50, "link area");
+      check(links[0].destination.page === 1 && links[0].url === undefined, "link destination");
+      check(links[1].url === "https://example.com/" && links[1].destination === undefined, "web link");
+      const start = view.location();
+      view.goToDestination(outline[0].destination);
+      check(view.page === 1, "go to destination");
+      view.goToLocation(start);
+      check(view.page === 0, "go to location");
       view.free();
     }
     const unlocked = new CpuViewer(new Uint8Array(protectedPDF), "reader");
@@ -175,7 +219,7 @@ try {
     const cold = view.render();
     check(cold.every((v, i) => reused[i] === v), "fractional margin on next page");
     view.free();
-  }, [pdf(), pdf("100.5 300"), [...readFileSync(join(import.meta.dirname, "../tests/locked.pdf"))]]);
+  }, [pdf(), pdf("100.5 300"), [...readFileSync(join(import.meta.dirname, "../tests/locked.pdf"))], linked()]);
   assert.deepEqual(errors, []);
   console.log("CPU, WebGPU canvas and OffscreenCanvas passed");
 } finally {

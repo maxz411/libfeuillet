@@ -89,4 +89,4 @@ Both viewers accept a `Uint8Array` of a file's bytes. `open(bytes)` replaces the
 
 ## Browser test
 
-With Chrome installed, run `npm ci --prefix web` and `npm test --prefix web` after building. The test loads the generated files with Playwright, renders a two-page PDF, checks pixels and compares the first zoomed frame against a fresh render. Chrome runs headlessly with software WebGPU enabled for CI.
+With Chrome installed, run `npm ci --prefix web` and `npm test --prefix web` after building. The test loads the generated files with Playwright, renders a two-page PDF, checks pixels and compares the first zoomed frame against a fresh render, then checks open options, outline, links and locations. Chrome runs headlessly with software WebGPU enabled for CI.
