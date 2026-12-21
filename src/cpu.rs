@@ -394,8 +394,8 @@ pub struct Snapshot {
     pub pixels: Vec<u8>,
 }
 
-const ANNOT_HIDDEN: u32 = 1 << 1;
-const ANNOT_NO_VIEW: u32 = 1 << 5;
+pub(crate) const ANNOT_HIDDEN: u32 = 1 << 1;
+pub(crate) const ANNOT_NO_VIEW: u32 = 1 << 5;
 
 fn appearance_stream<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
     match annot.get::<Dict<'_>>(AP)?.get::<Object<'_>>(N)? {

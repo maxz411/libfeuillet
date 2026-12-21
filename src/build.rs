@@ -115,9 +115,17 @@ impl Page {
     }
 
     /// A display list's page: simple unless it draws an image, which only the
-    /// full renderer composites.
+    /// full renderer composites, or a stroke whose two ends are capped
+    /// differently, which the simple one draws with one cap.
     pub(crate) fn from_list(list: &DisplayList, faces: &Faces) -> Drawing {
-        if list.ops.iter().any(|op| matches!(op, ListOp::Image(_))) {
+        if list.ops.iter().any(|op| match op {
+            ListOp::Image(_) => true,
+            ListOp::Path(path) => matches!(
+                &path.paint,
+                PathPaint::Stroke(stroke) if stroke.start_cap != stroke.end_cap
+            ),
+            _ => false,
+        }) {
             return Drawing::Full;
         }
         let mut page = Self::default();

@@ -125,11 +125,11 @@ impl<T> Viewport<T> {
             return;
         }
         let zoom = zoom.clamp(MIN_ZOOM, MAX_ZOOM);
-        self.anchor = None;
         let under_anchor = (anchor.to_vec2() - self.logical_origin()) / self.zoom;
-        self.zoom = zoom;
-        self.scroll = under_anchor * zoom - anchor.to_vec2();
-        self.clamp_scroll();
+        self.moving(|v| {
+            v.zoom = zoom;
+            v.scroll = under_anchor * zoom - anchor.to_vec2();
+        });
     }
 
     /// Zooms so that the widest page fills the viewport's width.
@@ -144,9 +144,7 @@ impl<T> Viewport<T> {
         if !delta.is_finite() {
             return;
         }
-        self.scroll += delta;
-        self.anchor = None;
-        self.clamp_scroll();
+        self.moving(|v| v.scroll += delta);
     }
 
     /// The page at the middle of the viewport.
@@ -160,9 +158,8 @@ impl<T> Viewport<T> {
     /// Scrolls a page's top edge to the top of the viewport.
     pub fn go_to(&mut self, page: usize) {
         if let Some(page) = self.pages.get(page) {
-            self.scroll.y = page.y0 * self.zoom;
-            self.anchor = None;
-            self.clamp_scroll();
+            let y = page.y0 * self.zoom;
+            self.moving(|v| v.scroll.y = y);
         }
     }
 
@@ -187,16 +184,17 @@ impl<T> Viewport<T> {
             let y = to
                 .point
                 .map_or(0., |point| point.y.clamp(0., page.height()));
-            self.scroll.y = (page.y0 + y) * self.zoom;
-            if let Some(point) = to.point {
-                let x = (page.x0 + point.x.clamp(0., page.width())) * self.zoom
-                    + self.logical_origin().x;
-                if !(0. ..f64::from(self.size.0)).contains(&x) {
-                    self.scroll.x += x;
+            let page = *page;
+            self.moving(|v| {
+                v.scroll.y = (page.y0 + y) * v.zoom;
+                if let Some(point) = to.point {
+                    let x = (page.x0 + point.x.clamp(0., page.width())) * v.zoom
+                        + v.logical_origin().x;
+                    if !(0. ..f64::from(v.size.0)).contains(&x) {
+                        v.scroll.x += x;
+                    }
                 }
-            }
-            self.anchor = None;
-            self.clamp_scroll();
+            });
         }
     }
 
@@ -294,6 +292,17 @@ impl<T> Viewport<T> {
             along(self.size.0, content.width, self.scroll.x),
             along(self.size.1, content.height, self.scroll.y),
         )
+    }
+
+    /// Changes the zoom or scroll, keeping them in bounds; the location a
+    /// relayout kept is let go once the view actually moves.
+    fn moving(&mut self, change: impl FnOnce(&mut Self)) {
+        let before = (self.zoom, self.scroll);
+        change(self);
+        self.clamp_scroll();
+        if (self.zoom, self.scroll) != before {
+            self.anchor = None;
+        }
     }
 
     fn clamp_scroll(&mut self) {

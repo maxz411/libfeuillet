@@ -12,6 +12,8 @@ use vello::kurbo::{Affine, Point, Rect};
 
 use feuillet_page::{Action, Destination, Link, OutlineEntry};
 
+use crate::cpu::{ANNOT_HIDDEN, ANNOT_NO_VIEW};
+
 /// Outline entries read at most, against files whose outline loops.
 const MAX_OUTLINE: usize = 100_000;
 /// How deep a name tree is followed.
@@ -59,6 +61,8 @@ impl<'a> Navigator<'a> {
             .filter(|a| {
                 a.get::<Name<'_>>(SUBTYPE)
                     .is_some_and(|n| n.as_ref() == b"Link")
+                    // Hidden or NoView: not drawn, so not followed.
+                    && a.get::<u32>(F).unwrap_or(0) & (ANNOT_HIDDEN | ANNOT_NO_VIEW) == 0
             })
             .filter_map(|annotation| {
                 let rect = to_page
@@ -182,7 +186,7 @@ impl<'a> Navigator<'a> {
         let found = catalog
             .get::<Dict<'_>>(NAMES)
             .and_then(|names| names.get::<Dict<'_>>(DESTS))
-            .and_then(|tree| lookup(&tree, name, 0))
+            .and_then(|tree| lookup(&tree, name, 0, &mut FxHashSet::default()))
             .or_else(|| catalog.get::<Dict<'_>>(DESTS)?.get::<Object<'_>>(name))?;
         match found {
             Object::Array(array) => self.explicit(&array),
@@ -266,9 +270,14 @@ impl<'a> Navigator<'a> {
     }
 }
 
-/// Looks a key up in a name tree.
-fn lookup<'a>(node: &Dict<'a>, key: &[u8], depth: usize) -> Option<Object<'a>> {
-    if depth > MAX_DEPTH {
+/// Looks a key up in a name tree, visiting each node once.
+fn lookup<'a>(
+    node: &Dict<'a>,
+    key: &[u8],
+    depth: usize,
+    seen: &mut FxHashSet<ObjectIdentifier>,
+) -> Option<Object<'a>> {
+    if depth > MAX_DEPTH || node.obj_id().is_some_and(|id| !seen.insert(id)) {
         return None;
     }
     if let Some(names) = node.get::<Array<'_>>(NAMES) {
@@ -291,7 +300,7 @@ fn lookup<'a>(node: &Dict<'a>, key: &[u8], depth: usize) -> Option<Object<'a>> {
                 continue;
             }
         }
-        if let Some(found) = lookup(&kid, key, depth + 1) {
+        if let Some(found) = lookup(&kid, key, depth + 1, seen) {
             return Some(found);
         }
     }

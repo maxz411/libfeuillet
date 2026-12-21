@@ -187,8 +187,10 @@ typedef struct {
 // relative to the document: "images/plot.png", "../logo.png". It never has a
 // scheme, a leading slash or backslash, or a drive. Hand the file's bytes to
 // write(sink, bytes, length), in one call or several, before returning true;
-// return false if there is no such file or it may not be read. Called only
-// inside feuillet_open_with, on its thread, once for each distinct path.
+// return false if there is no such file or it may not be read. Call write
+// serially, on the thread the reader was called on, and only before the
+// reader returns. Called only inside feuillet_open_with, on its thread, once
+// for each distinct path.
 typedef void (*FeuilletResourceSink)(void *sink, const uint8_t *bytes, size_t length);
 typedef bool (*FeuilletResourceReader)(void *context, const uint8_t *path, size_t path_length,
     void *sink, FeuilletResourceSink write);

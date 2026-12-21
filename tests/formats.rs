@@ -2,7 +2,7 @@
 //! a PDF, and a PDF's own links and outline.
 use std::sync::{Arc, Mutex};
 
-use feuillet::kurbo::{Affine, BezPath, Point, Rect, Size, Stroke};
+use feuillet::kurbo::{Affine, BezPath, Cap, Point, Rect, Size, Stroke};
 use feuillet::page::peniko::{Blob, Color, FontData};
 use feuillet::page::{
     DisplayList, GlyphRun, ImageOp, Op, PathOp, PathPaint, PixelRect, Raster, RunGlyph, Source,
@@ -431,6 +431,66 @@ fn draws_pictures_at_the_reduction_shown() {
     );
 }
 
+/// A single page of 200 by 100 points drawing a display list.
+struct OnePage(DisplayList);
+
+impl Source for OnePage {
+    fn format(&self) -> Format {
+        Format::Markdown
+    }
+    fn page_count(&self) -> usize {
+        1
+    }
+    fn page_size(&self, _: usize) -> Size {
+        Size::new(200., 100.)
+    }
+    fn drawing(&self, _: usize) -> DisplayList {
+        self.0.clone()
+    }
+    fn text(&self, _: usize) -> TextLayer {
+        TextLayer::default()
+    }
+    fn links(&self, _: usize) -> Vec<Link> {
+        Vec::new()
+    }
+    fn outline(&self) -> Vec<OutlineEntry> {
+        Vec::new()
+    }
+    fn locate(&self, _: usize, _: f64) -> Location {
+        Location::default()
+    }
+    fn resolve(&self, _: Location) -> Destination {
+        Destination {
+            page: 0,
+            point: None,
+        }
+    }
+}
+
+/// A stroke keeps a different cap at each end.
+#[test]
+fn caps_each_end_of_a_stroke() {
+    let mut line = BezPath::new();
+    line.move_to((50., 50.));
+    line.line_to((150., 50.));
+    let stroke = Stroke::new(20.)
+        .with_start_cap(Cap::Butt)
+        .with_end_cap(Cap::Square);
+    let page = OnePage(DisplayList {
+        ops: vec![Op::Path(Box::new(PathOp {
+            path: line,
+            transform: Affine::IDENTITY,
+            color: Color::BLACK,
+            paint: PathPaint::Stroke(stroke),
+        }))],
+    });
+    let document = Document::from_source(Arc::new(page), Arc::from([].as_slice()));
+    let snap = document.snapshot(0, Rect::new(0., 0., 200., 100.), 200).unwrap();
+    let at = |x| pixel(&snap.pixels, 200, x, 50);
+    assert!(near(at(45), [255, 255, 255]), "butt {:?}", at(45));
+    assert!(near(at(155), [0, 0, 0]), "square {:?}", at(155));
+}
+
 #[test]
 fn reads_text_links_outline_and_locations_from_the_source() {
     let (document, _) = document();
@@ -598,6 +658,34 @@ fn reads_destinations_on_a_rotated_page() {
             }),
         ]
     );
+}
+
+/// Hidden links aren't followed, and a name tree whose kids repeat is
+/// searched once through.
+#[test]
+fn skips_hidden_links_and_repeated_name_tree_kids() {
+    let mut objects = vec![
+        "<< /Type /Catalog /Pages 2 0 R /Names << /Dests 8 0 R >> >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] \
+         /Annots [4 0 R 5 0 R 6 0 R 7 0 R] >>"
+            .into(),
+        // Hidden, then NoView, then a name the tree doesn't have.
+        "<< /Type /Annot /Subtype /Link /F 2 /Rect [0 0 200 300] /Dest [3 0 R /Fit] >>".into(),
+        "<< /Type /Annot /Subtype /Link /F 32 /Rect [0 0 200 300] /Dest [3 0 R /Fit] >>".into(),
+        "<< /Type /Annot /Subtype /Link /Rect [0 0 200 300] /Dest (missing) >>".into(),
+        "<< /Type /Annot /Subtype /Link /F 4 /Rect [10 10 20 20] /Dest [3 0 R /Fit] >>".into(),
+    ];
+    // Thirty levels, each naming the next twice: 2^30 paths to the leaf.
+    for _ in 0..30 {
+        let next = objects.len() + 2;
+        objects.push(format!("<< /Kids [{next} 0 R {next} 0 R] >>"));
+    }
+    objects.push("<< /Names [(other) [3 0 R /Fit]] >>".into());
+    let document = Document::new(pdf(&objects)).unwrap();
+    let links = document.links(0);
+    assert_eq!(links.len(), 1);
+    assert_eq!(links[0].rect, Rect::new(10., 280., 20., 290.));
 }
 
 #[test]
