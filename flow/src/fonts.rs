@@ -5,7 +5,7 @@ use std::borrow::Cow;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use feuillet_page::peniko::FontData;
+use feuillet_page::peniko::{Blob, FontData};
 
 use parley::fontique::{Collection, CollectionOptions, FontInfoOverride, SourceCache};
 use parley::{FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily};
@@ -20,9 +20,6 @@ pub(crate) struct Fonts {
     /// The host's families, appended to every family list so a browser host
     /// with no system fonts still finds glyphs.
     pub fallbacks: Vec<Arc<str>>,
-    /// Whether the only face is [`placeholder`]: there is nothing to set
-    /// text in, but parley lays out inline pictures only with some face.
-    pub placeholder: bool,
     /// Set when a layout met text it had no face for. Shared by clones.
     pub faceless: Arc<AtomicBool>,
 }
@@ -87,23 +84,13 @@ impl Fonts {
                 }
             }
         }
-        let placeholder = collection.family_names().next().is_none();
-        if placeholder {
-            let ids: Vec<_> = collection
-                .register_fonts(
-                    parley::fontique::Blob::new(Arc::new(self::placeholder())),
-                    Some(FontInfoOverride {
-                        family_name: Some("feuillet placeholder"),
-                        ..FontInfoOverride::default()
-                    }),
-                )
-                .into_iter()
-                .map(|(id, _)| id)
-                .collect();
-            for generic in GENERICS {
-                collection.set_generic_families(generic, ids.iter().copied());
-            }
-        }
+        collection.register_fonts(
+            placeholder_blob(),
+            Some(FontInfoOverride {
+                family_name: Some(PLACEHOLDER),
+                ..FontInfoOverride::default()
+            }),
+        );
         let mut fallbacks: Vec<Arc<str>> = host_ids
             .iter()
             .filter_map(|&id| collection.family_name(id).map(Arc::from))
@@ -118,6 +105,15 @@ impl Fonts {
                 fallbacks.push(Arc::from(name));
             }
         }
+        // Then the book's own families, and last the placeholder, so that
+        // there is always a face and text shaped in the placeholder is
+        // exactly text with no face of its own.
+        for face in embedded {
+            if !fallbacks.contains(&face.family) {
+                fallbacks.push(face.family.clone());
+            }
+        }
+        fallbacks.push(Arc::from(PLACEHOLDER));
         if !host_ids.is_empty() {
             for generic in GENERICS {
                 let system: Vec<_> = collection.generic_families(generic).collect();
@@ -135,10 +131,24 @@ impl Fonts {
                 source_cache: SourceCache::default(),
             },
             fallbacks,
-            placeholder,
             faceless: Arc::default(),
         }
     }
+}
+
+const PLACEHOLDER: &str = "feuillet placeholder";
+
+/// The last face of every family list: parley lays out a paragraph, its
+/// inline pictures included, only with some face.
+fn placeholder_blob() -> Blob<u8> {
+    static BLOB: OnceLock<Blob<u8>> = OnceLock::new();
+    BLOB.get_or_init(|| Blob::new(Arc::new(placeholder())))
+        .clone()
+}
+
+/// Whether a run was shaped in the placeholder: text with no face for it.
+pub(crate) fn is_placeholder(font: &FontData) -> bool {
+    font.data.id() == placeholder_blob().id()
 }
 
 /// A TrueType font of one empty glyph, mapping no characters.

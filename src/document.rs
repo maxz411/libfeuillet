@@ -148,6 +148,7 @@ impl Document {
                 let mut drawn = Scene::new();
                 let to_device = Affine::scale(scale);
                 let visible = to_device.transform_rect_bbox(laid.source.page_size(page).to_rect());
+                laid.new_frame();
                 laid.paint(page, &mut drawn, to_device, visible);
                 scene.append(&drawn, Some(Affine::scale(1. / scale)));
                 scene

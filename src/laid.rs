@@ -95,6 +95,11 @@ impl Laid {
         list
     }
 
+    /// Starts drawing a frame, or a snapshot or scene of one page.
+    pub(crate) fn new_frame(&self) {
+        self.shared.rasters.new_frame();
+    }
+
     /// A page's drawing for the coverage rasterizer.
     pub(crate) fn read(&self, page: usize) -> Drawing {
         Page::from_list(&self.drawing(page), &self.shared.faces)
@@ -127,7 +132,9 @@ impl Laid {
                         canvas.fill(&path.path, to_device * path.transform, path.color, *rule)
                     }
                     PathPaint::Stroke(stroke) => {
-                        canvas.stroke(&path.path, to_device * path.transform, path.color, stroke)
+                        let transform = to_device * path.transform;
+                        let stroke = crate::device::listed_stroke(stroke, transform);
+                        canvas.stroke(&path.path, transform, path.color, &stroke)
                     }
                 },
                 Op::Image(image) => {
@@ -258,20 +265,7 @@ impl Canvas for RenderContext {
         self.stroke_path(path);
     }
     fn image(&mut self, piece: &Piece, transform: Affine) {
-        let pixmap = piece
-            .pixmap
-            .get_or_init(|| {
-                Arc::new(Pixmap::from_parts(
-                    piece.pixels.data().to_vec(),
-                    piece.width as u16,
-                    piece.height as u16,
-                    PixelMetadata {
-                        may_have_transparency: true,
-                        alpha_type: CpuAlphaType::Alpha,
-                    },
-                ))
-            })
-            .clone();
+        let pixmap = piece.pixmap();
         self.set_transform(transform);
         self.set_paint_transform(Affine::IDENTITY);
         self.set_paint(CpuImage {
@@ -310,8 +304,27 @@ pub(crate) struct Piece {
 }
 
 impl Piece {
+    /// The memory it holds, the CPU renderer's copy of its pixels included.
     fn bytes(&self) -> usize {
-        self.width as usize * self.height as usize * 4
+        let copies = 1 + usize::from(self.pixmap.get().is_some());
+        self.width as usize * self.height as usize * 4 * copies
+    }
+
+    /// Its pixels for the CPU renderer, copied the first time.
+    fn pixmap(&self) -> Arc<Pixmap> {
+        self.pixmap
+            .get_or_init(|| {
+                Arc::new(Pixmap::from_parts(
+                    self.pixels.data().to_vec(),
+                    self.width as u16,
+                    self.height as u16,
+                    PixelMetadata {
+                        may_have_transparency: true,
+                        alpha_type: CpuAlphaType::Alpha,
+                    },
+                ))
+            })
+            .clone()
     }
 }
 
@@ -321,8 +334,24 @@ struct Rasters(Mutex<RasterLru>);
 
 #[derive(Default)]
 struct RasterLru {
-    pieces: VecDeque<(PieceKey, Arc<Piece>)>,
-    bytes: usize,
+    /// Oldest first, each marked if the current frame draws it.
+    pieces: VecDeque<(PieceKey, Arc<Piece>, bool)>,
+}
+
+impl RasterLru {
+    /// Lets the oldest pieces go until the rest fit [`MAX_RASTER_BYTES`],
+    /// keeping those the current frame draws.
+    fn trim(&mut self) {
+        let mut bytes: usize = self.pieces.iter().map(|(_, piece, _)| piece.bytes()).sum();
+        let mut i = 0;
+        while bytes > MAX_RASTER_BYTES && i < self.pieces.len() {
+            if self.pieces[i].2 {
+                i += 1;
+            } else if let Some((_, old, _)) = self.pieces.remove(i) {
+                bytes -= old.bytes();
+            }
+        }
+    }
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -344,6 +373,17 @@ const MAX_PIECE: u32 = 4096;
 const GRID: u32 = 512;
 
 impl Rasters {
+    /// Starts a frame: the pieces the last one drew are no longer kept
+    /// beyond the cap.
+    fn new_frame(&self) {
+        if let Ok(mut lru) = self.0.lock() {
+            for entry in &mut lru.pieces {
+                entry.2 = false;
+            }
+            lru.trim();
+        }
+    }
+
     /// The part of an image that `visible` (in device pixels) shows, decoded
     /// at the resolution `to_device` (from page points) shows it at, in
     /// pieces of at most [`MAX_PIECE`] pixels a side.
@@ -412,18 +452,11 @@ impl Rasters {
             y = bottom;
         }
         // The cap decides only which older pieces stay: never the ones this
-        // call draws.
+        // frame draws.
         if let Ok(mut lru) = self.0.lock() {
-            for (key, piece) in decoded {
-                lru.bytes += piece.bytes();
-                lru.pieces.push_back((key, piece));
-            }
-            while lru.bytes > MAX_RASTER_BYTES
-                && lru.pieces.len() > pieces.len()
-                && let Some((_, old)) = lru.pieces.pop_front()
-            {
-                lru.bytes -= old.bytes();
-            }
+            lru.pieces
+                .extend(decoded.into_iter().map(|(key, piece)| (key, piece, true)));
+            lru.trim();
         }
         pieces
     }
@@ -445,9 +478,10 @@ impl Rasters {
             region,
         };
         if let Ok(mut lru) = self.0.lock()
-            && let Some(i) = lru.pieces.iter().position(|(k, _)| *k == key)
+            && let Some(i) = lru.pieces.iter().position(|(k, _, _)| *k == key)
         {
-            let entry = lru.pieces.remove(i).unwrap();
+            let mut entry = lru.pieces.remove(i).unwrap();
+            entry.2 = true;
             let piece = entry.1.clone();
             lru.pieces.push_back(entry);
             return Some((piece, None));
@@ -635,5 +669,29 @@ mod tests {
         assert_eq!(decoded, 7000 * 4000 * 4);
         assert!(large.0.lock().unwrap().iter().all(|&r| r == 1));
         assert!(pieces.iter().all(|p| p.width.max(p.height) <= MAX_PIECE));
+    }
+
+    /// The pieces a frame drew are kept beyond the cap only until the next
+    /// frame, with the CPU renderer's copies counted.
+    #[test]
+    fn keeps_a_frames_pieces_beyond_the_cap_for_that_frame() {
+        let total = |rasters: &Rasters| -> usize {
+            let lru = rasters.0.lock().unwrap();
+            lru.pieces.iter().map(|(_, piece, _)| piece.bytes()).sum()
+        };
+        let image = ImageOp {
+            raster: Arc::new(Large(Mutex::default())),
+            transform: Affine::IDENTITY,
+        };
+        let rasters = Rasters::default();
+        let visible = Rect::new(0., 0., 7000., 4000.);
+        // Drawn by the CPU renderer: two copies, over the cap.
+        for piece in rasters.pieces(&image, Affine::IDENTITY, visible) {
+            piece.pixmap();
+        }
+        assert!(total(&rasters) > MAX_RASTER_BYTES);
+        // A frame that draws no pictures keeps nothing beyond the cap.
+        rasters.new_frame();
+        assert!(total(&rasters) <= MAX_RASTER_BYTES);
     }
 }

@@ -587,3 +587,45 @@ fn a_list_item_starting_with_a_break_keeps_its_marker() {
         .count();
     assert_eq!(discs, 1);
 }
+
+/// A book that embeds one family and sets its text in another.
+struct Embeds(Book);
+
+impl feuillet_flow::Content for Embeds {
+    fn format(&self) -> feuillet_page::Format {
+        self.0.format()
+    }
+    fn section_count(&self) -> usize {
+        self.0.section_count()
+    }
+    fn section(&self, index: usize) -> Arc<feuillet_flow::tree::Section> {
+        self.0.section(index)
+    }
+    fn resource(&self, source: &str) -> Option<Arc<[u8]>> {
+        self.0.resource(source)
+    }
+    fn contents(&self) -> Vec<feuillet_flow::Heading> {
+        self.0.contents()
+    }
+    fn fonts(&self) -> Vec<feuillet_flow::FontFace> {
+        vec![feuillet_flow::FontFace {
+            family: "Embedded".into(),
+            weight: None,
+            italic: None,
+            data: font(),
+        }]
+    }
+}
+
+/// Text set in a family the book doesn't have falls back to the one it
+/// embeds, with no host or system fonts.
+#[test]
+fn falls_back_to_the_embedded_family() {
+    let book = Embeds(book(vec![vec![paragraph("Some words", 0)]]));
+    let source = feuillet_flow::layout(Arc::new(book), &options(), &[]).unwrap();
+    let drawn =
+        source.drawing(0).ops.iter().any(
+            |op| matches!(op, Op::Glyphs(run) if run.glyphs.iter().any(|glyph| glyph.id != 0)),
+        );
+    assert!(drawn);
+}

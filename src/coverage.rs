@@ -1184,7 +1184,7 @@ impl Rasterizer {
                     let transform = onto * p.transform;
                     let mut bounds = transform.transform_rect_bbox(p.bbox);
                     let pen = if let DrawMode::Stroke(s) | DrawMode::FillAndStroke(_, s) = &p.mode {
-                        let min_w = if hint {
+                        let min_w = if hint || p.listed {
                             MIN_PATH_STROKE
                         } else if s.line_width == 0.0 {
                             1.0

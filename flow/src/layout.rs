@@ -1692,14 +1692,20 @@ impl Paragraph {
         );
         let width = (self.width < f64::MAX / 2.).then_some(self.width as f32);
         layout.break_all_lines(width);
-        // Text with only the placeholder to set it in; U+FFFC holds an
+        // Text shaped in the placeholder has no face; U+FFFC holds an
         // inline box's place.
-        if cx.fonts.placeholder
-            && self
-                .text
-                .chars()
-                .any(|c| !c.is_whitespace() && c != '\u{FFFC}')
-        {
+        let faceless = layout.lines().any(|line| {
+            line.items().any(|item| match item {
+                PositionedLayoutItem::GlyphRun(run) => {
+                    crate::fonts::is_placeholder(run.run().font())
+                        && self.text.get(run.run().text_range()).is_some_and(|text| {
+                            text.chars().any(|c| !c.is_whitespace() && c != '\u{FFFC}')
+                        })
+                }
+                PositionedLayoutItem::InlineBox(_) => false,
+            })
+        });
+        if faceless {
             cx.fonts
                 .faceless
                 .store(true, std::sync::atomic::Ordering::Relaxed);

@@ -2,7 +2,7 @@
 //! a PDF, and a PDF's own links and outline.
 use std::sync::{Arc, Mutex};
 
-use feuillet::kurbo::{Affine, BezPath, Cap, Point, Rect, Size, Stroke};
+use feuillet::kurbo::{Affine, BezPath, Cap, Point, Rect, Size, Stroke, Vec2};
 use feuillet::page::peniko::{Blob, Color, FontData};
 use feuillet::page::{
     DisplayList, GlyphRun, ImageOp, Op, PathOp, PathPaint, PixelRect, Raster, RunGlyph, Source,
@@ -376,6 +376,41 @@ fn goes_to_a_destination_across() {
     assert!(green(&mut viewer, 20) && !green(&mut viewer, 180));
 }
 
+/// A relayout goes back to the place last gone to, even one the end of the
+/// document kept out of reach.
+#[test]
+fn relays_out_from_the_place_gone_to() {
+    let (document, _) = document();
+    let mut viewer = CpuViewer::new(document);
+    viewer.resize(200, 300);
+    viewer.zoom_to(1., Point::ZERO);
+    // Both lie past the furthest scroll, on the last page.
+    let far = Location {
+        section: 0,
+        offset: 160,
+    };
+    let near = Location {
+        section: 0,
+        offset: 140,
+    };
+    viewer.go_to_location(far);
+    viewer.go_to_location(near);
+    assert!(viewer.relayout(&LayoutOptions {
+        font_size: 16.,
+        ..Default::default()
+    }));
+    assert_eq!(viewer.location(), near);
+    // Scrolled by the user, a relayout starts from what is shown.
+    viewer.scroll_by(Vec2::new(0., 30.));
+    let shown = viewer.location();
+    assert_ne!(shown, near);
+    viewer.relayout(&LayoutOptions {
+        font_size: 20.,
+        ..Default::default()
+    });
+    assert_eq!(viewer.location(), shown);
+}
+
 #[test]
 fn draws_pictures_at_the_reduction_shown() {
     let (document, picture) = document();
@@ -491,6 +526,44 @@ fn caps_each_end_of_a_stroke() {
     let at = |x| pixel(&snap.pixels, 200, x, 50);
     assert!(near(at(45), [255, 255, 255]), "butt {:?}", at(45));
     assert!(near(at(155), [0, 0, 0]), "square {:?}", at(155));
+}
+
+/// A thin stroke has one weight whether its page is drawn by the simple
+/// renderer or, with a picture on it, the full one.
+#[test]
+fn strokes_thinly_alike_in_both_renderers() {
+    let mut line = BezPath::new();
+    line.move_to((20., 50.5));
+    line.line_to((180., 50.5));
+    let stroke = Op::Path(Box::new(PathOp {
+        path: line,
+        transform: Affine::IDENTITY,
+        color: Color::BLACK,
+        paint: PathPaint::Stroke(Stroke::new(0.125)),
+    }));
+    let picture = Op::Image(ImageOp {
+        raster: Arc::new(Halves {
+            reductions: Mutex::default(),
+        }),
+        transform: Affine::scale(0.05),
+    });
+    let ink = |ops: Vec<Op>| {
+        let page = OnePage(DisplayList { ops });
+        let document = Document::from_source(Arc::new(page), Arc::from([].as_slice()));
+        let mut viewer = CpuViewer::new(document);
+        viewer.resize(200, 100);
+        viewer.zoom_to(1., Point::ZERO);
+        let frame = viewer.render().unwrap();
+        (40..60)
+            .map(|y| 255 - u32::from(pixel(frame, 200, 100, y)[0]))
+            .sum::<u32>()
+    };
+    let simple = ink(vec![stroke.clone()]);
+    let full = ink(vec![picture, stroke]);
+    assert!(
+        simple > 100 && simple.abs_diff(full) < 40,
+        "{simple} {full}"
+    );
 }
 
 #[test]

@@ -46,7 +46,7 @@ impl CpuViewer {
             return false;
         };
         self.open(document);
-        self.go_to_anchor(location);
+        self.go_to_location(location);
         true
     }
 
@@ -621,6 +621,7 @@ fn laid_snapshot(laid: &Laid, index: usize, region: Rect, edge: u16) -> Option<S
                 let to_device =
                     Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
                 let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
+                laid.new_frame();
                 laid.paint(index, ctx, to_device, visible);
                 ctx.flush();
                 let mut out = laid

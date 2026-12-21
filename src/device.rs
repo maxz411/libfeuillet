@@ -1078,13 +1078,38 @@ fn rgba(image: &ImageData, alpha: Option<&LumaData>, x: u32, y: u32) -> [u8; 4] 
     }
 }
 
-pub(crate) fn stroke(props: &StrokeProps, transform: Affine, min_width: f64, scale: f64) -> Stroke {
+/// The widest a unit of `transform` (times `scale`) is in pixels.
+fn pixels_per_unit(transform: Affine, scale: f64) -> f64 {
     let (x, y) = x_y_advances(&transform);
-    let pixels_per_unit = x.length().max(y.length()) * scale;
-    let mut width = f64::from(props.line_width);
+    x.length().max(y.length()) * scale
+}
+
+/// A width at least `min_width` pixels.
+fn at_least(width: f64, pixels_per_unit: f64, min_width: f64) -> f64 {
     if pixels_per_unit > 0.0 && width * pixels_per_unit < min_width {
-        width = min_width / pixels_per_unit;
+        min_width / pixels_per_unit
+    } else {
+        width
     }
+}
+
+/// A display list's stroke as both renderers draw it, through `transform`
+/// to device pixels: never thinner than [`MIN_PATH_STROKE`].
+pub(crate) fn listed_stroke(stroke: &Stroke, transform: Affine) -> Stroke {
+    let width = at_least(
+        stroke.width,
+        pixels_per_unit(transform, 1.),
+        MIN_PATH_STROKE,
+    );
+    Stroke {
+        width,
+        ..stroke.clone()
+    }
+}
+
+pub(crate) fn stroke(props: &StrokeProps, transform: Affine, min_width: f64, scale: f64) -> Stroke {
+    let pixels_per_unit = pixels_per_unit(transform, scale);
+    let width = at_least(f64::from(props.line_width), pixels_per_unit, min_width);
     // A dash pattern far below a pixel is solid to the eye and endless to dash.
     let period: f32 = props.dash_array.iter().map(|dash| dash.abs()).sum();
     let dash_pattern = if f64::from(period) * pixels_per_unit >= 0.1 {

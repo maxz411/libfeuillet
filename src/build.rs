@@ -43,6 +43,10 @@ pub(crate) struct Path {
     pub transform: Affine,
     pub color: Color,
     pub mode: DrawMode,
+    /// From a display list: a stroke is never thinner than
+    /// [`MIN_PATH_STROKE`](crate::device::MIN_PATH_STROKE), as the full
+    /// renderer draws it ([`crate::device::listed_stroke`]).
+    pub listed: bool,
 }
 
 /// A glyph outline on a page: a PDF font's, or a display list's font.
@@ -160,6 +164,7 @@ impl Page {
                     transform: Affine::IDENTITY,
                     color: *color,
                     mode: DrawMode::Fill(FillRule::NonZero),
+                    listed: true,
                 }))),
                 ListOp::Path(path) => {
                     let mode = match &path.paint {
@@ -185,6 +190,7 @@ impl Page {
                         transform: path.transform,
                         color: path.color,
                         mode,
+                        listed: true,
                     })));
                 }
                 ListOp::PushClip(rect) => page.ops.push(Op::Rect(*rect)),
@@ -236,6 +242,7 @@ impl<'a> Device<'a> for Page {
                 transform: props.transform,
                 color,
                 mode: mode.clone(),
+                listed: false,
             })));
         }
     }

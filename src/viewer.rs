@@ -31,9 +31,9 @@ pub struct Viewport<T> {
     zoom: f64,
     scroll: Vec2,
     shown: Option<((u32, u32), f64, Vec2)>,
-    /// The location a relayout went to, kept until the user moves so that
-    /// the next relayout starts from it, not from where the end of the
-    /// document clamped the view.
+    /// The location last gone to, by a relayout or a `go_to`, kept until
+    /// the user scrolls or zooms the view so that the next relayout starts
+    /// from it, not from where the end of the document clamped the view.
     anchor: Option<Location>,
 }
 
@@ -157,10 +157,7 @@ impl<T> Viewport<T> {
 
     /// Scrolls a page's top edge to the top of the viewport.
     pub fn go_to(&mut self, page: usize) {
-        if let Some(page) = self.pages.get(page) {
-            let y = page.y0 * self.zoom;
-            self.moving(|v| v.scroll.y = y);
-        }
+        self.go_to_destination(Destination { page, point: None });
     }
 
     /// The location of what is at the top of the viewport, to come back to
@@ -178,29 +175,32 @@ impl<T> Viewport<T> {
 
     /// Scrolls a destination to the top of the viewport: its point, or the
     /// top of its page. A point left or right of the viewport is brought to
-    /// its left edge; one already in view keeps its place across.
+    /// its left edge; one already in view keeps its place across. A
+    /// relayout keeps the destination at the top until the user scrolls or
+    /// zooms.
     pub fn go_to_destination(&mut self, to: Destination) {
         if let Some(page) = self.pages.get(to.page) {
             let y = to
                 .point
                 .map_or(0., |point| point.y.clamp(0., page.height()));
-            let page = *page;
-            self.moving(|v| {
-                v.scroll.y = (page.y0 + y) * v.zoom;
-                if let Some(point) = to.point {
-                    let x =
-                        (page.x0 + point.x.clamp(0., page.width())) * v.zoom + v.logical_origin().x;
-                    if !(0. ..f64::from(v.size.0)).contains(&x) {
-                        v.scroll.x += x;
-                    }
+            self.scroll.y = (page.y0 + y) * self.zoom;
+            if let Some(point) = to.point {
+                let x = (page.x0 + point.x.clamp(0., page.width())) * self.zoom
+                    + self.logical_origin().x;
+                if !(0. ..f64::from(self.size.0)).contains(&x) {
+                    self.scroll.x += x;
                 }
-            });
+            }
+            self.clamp_scroll();
+            self.anchor = Some(self.document.locate(to.page, y));
         }
     }
 
-    /// Scrolls to where a location is in the document shown.
+    /// Scrolls to where a location is in the document shown. A relayout
+    /// keeps it at the top until the user scrolls or zooms.
     pub fn go_to_location(&mut self, location: Location) {
         self.go_to_destination(self.document.resolve(location));
+        self.anchor = Some(location);
     }
 
     /// The document laid out on other pages, for [`Viewer::relayout`] and
@@ -208,12 +208,6 @@ impl<T> Viewport<T> {
     pub(crate) fn relaid(&self, options: &LayoutOptions) -> Option<(Document, Location)> {
         let location = self.anchor.unwrap_or_else(|| self.location());
         Some((self.document.relaid(options)?, location))
-    }
-
-    /// Goes to the location a relayout kept, and holds on to it.
-    pub(crate) fn go_to_anchor(&mut self, location: Location) {
-        self.go_to_location(location);
-        self.anchor = Some(location);
     }
 
     fn key(&self) -> ((u32, u32), f64, Vec2) {
@@ -261,6 +255,9 @@ impl<T> Viewport<T> {
             visible: visible.map(|i| (i, self.place(&self.pages[i]))).collect(),
         };
         let document = &self.document;
+        if let Content::Laid(laid) = &document.content {
+            laid.new_frame();
+        }
         let drawings = self.drawings.get_or_insert_with(|| {
             Pages::new(match &document.content {
                 Content::Pdf(pdf) => Origin::Pdf(pdf.pdf.clone()),
@@ -294,8 +291,8 @@ impl<T> Viewport<T> {
         )
     }
 
-    /// Changes the zoom or scroll, keeping them in bounds; the location a
-    /// relayout kept is let go once the view actually moves.
+    /// Changes the zoom or scroll for the user, keeping them in bounds; the
+    /// location kept for a relayout is let go once the view actually moves.
     fn moving(&mut self, change: impl FnOnce(&mut Self)) {
         let before = (self.zoom, self.scroll);
         change(self);
@@ -391,7 +388,7 @@ impl Viewer {
             return false;
         };
         self.open(document);
-        self.go_to_anchor(location);
+        self.go_to_location(location);
         true
     }
     /// Replaces the document's layer as [`Document::set_layer`] does, so the
