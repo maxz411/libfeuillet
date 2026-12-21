@@ -1,8 +1,9 @@
 //! C entry points for native hosts. Handles and buffers must satisfy include/feuillet.h.
 use crate::arena::AppendArena;
 use crate::{
-    Annotation, DecryptionError, Document, Edit, HitTester, Kind, LoadPdfError, ObjectIdentifier,
-    Snapshot, TextLine,
+    Action, Annotation, DecryptionError, Destination, Document, Edit, Format, HitTester, Kind,
+    LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier, OpenError, OpenOptions,
+    OutlineEntry, Resources, Snapshot, TextLine,
     kurbo::{Point, Rect, Size},
 };
 use std::{
@@ -641,4 +642,397 @@ extern "C" fn feuillet_permissions(
     .ok()
     .flatten()
     .is_some()
+}
+
+// Formats other than PDF: see include/feuillet.h.
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FeuilletLayout {
+    page_width: f64,
+    page_height: f64,
+    margin_top: f64,
+    margin_right: f64,
+    margin_bottom: f64,
+    margin_left: f64,
+    font_size: f64,
+}
+
+impl FeuilletLayout {
+    fn options(layout: Option<&Self>) -> LayoutOptions {
+        layout
+            .map_or_else(LayoutOptions::default, |layout| LayoutOptions {
+                page: Size::new(layout.page_width, layout.page_height),
+                margins: Margins {
+                    top: layout.margin_top,
+                    right: layout.margin_right,
+                    bottom: layout.margin_bottom,
+                    left: layout.margin_left,
+                },
+                font_size: layout.font_size,
+            })
+            .normalized()
+    }
+}
+
+impl From<LayoutOptions> for FeuilletLayout {
+    fn from(options: LayoutOptions) -> Self {
+        Self {
+            page_width: options.page.width,
+            page_height: options.page.height,
+            margin_top: options.margins.top,
+            margin_right: options.margins.right,
+            margin_bottom: options.margins.bottom,
+            margin_left: options.margins.left,
+            font_size: options.font_size,
+        }
+    }
+}
+
+type ResourceSink = extern "C" fn(*mut std::ffi::c_void, *const u8, usize);
+type ResourceReader = extern "C" fn(
+    *mut std::ffi::c_void,
+    *const u8,
+    usize,
+    *mut std::ffi::c_void,
+    ResourceSink,
+) -> bool;
+
+/// The host's reader, called only inside `feuillet_open_with`.
+struct HostResources {
+    context: *mut std::ffi::c_void,
+    read: ResourceReader,
+}
+
+impl Resources for HostResources {
+    fn read(&self, path: &str) -> Option<Vec<u8>> {
+        extern "C" fn write(sink: *mut std::ffi::c_void, bytes: *const u8, length: usize) {
+            if sink.is_null() || bytes.is_null() || length > isize::MAX as usize {
+                return;
+            }
+            // SAFETY: the sink is the vector below, alive for the reader's
+            // call, and the host gives a readable buffer of this length.
+            unsafe {
+                (*sink.cast::<Vec<u8>>())
+                    .extend_from_slice(std::slice::from_raw_parts(bytes, length));
+            }
+        }
+        let mut file = Vec::new();
+        let read = (self.read)(
+            self.context,
+            path.as_ptr(),
+            path.len(),
+            (&raw mut file).cast(),
+            write,
+        );
+        read.then_some(file)
+    }
+}
+
+#[repr(C)]
+struct FeuilletOpenOptions {
+    format: c_int,
+    password: *const u8,
+    password_length: usize,
+    layout: *const FeuilletLayout,
+    resource_context: *mut std::ffi::c_void,
+    read_resource: Option<ResourceReader>,
+}
+
+const OPENED: c_int = 1;
+const OPEN_PASSWORD: c_int = 2;
+const OPEN_UNSUPPORTED: c_int = 3;
+const OPEN_PROTECTED: c_int = 4;
+const OPEN_FIXED_LAYOUT: c_int = 5;
+const OPEN_DAMAGED: c_int = 6;
+
+#[repr(C)]
+struct FeuilletOpened {
+    document: *mut Document,
+    status: c_int,
+}
+
+fn format(number: c_int) -> Option<Option<Format>> {
+    Some(match number {
+        0 => None,
+        1 => Some(Format::Pdf),
+        2 => Some(Format::Djvu),
+        3 => Some(Format::Epub),
+        4 => Some(Format::Markdown),
+        _ => return None,
+    })
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_open_with(
+    bytes: *const u8,
+    length: usize,
+    options: *const FeuilletOpenOptions,
+) -> FeuilletOpened {
+    let open = || {
+        if bytes.is_null() || length > isize::MAX as usize {
+            return Err(OpenError::Damaged("no bytes".into()));
+        }
+        // SAFETY: the caller supplies readable buffers for the duration of this call.
+        let options = unsafe { options.as_ref() };
+        let mut password = "";
+        let mut resources = None;
+        let mut layout = None;
+        let mut named = None;
+        if let Some(options) = options {
+            named = format(options.format).ok_or(OpenError::Unsupported)?;
+            if options.password_length != 0 {
+                if options.password.is_null() || options.password_length > isize::MAX as usize {
+                    return Err(OpenError::Password);
+                }
+                // SAFETY: as above.
+                let raw = unsafe {
+                    std::slice::from_raw_parts(options.password, options.password_length)
+                };
+                password = std::str::from_utf8(raw).map_err(|_| OpenError::Password)?;
+            }
+            // SAFETY: as above.
+            layout = unsafe { options.layout.as_ref() };
+            resources = options.read_resource.map(|read| HostResources {
+                context: options.resource_context,
+                read,
+            });
+        }
+        // SAFETY: as above, for the file's data.
+        let data = unsafe { std::slice::from_raw_parts(bytes, length) };
+        // Room for a PDF layer's update up front, so the document keeps this copy.
+        let capacity = length
+            .checked_add(AppendArena::TAIL_CAPACITY)
+            .ok_or_else(|| OpenError::Damaged("too large".into()))?;
+        let mut copy = Vec::with_capacity(capacity);
+        copy.extend_from_slice(data);
+        Document::open(
+            copy,
+            &OpenOptions {
+                format: named,
+                password,
+                layout: FeuilletLayout::options(layout),
+                resources: resources.as_ref().map(|r| r as &dyn Resources),
+                fonts: &[],
+            },
+        )
+    };
+    let (document, status) = match catch_unwind(AssertUnwindSafe(open)) {
+        Ok(Ok(document)) => (Box::into_raw(Box::new(document)), OPENED),
+        Ok(Err(OpenError::Password)) => (null_mut(), OPEN_PASSWORD),
+        Ok(Err(OpenError::Unsupported)) => (null_mut(), OPEN_UNSUPPORTED),
+        Ok(Err(OpenError::Protected)) => (null_mut(), OPEN_PROTECTED),
+        Ok(Err(OpenError::FixedLayout)) => (null_mut(), OPEN_FIXED_LAYOUT),
+        Ok(Err(OpenError::Damaged(_))) | Err(_) => (null_mut(), OPEN_DAMAGED),
+    };
+    FeuilletOpened { document, status }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_format(doc: Option<&Document>) -> c_int {
+    doc.map_or(0, |doc| doc.format() as c_int)
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_layout(doc: Option<&Document>, layout: Option<&mut FeuilletLayout>) -> bool {
+    let Some(options) = doc.and_then(Document::layout) else {
+        return false;
+    };
+    if let Some(layout) = layout {
+        *layout = options.into();
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_relayout(
+    doc: Option<&Document>,
+    layout: Option<&FeuilletLayout>,
+) -> *mut Document {
+    catch_unwind(AssertUnwindSafe(|| {
+        doc?.relaid(&FeuilletLayout::options(layout))
+            .map(Box::new)
+            .map(Box::into_raw)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(null_mut())
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FeuilletLocation {
+    section: u32,
+    offset: u32,
+}
+
+impl From<Location> for FeuilletLocation {
+    fn from(location: Location) -> Self {
+        Self {
+            section: location.section,
+            offset: location.offset,
+        }
+    }
+}
+
+impl From<FeuilletLocation> for Location {
+    fn from(location: FeuilletLocation) -> Self {
+        Self {
+            section: location.section,
+            offset: location.offset,
+        }
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FeuilletDestination {
+    page: usize,
+    x: f64,
+    y: f64,
+    has_point: bool,
+}
+
+/// A destination with its point as fractions of its page.
+fn destination(doc: &Document, to: Destination) -> FeuilletDestination {
+    let point = to
+        .point
+        .filter(|_| to.page < doc.page_count())
+        .map(|point| {
+            let size = doc.page_size(to.page);
+            (point.x / size.width, point.y / size.height)
+        });
+    match point {
+        Some((x, y)) if x.is_finite() && y.is_finite() => FeuilletDestination {
+            page: to.page,
+            x: x.clamp(0., 1.),
+            y: y.clamp(0., 1.),
+            has_point: true,
+        },
+        _ => FeuilletDestination {
+            page: to.page,
+            ..Default::default()
+        },
+    }
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_locate(doc: Option<&Document>, page: usize, y: f64) -> FeuilletLocation {
+    catch_unwind(AssertUnwindSafe(|| {
+        let doc = doc.filter(|doc| page < doc.page_count())?;
+        Some(doc.locate(page, y * doc.page_size(page).height).into())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_resolve(
+    doc: Option<&Document>,
+    location: FeuilletLocation,
+) -> FeuilletDestination {
+    catch_unwind(AssertUnwindSafe(|| {
+        let doc = doc?;
+        Some(destination(doc, doc.resolve(location.into())))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or_default()
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_carry(
+    from: Option<&Document>,
+    location: FeuilletLocation,
+    to: Option<&Document>,
+) -> FeuilletLocation {
+    catch_unwind(AssertUnwindSafe(|| {
+        Some(from?.carry(location.into(), to?).into())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(location)
+}
+
+type OutlineVisitor =
+    extern "C" fn(*mut std::ffi::c_void, usize, *const u8, usize, bool, FeuilletDestination);
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_outline(
+    doc: Option<&Document>,
+    context: *mut std::ffi::c_void,
+    visit: Option<OutlineVisitor>,
+) -> usize {
+    fn walk(
+        doc: &Document,
+        entries: &[OutlineEntry],
+        depth: usize,
+        visit: &mut impl FnMut(usize, &OutlineEntry, Option<FeuilletDestination>),
+    ) -> usize {
+        entries
+            .iter()
+            .map(|entry| {
+                visit(
+                    depth,
+                    entry,
+                    entry.destination.map(|to| destination(doc, to)),
+                );
+                1 + walk(doc, &entry.children, depth + 1, visit)
+            })
+            .sum()
+    }
+    catch_unwind(AssertUnwindSafe(|| {
+        let (doc, visit) = (doc?, visit?);
+        Some(walk(doc, &doc.outline(), 0, &mut |depth, entry, to| {
+            visit(
+                context,
+                depth,
+                entry.title.as_ptr(),
+                entry.title.len(),
+                to.is_some(),
+                to.unwrap_or_default(),
+            );
+        }))
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
+}
+
+type LinkVisitor =
+    extern "C" fn(*mut std::ffi::c_void, f64, f64, f64, f64, *const u8, usize, FeuilletDestination);
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_links(
+    doc: Option<&Document>,
+    page: usize,
+    context: *mut std::ffi::c_void,
+    visit: Option<LinkVisitor>,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (doc, visit) = (doc.filter(|doc| page < doc.page_count())?, visit?);
+        let size = doc.page_size(page);
+        let links = doc.links(page);
+        for link in &links {
+            let (url, to) = match &link.action {
+                Action::GoTo(to) => (None, destination(doc, *to)),
+                Action::Open(url) => (Some(url), FeuilletDestination::default()),
+            };
+            visit(
+                context,
+                link.rect.x0 / size.width,
+                link.rect.y0 / size.height,
+                link.rect.x1 / size.width,
+                link.rect.y1 / size.height,
+                url.map_or(std::ptr::null(), |url| url.as_ptr()),
+                url.map_or(0, String::len),
+                to,
+            );
+        }
+        Some(links.len())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
 }

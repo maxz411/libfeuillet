@@ -1,0 +1,24 @@
+[package]
+name = "feuillet-flow"
+version = "0.1.0"
+edition = "2024"
+rust-version = "1.96"
+description = "Lays styled text out into pages for libfeuillet: block flow, tables, lists and pagination on parley"
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/maxz411/libfeuillet"
+
+[features]
+# System fonts as fallbacks. Off in browsers, where the host supplies fonts.
+system-fonts = ["parley/system"]
+# LaTeX formulas through RaTeX. Without it a formula shows as its source.
+math = ["dep:ratex-layout"]
+
+[dependencies]
+feuillet-page = { path = "../page" }
+parley = { version = "0.14.0", default-features = false, features = ["std"] }
+# Images in books: decoded when drawn, behind feuillet_page::Raster.
+zune-jpeg = { version = "0.5.15", default-features = false, features = ["std"] }
+png = "0.18.1"
+gif = { version = "0.14.2", default-features = false, features = ["std"] }
+image-webp = "0.2.5"
+ratex-layout = { version = "0.1.16", optional = true }

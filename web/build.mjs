@@ -7,9 +7,11 @@ const cwd = import.meta.dirname;
 const target = "wasm32-unknown-unknown";
 // Compile the CPU coverage and compositing loops with WebAssembly SIMD.
 process.env.RUSTFLAGS = [process.env.RUSTFLAGS, "-Ctarget-feature=+simd128"].filter(Boolean).join(" ");
-const { target_directory: directory, packages: [crate] } = JSON.parse(
+const { target_directory: directory, packages } = JSON.parse(
   execFileSync("cargo", ["metadata", "--format-version=1", "--no-deps"], { cwd }),
 );
+// The workspace also holds the format crates; the module is built from its root package.
+const crate = packages.find((p) => p.name === "libfeuillet");
 
 function run(cmd, ...args) {
   execFileSync(cmd, args, { cwd, stdio: "inherit" });

@@ -2,7 +2,7 @@
 name = "libfeuillet"
 version = "0.1.0"
 edition = "2024"
-rust-version = "1.92"
+rust-version = "1.96"
 description = "A wgpu-rendered PDF viewer for embedding in other apps"
 license = "MIT OR Apache-2.0"
 repository = "https://github.com/maxz411/libfeuillet"
@@ -14,7 +14,26 @@ categories = ["graphics", "rendering"]
 name = "feuillet"
 crate-type = ["cdylib", "rlib"]
 
+[workspace]
+members = ["page", "flow", "markdown", "epub"]
+
+[features]
+# PDF is always built in. Each other format is a feature, off by default, so
+# an embedder (and the web module) carries only what it opens.
+default = []
+djvu = []
+epub = ["dep:feuillet-epub", "dep:feuillet-flow"]
+markdown = ["dep:feuillet-markdown", "dep:feuillet-flow"]
+# LaTeX formulas in Markdown, drawn by RaTeX. Without it they show as source.
+math = ["feuillet-flow?/math"]
+# System fonts as fallbacks for EPUB and Markdown text. Leave off in a browser.
+system-fonts = ["feuillet-flow?/system-fonts"]
+
 [dependencies]
+feuillet-page = { path = "page" }
+feuillet-flow = { path = "flow", optional = true }
+feuillet-markdown = { path = "markdown", optional = true }
+feuillet-epub = { path = "epub", optional = true }
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
 hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "1ad611c2a72a04398fa3e5c1ff2b6e355250d3aa" }
 hayro = { git = "https://github.com/maxz411/hayro", rev = "1ad611c2a72a04398fa3e5c1ff2b6e355250d3aa" }
