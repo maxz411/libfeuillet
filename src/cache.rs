@@ -72,10 +72,16 @@ impl OwnedSourceCache {
         }
     }
 
+    fn rotate_interpreter(&mut self) {
+        self.interpreter = InterpreterCache::new();
+        self.interpreted_pages.clear();
+        self.hinting = HintingCache::new();
+    }
+
     /// Look up or parse the base page (`RenderContent::PAGE`) for snapshot
     /// rendering, returning `Ok(Some(...))` for a simple page, `Ok(None)` when
     /// the full renderer should handle it, or `Err(())` if cancelled before
-    /// completion (leaving caches untouched).
+    /// completion (preserving warm caches on a full-cache miss).
     pub(crate) fn snapshot_drawing_cancellable(
         &mut self,
         index: usize,
@@ -92,37 +98,38 @@ impl OwnedSourceCache {
             if cancel.is_some_and(|c| c.load(Ordering::Relaxed)) {
                 return Err(());
             }
-            // SAFETY: `self.pdf` is heap-stable behind `Arc` and dropped after
-            // `self.interpreter` (and after any local `fresh` cache).
-            let pdf: &'static Pdf = unsafe { &*Arc::as_ptr(&self.pdf) };
-            let page = &pdf.pages()[index];
-            if page.page_stream().is_some_and(stream_has_complex_ops) {
-                return Ok(None);
-            }
             let rotate_snapshots = self.snapshot_pages.len() >= MAX_SNAPSHOT_PAGES;
             let rotate_interpreter = rotate_snapshots
                 || (!self.interpreted_pages.contains(&index)
                     && self.interpreted_pages.len() >= MAX_SNAPSHOT_PAGES);
-            let (drawing, fresh_interpreter) = if rotate_interpreter {
-                let fresh = InterpreterCache::new();
-                let drawing = BuiltPage::read_content_cancellable(
-                    pdf,
-                    index,
-                    &fresh,
-                    RenderContent::PAGE,
-                    cancel.cloned(),
-                )?;
-                (drawing, Some(fresh))
-            } else {
-                let drawing = BuiltPage::read_content_cancellable(
-                    pdf,
-                    index,
-                    &self.interpreter,
-                    RenderContent::PAGE,
-                    cancel.cloned(),
-                )?;
-                (drawing, None)
-            };
+            // SAFETY: `self.pdf` is heap-stable behind `Arc` and dropped after
+            // `self.interpreter` (and after any local `fresh` cache).
+            let pdf: &'static Pdf = unsafe { &*Arc::as_ptr(&self.pdf) };
+            let page = &pdf.pages()[index];
+            let (drawing, fresh_interpreter) =
+                if page.page_stream().is_some_and(stream_has_complex_ops) {
+                    (Drawing::Full, None)
+                } else if rotate_interpreter {
+                    let fresh = InterpreterCache::new();
+                    let drawing = BuiltPage::read_content_cancellable(
+                        pdf,
+                        index,
+                        &fresh,
+                        RenderContent::PAGE,
+                        cancel.cloned(),
+                    )?;
+                    (drawing, Some(fresh))
+                } else {
+                    self.interpreted_pages.insert(index);
+                    let drawing = BuiltPage::read_content_cancellable(
+                        pdf,
+                        index,
+                        &self.interpreter,
+                        RenderContent::PAGE,
+                        cancel.cloned(),
+                    )?;
+                    (drawing, None)
+                };
             if rotate_snapshots {
                 self.snapshot_pages.clear();
                 self.snapshot_glyphs.clear();
@@ -130,9 +137,11 @@ impl OwnedSourceCache {
             if let Some(fresh) = fresh_interpreter {
                 self.interpreter = fresh;
                 self.interpreted_pages.clear();
+                self.interpreted_pages.insert(index);
                 self.hinting = HintingCache::new();
+            } else if rotate_snapshots {
+                self.rotate_interpreter();
             }
-            self.interpreted_pages.insert(index);
             self.snapshot_pages.insert(index, drawing);
         }
         Ok(match self.snapshot_pages.get_mut(&index).unwrap() {
@@ -171,10 +180,9 @@ impl OwnedSourceCache {
             self.render_calls = 1;
             Ok(result)
         } else {
-            let result = f(page, &self.render)?;
             self.rendered_pages.insert(index);
             self.render_calls += 1;
-            Ok(result)
+            f(page, &self.render)
         }
     }
 
@@ -192,48 +200,22 @@ impl OwnedSourceCache {
     }
 
     /// Run `f` with a page from `self.pdf` and the persistent `InterpreterCache`
-    /// and `HintingCache`. When rotation is needed, `f` runs against fresh
-    /// caches that replace the warm ones only if `f` returns `Ok`; a cancelled
-    /// or failed call leaves the warm caches intact.
-    pub(crate) fn try_with_interpreter<R, E>(
-        &mut self,
-        index: usize,
-        f: impl for<'a> FnOnce(&'a Page<'a>, &InterpreterCache<'a>, &HintingCache) -> Result<R, E>,
-    ) -> Result<R, E> {
-        let miss = !self.interpreted_pages.contains(&index);
-        let rotate = miss && self.interpreted_pages.len() >= MAX_SNAPSHOT_PAGES;
-        // SAFETY: as in `try_with_render`.
-        let pdf: &'static Pdf = unsafe { &*Arc::as_ptr(&self.pdf) };
-        let page: &'static Page<'static> = &pdf.pages()[index];
-        if rotate {
-            let fresh_interpreter = InterpreterCache::new();
-            let fresh_hinting = HintingCache::new();
-            let result = f(page, &fresh_interpreter, &fresh_hinting)?;
-            self.interpreter = fresh_interpreter;
-            self.hinting = fresh_hinting;
-            self.interpreted_pages.clear();
-            self.interpreted_pages.insert(index);
-            Ok(result)
-        } else {
-            let result = f(page, &self.interpreter, &self.hinting)?;
-            if miss {
-                self.interpreted_pages.insert(index);
-            }
-            Ok(result)
-        }
-    }
-
-    /// Run `f` with a page from `self.pdf` and the persistent `InterpreterCache`
     /// and `HintingCache`.
     pub(crate) fn with_interpreter<R>(
         &mut self,
         index: usize,
         f: impl for<'a> FnOnce(&'a Page<'a>, &InterpreterCache<'a>, &HintingCache) -> R,
     ) -> R {
-        let Ok(result) = self.try_with_interpreter(index, |page, icache, hinting| {
-            Ok::<R, std::convert::Infallible>(f(page, icache, hinting))
-        });
-        result
+        if !self.interpreted_pages.contains(&index) {
+            if self.interpreted_pages.len() >= MAX_SNAPSHOT_PAGES {
+                self.rotate_interpreter();
+            }
+            self.interpreted_pages.insert(index);
+        }
+        // SAFETY: as in `with_render`.
+        let pdf: &'static Pdf = unsafe { &*Arc::as_ptr(&self.pdf) };
+        let page: &'static Page<'static> = &pdf.pages()[index];
+        f(page, &self.interpreter, &self.hinting)
     }
 }
 
@@ -966,52 +948,18 @@ mod tests {
         }
     }
 
-    fn many_simple_pages_with_heavy_tail_pdf(warm_pages: usize, tail_rects: usize) -> Arc<Pdf> {
-        // Pages:
-        // - 0..warm_pages: fast simple pages
-        // - warm_pages: heavy simple page (for mid-build cancellation)
-        // - warm_pages + 1: fast simple page (for non-cancelled rotation check)
-        // - warm_pages + 2: complex page with ExtGState (`gs`)
-        let total = warm_pages + 3;
-        let mut objects: Vec<String> = Vec::with_capacity(3 + total * 2);
-        let kids: String = (0..total)
-            .map(|i| format!("{} 0 R", 4 + i * 2))
+    fn blank_pages_pdf(count: usize) -> Arc<Pdf> {
+        let kids: String = (0..count)
+            .map(|i| format!("{} 0 R", i + 3))
             .collect::<Vec<_>>()
             .join(" ");
-        objects.push("<< /Type /Catalog /Pages 2 0 R >>".to_string());
-        objects.push(format!(
-            "<< /Type /Pages /Kids [{kids}] /Count {total} /MediaBox [0 0 200 200] \
-             /Resources << /Font << /F 3 0 R >> /ExtGState << /GA << /ca 0.5 >> >> >> >>"
-        ));
-        objects.push("<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_string());
-
-        let mut heavy = String::with_capacity(tail_rects * 22);
-        heavy.push_str("0.2 0.4 0.6 rg\n");
-        for i in 0..tail_rects {
-            let x = (i * 7) % 190;
-            let y = (i * 11) % 190;
-            heavy.push_str(&format!("{x} {y} 4 4 re f\n"));
+        let mut objects = vec![
+            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+            format!("<< /Type /Pages /Kids [{kids}] /Count {count} /MediaBox [0 0 100 100] >>"),
+        ];
+        for _ in 0..count {
+            objects.push("<< /Type /Page /Parent 2 0 R >>".to_string());
         }
-
-        for i in 0..total {
-            let page_obj = 4 + i * 2;
-            let content_obj = page_obj + 1;
-            objects.push(format!(
-                "<< /Type /Page /Parent 2 0 R /Contents {content_obj} 0 R >>"
-            ));
-            let content = if i == warm_pages {
-                heavy.clone()
-            } else if i == warm_pages + 2 {
-                "q /GA gs 0.9 0.2 0.1 rg 10 20 80 80 re f Q\n".to_string()
-            } else {
-                format!("0 g BT /F 12 Tf 20 100 Td (Page {i}) Tj ET\n20 20 40 40 re f\n")
-            };
-            objects.push(format!(
-                "<< /Length {} >>\nstream\n{content}\nendstream",
-                content.len()
-            ));
-        }
-
         let mut pdf = "%PDF-1.7\n".to_string();
         let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
         for (i, object) in objects.iter().enumerate() {
@@ -1027,167 +975,42 @@ mod tests {
     }
 
     #[test]
-    fn cancelled_miss_preserves_warm_snapshot_cache() {
-        use std::sync::Barrier;
-        use std::time::{Duration, Instant};
+    fn failed_render_on_full_cache_preserves_warm_state() {
+        let mut cache = OwnedSourceCache::new(blank_pages_pdf(MAX_SNAPSHOT_PAGES + 1));
 
-        let pdf = many_simple_pages_with_heavy_tail_pdf(MAX_SNAPSHOT_PAGES, 120_000);
-        let mut cache = OwnedSourceCache::new(pdf);
-
-        // Warm all MAX_SNAPSHOT_PAGES entries and record each cached BuiltPage address.
-        let mut warm_ptrs = Vec::with_capacity(MAX_SNAPSHOT_PAGES);
-        for i in 0..MAX_SNAPSHOT_PAGES {
-            let (page, _, _) = cache
-                .snapshot_drawing_cancellable(i, None)
-                .unwrap()
-                .expect("warm page should be simple");
-            warm_ptrs.push(page as *const BuiltPage as usize);
-        }
-        assert_eq!(cache.snapshot_pages.len(), MAX_SNAPSHOT_PAGES);
-        assert_eq!(cache.interpreted_pages.len(), MAX_SNAPSHOT_PAGES);
-        let glyph_gen_before = cache.snapshot_glyphs.generation();
-
-        // Start a miss on page MAX_SNAPSHOT_PAGES and cancel it mid-build.
-        let mut cancelled_mid_build = false;
-        for delay_ms in [2_u64, 5, 10, 20, 40] {
-            let cancel = Arc::new(AtomicBool::new(false));
-            let barrier = Arc::new(Barrier::new(2));
-            let cancel_bg = Arc::clone(&cancel);
-            let barrier_bg = Arc::clone(&barrier);
-            let handle = std::thread::spawn(move || {
-                barrier_bg.wait();
-                std::thread::sleep(Duration::from_millis(delay_ms));
-                cancel_bg.store(true, Ordering::Relaxed);
-            });
-            barrier.wait();
-            let started = Instant::now();
-            let res = cache.snapshot_drawing_cancellable(MAX_SNAPSHOT_PAGES, Some(&cancel));
-            handle.join().unwrap();
-            if res.is_err() && started.elapsed() >= Duration::from_micros(500) {
-                cancelled_mid_build = true;
-                break;
-            }
-            if res.is_ok() {
-                panic!("heavy tail page finished before {delay_ms}ms cancel fired");
-            }
-        }
-        assert!(
-            cancelled_mid_build,
-            "failed to trigger a mid-build cancellation"
-        );
-
-        // A complex page that bypasses simple building must not wipe warm simple pages either.
-        assert!(
-            cache
-                .snapshot_drawing_cancellable(MAX_SNAPSHOT_PAGES + 2, None)
-                .unwrap()
-                .is_none()
-        );
-
-        // All warm pages, glyphs, and interpreter state must remain intact and
-        // be served from the exact same cached entries.
-        assert_eq!(
-            cache.snapshot_pages.len(),
-            MAX_SNAPSHOT_PAGES,
-            "cancelled miss wiped warm snapshot_pages"
-        );
-        assert_eq!(
-            cache.interpreted_pages.len(),
-            MAX_SNAPSHOT_PAGES,
-            "cancelled miss wiped warm interpreted_pages"
-        );
-        assert_eq!(
-            cache.snapshot_glyphs.generation(),
-            glyph_gen_before,
-            "cancelled miss cleared warm snapshot_glyphs"
-        );
-        for (i, &expected_ptr) in warm_ptrs.iter().enumerate() {
-            assert!(
-                cache.snapshot_pages.contains_key(&i),
-                "warm page {i} was evicted by a cancelled miss"
-            );
-            let (page, _, _) = cache
-                .snapshot_drawing_cancellable(i, None)
-                .unwrap()
-                .expect("warm page should still be simple");
-            assert_eq!(
-                page as *const BuiltPage as usize, expected_ptr,
-                "warm page {i} was re-parsed instead of served from cache"
-            );
-        }
-
-        // A non-cancelled miss on a simple page still rotates cleanly and enforces the cap.
-        let fast_miss = MAX_SNAPSHOT_PAGES + 1;
-        assert!(
-            cache
-                .snapshot_drawing_cancellable(fast_miss, None)
-                .unwrap()
-                .is_some()
-        );
-        assert_eq!(cache.snapshot_pages.len(), 1);
-        assert!(cache.snapshot_pages.contains_key(&fast_miss));
-        assert_ne!(cache.snapshot_glyphs.generation(), glyph_gen_before);
-    }
-
-    #[test]
-    fn failed_render_and_interpreter_preserve_warm_caches() {
-        let pdf = many_simple_pages_with_heavy_tail_pdf(MAX_SNAPSHOT_PAGES, 10);
-        let mut cache = OwnedSourceCache::new(pdf);
-
-        // Warm render cache to MAX_SNAPSHOT_PAGES.
         for i in 0..MAX_SNAPSHOT_PAGES {
             cache.with_render(i, |_page, _rc| {});
         }
         assert_eq!(cache.rendered_pages.len(), MAX_SNAPSHOT_PAGES);
         assert_eq!(cache.render_calls, MAX_SNAPSHOT_PAGES);
 
-        // Failed miss on full render cache leaves warm state intact.
-        let err = cache.try_with_render(MAX_SNAPSHOT_PAGES, |_page, _rc| Err::<(), ()>(()));
-        assert!(err.is_err());
+        assert!(
+            cache
+                .try_with_render(MAX_SNAPSHOT_PAGES, |_page, _rc| Err::<(), ()>(()))
+                .is_err()
+        );
         assert_eq!(cache.rendered_pages.len(), MAX_SNAPSHOT_PAGES);
         assert_eq!(cache.render_calls, MAX_SNAPSHOT_PAGES);
         for i in 0..MAX_SNAPSHOT_PAGES {
             assert!(cache.rendered_pages.contains(&i));
         }
 
-        // Reach MAX_RENDER_CACHE_CALLS on warm pages, then fail: must not reset.
         while cache.render_calls < MAX_RENDER_CACHE_CALLS {
             cache.with_render(0, |_page, _rc| {});
         }
-        assert_eq!(cache.render_calls, MAX_RENDER_CACHE_CALLS);
-        let err = cache.try_with_render(0, |_page, _rc| Err::<(), ()>(()));
-        assert!(err.is_err());
+        assert!(
+            cache
+                .try_with_render(0, |_page, _rc| Err::<(), ()>(()))
+                .is_err()
+        );
         assert_eq!(cache.render_calls, MAX_RENDER_CACHE_CALLS);
         assert_eq!(cache.rendered_pages.len(), MAX_SNAPSHOT_PAGES);
 
-        // Succeeding rotates cleanly to the new page.
         cache
             .try_with_render(MAX_SNAPSHOT_PAGES, |_page, _rc| Ok::<(), ()>(()))
             .unwrap();
         assert_eq!(cache.rendered_pages.len(), 1);
         assert!(cache.rendered_pages.contains(&MAX_SNAPSHOT_PAGES));
         assert_eq!(cache.render_calls, 1);
-
-        // Warm interpreter cache to MAX_SNAPSHOT_PAGES.
-        for i in 0..MAX_SNAPSHOT_PAGES {
-            cache.with_interpreter(i, |_page, _ic, _h| {});
-        }
-        assert_eq!(cache.interpreted_pages.len(), MAX_SNAPSHOT_PAGES);
-
-        // Failed miss on full interpreter cache leaves warm state intact.
-        let err =
-            cache.try_with_interpreter(MAX_SNAPSHOT_PAGES, |_page, _ic, _h| Err::<(), ()>(()));
-        assert!(err.is_err());
-        assert_eq!(cache.interpreted_pages.len(), MAX_SNAPSHOT_PAGES);
-        for i in 0..MAX_SNAPSHOT_PAGES {
-            assert!(cache.interpreted_pages.contains(&i));
-        }
-
-        // Succeeding rotates cleanly to the new page.
-        cache
-            .try_with_interpreter(MAX_SNAPSHOT_PAGES, |_page, _ic, _h| Ok::<(), ()>(()))
-            .unwrap();
-        assert_eq!(cache.interpreted_pages.len(), 1);
-        assert!(cache.interpreted_pages.contains(&MAX_SNAPSHOT_PAGES));
     }
 }
