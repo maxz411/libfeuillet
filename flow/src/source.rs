@@ -50,6 +50,9 @@ impl SectionPages {
         bottom: f64,
     ) -> Self {
         let page_of = |slice: usize, y: f64| {
+            if continuous {
+                return pages[1..].partition_point(|page| page.start <= y + 0.01);
+            }
             let first = pages.partition_point(|page| page.slices.end <= slice);
             (first..pages.len())
                 .find(|&index| {
@@ -273,7 +276,7 @@ impl Source for FlowSource {
         // What carries on past a continuous piece is drawn past its edges, so
         // it covers their pixels whole. Nothing shows off the page.
         if let Some(color) = pages.background {
-            let past = if pages.continuous { 1. } else { 0. };
+            let past = if pages.continuous { 16. } else { 0. };
             ops.push(Op::Rect {
                 rect: Rect::new(0., -past, size.width, size.height + past),
                 color,

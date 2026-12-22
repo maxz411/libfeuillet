@@ -920,4 +920,21 @@ fn a_continuous_layouts_pieces_stack_into_the_column() {
         y += size.height;
     }
     assert_eq!(y, whole.page_size(0).height);
+
+    // Nor does the viewer's backdrop show between them at any zoom.
+    let mut viewer = CpuViewer::new(pieces);
+    viewer.resize(160, 1600);
+    for zoom in [0.4, 0.73, 1.1] {
+        viewer.zoom_to(zoom, Point::ZERO);
+        viewer.go_to(0);
+        for _ in 0..3 {
+            let pixels = viewer.render().unwrap();
+            let margin = pixels.as_chunks::<4>().0.iter().skip(4).step_by(160);
+            assert!(
+                !margin.clone().any(|p| *p == [82, 82, 82, 255]),
+                "at {zoom}"
+            );
+            viewer.scroll_by(Vec2::new(0., 400.));
+        }
+    }
 }

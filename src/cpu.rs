@@ -213,7 +213,13 @@ impl CpuViewer {
                                 ctx.fill_rect(&shifted_paper);
                                 let to_device = Affine::translate(shifted_paper.origin().to_vec2())
                                     * Affine::scale(zoom);
-                                laid.paint(i, ctx, to_device, visible.intersect(shifted_paper));
+                                laid.paint(
+                                    i,
+                                    ctx,
+                                    to_device,
+                                    shifted_paper,
+                                    visible.intersect(shifted_paper),
+                                );
                             }
                         }
                     }
@@ -1059,7 +1065,7 @@ fn laid_render_direct(
             let to_device = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
             let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
             laid.new_frame();
-            laid.paint(index, ctx, to_device, visible);
+            laid.paint(index, ctx, to_device, laid.paper(index, to_device), visible);
             if is_cancelled(cancel) {
                 return Err(SnapshotError::Cancelled);
             }
