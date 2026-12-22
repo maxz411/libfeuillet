@@ -439,10 +439,18 @@ fn a_tables_last_border_stays_on_its_page() {
     let borders = |page: usize| {
         let ops = source.drawing(page).ops;
         ops.iter()
-            .filter(|op| matches!(op, Op::Rect { .. }))
-            .count()
+            .filter_map(|op| match op {
+                Op::Rect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
     };
-    assert_eq!((source.page_count(), borders(0), borders(1)), (2, 4, 0));
+    assert_eq!(source.page_count(), 2);
+    assert_eq!((borders(0).len(), borders(1).len()), (4, 0));
+    // The bottom one is where the row put it, not pulled up over its text.
+    let bottom = borders(0).iter().map(|rect| rect.y1).fold(0., f64::max);
+    let line = source.text(0).lines[0].bounds;
+    assert!(bottom - 3. >= line.y1 - 0.01, "{bottom} {line:?}");
 }
 
 #[test]
