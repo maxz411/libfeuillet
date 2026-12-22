@@ -64,6 +64,7 @@ pub fn options() -> LayoutOptions {
             left: 20.,
         },
         font_size: 12.,
+        continuous: false,
     }
 }
 

@@ -18,9 +18,16 @@ use crate::{Content, Heading};
 pub(crate) struct SectionPages {
     pub flow: Flow,
     pub pages: Vec<PageRange>,
+    /// The size of each page, or with `continuous` the width and the
+    /// height of a page laid out with margins.
     pub size: Size,
     /// Where the column's top left sits on a page.
     pub origin: Point,
+    /// The pages tile the column, each as tall as its share of it, with
+    /// the top margin only on the first and the bottom one only on the last.
+    pub continuous: bool,
+    /// The bottom margin, which with `continuous` only the last page has.
+    pub bottom: f64,
     /// The page each anchor is on, by anchor index.
     pub anchor_pages: Vec<usize>,
     /// Anchor indices sorted by source offset.
@@ -33,8 +40,19 @@ pub(crate) struct SectionPages {
 }
 
 impl SectionPages {
-    pub fn new(flow: Flow, pages: Vec<PageRange>, size: Size, origin: Point, fixed: bool) -> Self {
+    pub fn new(
+        flow: Flow,
+        pages: Vec<PageRange>,
+        size: Size,
+        origin: Point,
+        fixed: bool,
+        continuous: bool,
+        bottom: f64,
+    ) -> Self {
         let page_of = |slice: usize, y: f64| {
+            if continuous {
+                return pages[1..].partition_point(|page| page.start <= y + 0.01);
+            }
             let first = pages.partition_point(|page| page.slices.end <= slice);
             (first..pages.len())
                 .find(|&index| {
@@ -50,37 +68,66 @@ impl SectionPages {
             .collect();
         let mut by_source: Vec<usize> = (0..flow.anchors.len()).collect();
         by_source.sort_by_key(|&index| (flow.anchors[index].start, index));
-        let mut fragments = HashMap::new();
-        for fragment in &flow.fragments {
-            let page = page_of(fragment.slice, fragment.y);
-            let y = (fragment.y - pages[page].start).max(0.) + origin.y;
-            fragments
-                .entry(fragment.id.clone())
-                .or_insert((page, Point::new(fragment.x, y)));
-        }
-        // A reflowing section with nothing to show (an empty navigation
-        // document, a page of only white space) takes no page; links to it go
-        // to the next section's first page.
-        let (pages, fragments) = if !fixed && flow.items.is_empty() && flow.decorations.is_empty() {
-            (Vec::new(), HashMap::new())
-        } else {
-            (pages, fragments)
-        };
-        Self {
+        let fragment_pages: Vec<usize> = flow
+            .fragments
+            .iter()
+            .map(|fragment| page_of(fragment.slice, fragment.y))
+            .collect();
+        let mut pages = Self {
             flow,
             pages,
             size,
             origin,
+            continuous,
+            bottom,
             anchor_pages,
             by_source,
-            fragments,
+            fragments: HashMap::new(),
             fixed,
             background: None,
+        };
+        for (fragment, &page) in pages.flow.fragments.iter().zip(&fragment_pages) {
+            let point = pages.point(page, fragment.x, fragment.y);
+            pages
+                .fragments
+                .entry(fragment.id.clone())
+                .or_insert((page, point));
+        }
+        // A reflowing section with nothing to show (an empty navigation
+        // document, a page of only white space) takes no page; links to it go
+        // to the next section's first page.
+        if !fixed && pages.flow.items.is_empty() && pages.flow.decorations.is_empty() {
+            pages.pages.clear();
+            pages.fragments.clear();
+        }
+        pages
+    }
+
+    /// How far down a page the column's share of it starts.
+    fn top(&self, page: usize) -> f64 {
+        if self.continuous && page > 0 {
+            0.
+        } else {
+            self.origin.y
         }
     }
 
+    /// A page's size: with `continuous`, as tall as its share of the column
+    /// and the margins it has.
+    fn size(&self, page: usize) -> Size {
+        if !self.continuous {
+            return self.size;
+        }
+        let range = &self.pages[page];
+        let mut height = self.top(page) + range.end - range.start;
+        if page + 1 == self.pages.len() {
+            height += self.bottom;
+        }
+        Size::new(self.size.width, height)
+    }
+
     fn point(&self, page: usize, x: f64, y: f64) -> Point {
-        Point::new(x, (y - self.pages[page].start).max(0.) + self.origin.y)
+        Point::new(x, (y - self.pages[page].start).max(0.) + self.top(page))
     }
 }
 
@@ -112,7 +159,11 @@ impl FlowSource {
         if sections.iter().all(|section| section.pages.is_empty()) {
             // A document always has a page, if only a blank one.
             let first = &mut sections[0];
-            first.pages = first.flow.paginate(first.size.height);
+            first.pages = if first.continuous {
+                first.flow.tile(first.size.height)
+            } else {
+                first.flow.paginate(first.size.height)
+            };
         }
         let mut starts = Vec::with_capacity(sections.len() + 1);
         let mut total = 0;
@@ -209,45 +260,49 @@ impl Source for FlowSource {
     }
 
     fn page_size(&self, page: usize) -> Size {
-        self.sections[self.section_of(page).0].size
+        let (section, local) = self.section_of(page);
+        self.sections[section].size(local)
     }
 
     fn drawing(&self, page: usize) -> DisplayList {
         let (section, local) = self.section_of(page);
         let pages = &self.sections[section];
         let range = &pages.pages[local];
-        let dy = pages.origin.y - range.start;
+        let top = pages.top(local);
+        let size = pages.size(local);
+        let dy = top - range.start;
         let shift = Affine::translate((0., dy));
         let mut ops = Vec::new();
+        // What carries on past a continuous piece is drawn past its edges, so
+        // it covers their pixels whole. Nothing shows off the page.
         if let Some(color) = pages.background {
+            let past = if pages.continuous { 16. } else { 0. };
             ops.push(Op::Rect {
-                rect: Rect::from_origin_size(Point::ZERO, pages.size),
+                rect: Rect::new(0., -past, size.width, size.height + past),
                 color,
             });
         }
-        let clip = range.clip || pages.fixed;
+        let clip = pages.fixed || range.clip && !pages.continuous;
         if clip {
             let bottom = if pages.fixed {
-                pages.size.height
+                size.height
             } else {
-                pages.origin.y + range.end - range.start
+                top + range.end - range.start
             };
-            ops.push(Op::PushClip(Rect::new(
-                0.,
-                pages.origin.y,
-                pages.size.width,
-                bottom,
-            )));
+            ops.push(Op::PushClip(Rect::new(0., top, size.width, bottom)));
         }
         for decoration in &pages.flow.decorations {
             let rect = decoration.rect;
             if rect.y1 <= range.start + 0.01 || rect.y0 >= range.end - 0.01 || rect.is_zero_area() {
                 continue;
             }
-            let top = rect.y0.max(range.start);
-            let bottom = rect.y1.min(range.end);
-            let cut_top = rect.y0 < range.start - 0.01;
-            let cut_bottom = rect.y1 > range.end + 0.01;
+            let (top, bottom) = if pages.continuous {
+                (rect.y0, rect.y1)
+            } else {
+                (rect.y0.max(range.start), rect.y1.min(range.end))
+            };
+            let cut_top = rect.y0 < top - 0.01;
+            let cut_bottom = rect.y1 > bottom + 0.01;
             let rect = Rect::new(rect.x0, top + dy, rect.x1, bottom + dy);
             if let Some(background) = decoration.background {
                 ops.push(Op::Rect {
@@ -287,7 +342,14 @@ impl Source for FlowSource {
             );
         }
         for item in pages.flow.items_in(&range.slices) {
-            if !range.shows(item) {
+            // What overhangs a cut in a continuous column is drawn on both
+            // sides of it.
+            let overhang = if pages.continuous {
+                item.overhang()
+            } else {
+                0.
+            };
+            if !range.reaches(item, overhang) {
                 continue;
             }
             for op in &item.ops {
@@ -306,7 +368,7 @@ impl Source for FlowSource {
         let (section, local) = self.section_of(page);
         let pages = &self.sections[section];
         let range = &pages.pages[local];
-        let dy = pages.origin.y - range.start;
+        let dy = pages.top(local) - range.start;
         let mut layer = TextLayer::default();
         let mut image_area = 0.;
         for item in pages.flow.items_in(&range.slices) {
@@ -320,7 +382,7 @@ impl Source for FlowSource {
                     .extend(item.lines.iter().filter_map(|line| line.to_text_line(dy)));
             }
         }
-        layer.image_fraction = (image_area / pages.size.area()).min(1.);
+        layer.image_fraction = (image_area / pages.size(local).area()).min(1.);
         layer
     }
 
@@ -328,17 +390,14 @@ impl Source for FlowSource {
         let (section, local) = self.section_of(page);
         let pages = &self.sections[section];
         let range = &pages.pages[local];
-        let dy = pages.origin.y - range.start;
+        let top = pages.top(local);
+        let size = pages.size(local);
+        let dy = top - range.start;
         // What the page shows of the column, clipped as it is drawn.
         let bounds = if range.clip {
-            Rect::new(
-                0.,
-                pages.origin.y,
-                pages.size.width,
-                pages.origin.y + range.end - range.start,
-            )
+            Rect::new(0., top, size.width, top + range.end - range.start)
         } else {
-            Rect::from_origin_size(Point::ZERO, pages.size)
+            Rect::from_origin_size(Point::ZERO, size)
         };
         let mut links = Vec::new();
         for item in pages.flow.items_in(&range.slices) {
@@ -371,7 +430,7 @@ impl Source for FlowSource {
         let (section, local) = self.section_of(page);
         let pages = &self.sections[section];
         let range = &pages.pages[local];
-        let y = y.clamp(0., pages.size.height);
+        let y = y.clamp(0., pages.size(local).height);
         if pages.fixed {
             // A fixed-layout page is a picture of a page: how far down it,
             // as for the other fixed-page formats.
@@ -380,13 +439,18 @@ impl Source for FlowSource {
                 offset: Location::on_page(0, y, pages.size.height).offset,
             };
         }
-        let column_y = y - pages.origin.y + range.start;
+        let column_y = y - pages.top(local) + range.start;
         let on_page = pages
             .flow
             .anchors
             .iter()
             .enumerate()
-            .filter(|(index, _)| pages.anchor_pages[*index] == local);
+            .filter(|(index, anchor)| {
+                // The line just below a continuous piece's cut follows on
+                // from its last.
+                let next = range.end..range.end + 1.;
+                pages.anchor_pages[*index] == local || pages.continuous && next.contains(&anchor.y)
+            });
         // The highest anchor at or below the point, else the lowest above
         // it: a table row's cells hold anchors at the same heights, one cell
         // after another.

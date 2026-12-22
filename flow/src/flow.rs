@@ -98,7 +98,7 @@ pub(crate) struct PageRange {
     /// The column's y at the bottom of what the page shows.
     pub end: f64,
     pub slices: Range<usize>,
-    /// A slice taller than the page was cut, so the page clips.
+    /// A slice was cut, so the page clips.
     pub clip: bool,
 }
 
@@ -202,6 +202,60 @@ impl Flow {
             fragment.slice += base;
             fragment.y += dy;
             self.fragments.push(fragment);
+        }
+    }
+
+    /// Cuts the column into pieces of about `height` that tile it: each
+    /// starts where the one before ends, on a whole point. A cut falls just
+    /// above a line or picture where that cuts through no other, else through
+    /// whatever is there.
+    pub fn tile(&self, height: f64) -> Vec<PageRange> {
+        let slices = self.slices.iter();
+        let top = slices.clone().map(|slice| slice.top).fold(0., f64::min);
+        let top = top.floor();
+        let end = slices.map(|slice| slice.bottom).fold(0., f64::max);
+        let end = end.ceil().max(top + 1.);
+        // A corrupt length can't ask for endless pieces.
+        let height = height.max((end - top) / 10_000.);
+        let mut extents: Vec<(f64, f64)> = self
+            .items
+            .iter()
+            .map(|item| (item.top, item.bottom))
+            .filter(|(top, bottom)| bottom - top <= height)
+            .collect();
+        extents.sort_by(|a, b| a.0.total_cmp(&b.0));
+        let mut lowest = f64::NEG_INFINITY;
+        let mut places = Vec::new();
+        for (top, bottom) in extents {
+            if top >= lowest - EPSILON {
+                places.push(top.floor());
+            }
+            lowest = lowest.max(bottom);
+        }
+        let mut pieces = Vec::new();
+        let mut start = top;
+        loop {
+            let limit = start + height;
+            let cut = if limit >= end {
+                end
+            } else {
+                let fitting = places.partition_point(|&place| place <= limit);
+                places[..fitting]
+                    .last()
+                    .copied()
+                    .filter(|&place| place > start)
+                    .unwrap_or(limit.floor())
+            };
+            pieces.push(PageRange {
+                start,
+                end: cut,
+                slices: 0..self.slices.len(),
+                clip: true,
+            });
+            if cut >= end {
+                return pieces;
+            }
+            start = cut;
         }
     }
 
@@ -375,10 +429,26 @@ pub(crate) fn translate(op: &mut Op, shift: Affine) {
     }
 }
 
+impl Item {
+    /// How far its glyphs may be drawn past its extent: within an em.
+    pub fn overhang(&self) -> f64 {
+        let sizes = self.ops.iter().map(|op| match op {
+            Op::Glyphs(run) => f64::from(run.size),
+            _ => 0.,
+        });
+        sizes.fold(0., f64::max)
+    }
+}
+
 impl PageRange {
     /// Whether a page shows any of an item: drawing, text and links agree.
     pub fn shows(&self, item: &Item) -> bool {
-        item.bottom > self.start + EPSILON && item.top < self.end - EPSILON
+        self.reaches(item, 0.)
+    }
+
+    /// Whether an item drawn up to `overhang` past its extent is on the page.
+    pub fn reaches(&self, item: &Item, overhang: f64) -> bool {
+        item.bottom + overhang > self.start + EPSILON && item.top - overhang < self.end - EPSILON
     }
 
     /// Whether the text of an item the page shows is this page's: on a page

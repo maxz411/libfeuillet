@@ -251,6 +251,15 @@ pub struct LayoutOptions {
     /// pixels are always this many points: 12 is the CSS standard of 0.75
     /// points to the pixel.
     pub font_size: f64,
+    /// Lays each reflowed section out as one unbroken column, still cut
+    /// into pages of about the page's height so that drawing, text and
+    /// places work as for any page. Each page is exactly as tall as its
+    /// share of the column, with the top margin only on a section's first
+    /// page and the bottom margin only on its last, so pages stacked with
+    /// no gap read as the column itself; forced page breaks don't cut it.
+    /// Pages of a section then differ in height. Fixed-layout pages don't
+    /// change.
+    pub continuous: bool,
 }
 
 /// See [`LayoutOptions::margins`].
@@ -318,6 +327,7 @@ impl LayoutOptions {
                 Self::MIN_FONT_SIZE,
                 Self::MAX_FONT_SIZE,
             ),
+            continuous: self.continuous,
         }
     }
 }
@@ -336,6 +346,7 @@ impl Default for LayoutOptions {
                 left: 90.,
             },
             font_size: 12.,
+            continuous: false,
         }
     }
 }
@@ -670,6 +681,7 @@ mod tests {
                 left: f64::INFINITY,
             },
             font_size: 500.,
+            continuous: true,
         }
         .normalized();
         assert_eq!(odd.page, Size::new(612., 144.));
@@ -678,5 +690,6 @@ mod tests {
         assert_eq!(odd.margins.bottom, 0.);
         assert_eq!(odd.margins.left, 90.);
         assert_eq!(odd.font_size, 48.);
+        assert!(odd.continuous);
     }
 }

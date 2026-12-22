@@ -99,7 +99,7 @@ The frame benchmark takes a backend, a one-based starting page and pixels per po
 ## Limits
 
 - The viewers leave selection, search, link activation, form editing and password entry to the host.
-- The entire PDF stays in memory. The layout is one centered column with fixed gaps. Zoom ranges from 0.05 to 64 pixels per point.
+- The entire PDF stays in memory. The layout is one centered column with fixed gaps, or none in a continuous layout. Zoom ranges from 0.05 to 64 pixels per point.
 - Raster images have finite source detail. The full GPU renderer bounds decoded images and rasterized shadings to 4096 pixels per side. A tiling pattern requiring more than 20,000 copies is omitted.
 - Some PDF transparency features, including knockout groups and transfer functions on soft masks, have limited support. With mixed blend modes inside a nonrectangular clip, the GPU can lose the backdrop near the edge of the clip. The CPU and GPU compositors can differ in edge rounding and complex effects.
 - Page indices passed directly to `Document::page_size`, `Document::page_scene`, `Document::text_lines` and `Document::text_layer` must be in range.

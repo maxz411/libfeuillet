@@ -239,7 +239,12 @@ impl<T> Viewport<T> {
 
     fn place(&self, page: &Rect) -> Rect {
         let corner = self.origin() + (page.origin().to_vec2() * self.zoom).round();
-        Rect::from_origin_size(corner.to_point(), page.size() * self.zoom)
+        let mut place = Rect::from_origin_size(corner.to_point(), page.size() * self.zoom);
+        // A continuous layout's page ends on the row where the next starts.
+        if self.document.is_continuous() {
+            place.y1 = self.origin().y + (page.y1 * self.zoom).round();
+        }
+        place
     }
 
     pub(crate) fn prepare(&mut self) -> Result<(), crate::RenderError> {
@@ -328,16 +333,17 @@ fn column(document: &Document) -> (Vec<Rect>, Size) {
         .map(|page| document.page_size(page))
         .collect();
     let width = sizes.iter().map(|size| size.width).fold(0.0, f64::max);
+    let gap = if document.is_continuous() { 0.0 } else { GAP };
     let mut y = 0.0;
     let pages = sizes
         .iter()
         .map(|size| {
             let page = Rect::from_origin_size(((width - size.width) / 2.0, y), *size);
-            y = page.y1 + GAP;
+            y = page.y1 + gap;
             page
         })
         .collect();
-    (pages, Size::new(width, (y - GAP).max(0.0)))
+    (pages, Size::new(width, (y - gap).max(0.0)))
 }
 
 /// A GPU viewer. The host owns the device, queue, and presentation.
@@ -477,7 +483,7 @@ impl Viewer {
                     if let Content::Laid(laid) = &self.document.content {
                         let visible =
                             shifted.intersect(Rect::new(0., 0., f64::from(width), dy1 - dy0));
-                        laid.paint(index, &mut scene, onto, visible);
+                        laid.paint(index, &mut scene, onto, shifted, visible);
                         continue;
                     }
                     let needs_build = self
@@ -583,7 +589,7 @@ impl Viewer {
                 if let Content::Laid(laid) = &self.document.content {
                     let visible =
                         paper.intersect(Rect::new(0., 0., f64::from(width), f64::from(height)));
-                    laid.paint(index, &mut scene, onto, visible);
+                    laid.paint(index, &mut scene, onto, paper, visible);
                     continue;
                 }
                 let needs_build = self

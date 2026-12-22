@@ -213,7 +213,13 @@ impl CpuViewer {
                                 ctx.fill_rect(&shifted_paper);
                                 let to_device = Affine::translate(shifted_paper.origin().to_vec2())
                                     * Affine::scale(zoom);
-                                laid.paint(i, ctx, to_device, visible.intersect(shifted_paper));
+                                laid.paint(
+                                    i,
+                                    ctx,
+                                    to_device,
+                                    shifted_paper,
+                                    visible.intersect(shifted_paper),
+                                );
                             }
                         }
                     }
@@ -1033,10 +1039,13 @@ fn laid_render_direct(
     match drawing {
         Drawing::Simple(pair) => {
             let (page, rasterizer) = &mut **pair;
-            let paper = Rect::from_origin_size(
+            let mut paper = Rect::from_origin_size(
                 (-region.x0 * scale, -region.y0 * scale),
                 bounds.size() * scale,
             );
+            // The origin also places the drawing, so only the far edges move.
+            let whole = laid.meeting(paper);
+            (paper.x1, paper.y1) = (whole.x1, whole.y1);
             let mut coverage = CoverageGuard::checkout();
             compose_simple_into(
                 (page, rasterizer, &mut state.glyphs, &mut coverage),
@@ -1056,7 +1065,7 @@ fn laid_render_direct(
             let to_device = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
             let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
             laid.new_frame();
-            laid.paint(index, ctx, to_device, visible);
+            laid.paint(index, ctx, to_device, laid.paper(index, to_device), visible);
             if is_cancelled(cancel) {
                 return Err(SnapshotError::Cancelled);
             }

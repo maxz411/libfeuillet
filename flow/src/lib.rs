@@ -264,10 +264,10 @@ fn lay_out_section(
     let fixed = section
         .page
         .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0. && *h > 0.);
-    let (size, origin, width, height, scale) = match fixed {
+    let (size, origin, width, height, bottom, scale) = match fixed {
         Some((w, h)) => {
             let size = Size::new(f64::from(w) * 0.75, f64::from(h) * 0.75);
-            (size, Point::ZERO, size.width, size.height, 0.75)
+            (size, Point::ZERO, size.width, size.height, 0., 0.75)
         }
         None => {
             let margins = options.margins;
@@ -276,6 +276,7 @@ fn lay_out_section(
                 Point::new(margins.left, margins.top),
                 options.page.width - margins.left - margins.right,
                 options.page.height - margins.top - margins.bottom,
+                margins.bottom,
                 options.font_size / 16.,
             )
         }
@@ -304,9 +305,19 @@ fn lay_out_section(
             slices: 0..flow.slices.len(),
             clip: false,
         }],
+        None if options.continuous => flow.tile(height),
         None => flow.paginate(height),
     };
-    let mut pages = source::SectionPages::new(flow, pages, size, origin, fixed.is_some());
+    let continuous = options.continuous && fixed.is_none();
+    let mut pages = source::SectionPages::new(
+        flow,
+        pages,
+        size,
+        origin,
+        fixed.is_some(),
+        continuous,
+        bottom,
+    );
     pages.background = background.map(layout::color);
     pages
 }

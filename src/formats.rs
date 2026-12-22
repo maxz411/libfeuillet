@@ -138,6 +138,10 @@ impl Document {
         }
     }
 
+    pub(crate) fn is_continuous(&self) -> bool {
+        self.layout().is_some_and(|layout| layout.continuous)
+    }
+
     /// The options an EPUB or Markdown document's pages were laid out with,
     /// or `None` for a document whose pages are the file's own.
     pub fn layout(&self) -> Option<LayoutOptions> {

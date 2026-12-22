@@ -193,11 +193,17 @@ typedef enum {
 // number takes its default, and so does a margin that is negative or not a
 // number; a margin of zero is no margin. Sides are kept within 144 to 14400,
 // the text within 6 to 48, and each margin within a third of its side. Pass
-// the system's paper size for the page.
+// the system's paper size for the page. continuous lays each section out as
+// one unbroken column, cut into pages of about the page's height that are
+// each exactly as tall as their share of it, with the top margin only on a
+// section's first page and the bottom margin only on its last: stacked with
+// no gap they read as one column. Forced page breaks don't cut it, and pages
+// differ in height. It is off by default.
 typedef struct {
     double page_width, page_height;
     double margin_top, margin_right, margin_bottom, margin_left;
     double font_size;
+    bool continuous;
 } FeuilletLayout;
 // Reads a file a Markdown document refers to: an image beside it. path is
 // UTF-8 without a terminator, as the document wrote it after percent-decoding,

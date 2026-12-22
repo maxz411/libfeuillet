@@ -94,6 +94,21 @@ impl Laid {
         list
     }
 
+    /// A page's edges in pixels, whole ones in a continuous layout: a row half
+    /// covered at a cut would show as a seam.
+    pub(crate) fn meeting(&self, paper: Rect) -> Rect {
+        if self.source.layout().is_some_and(|layout| layout.continuous) {
+            Rect::new(
+                paper.x0.round(),
+                paper.y0.round(),
+                paper.x1.round(),
+                paper.y1.round(),
+            )
+        } else {
+            paper
+        }
+    }
+
     /// Starts drawing a frame, or a snapshot or scene of one page.
     pub(crate) fn new_frame(&self) {
         self.shared.rasters.new_frame();
@@ -104,19 +119,25 @@ impl Laid {
         Page::from_list(&self.drawing(page), &self.shared.faces)
     }
 
+    /// The pixels a page fills under `to_device`, drawn on its own.
+    pub(crate) fn paper(&self, page: usize, to_device: Affine) -> Rect {
+        self.meeting(to_device.transform_rect_bbox(self.source.page_size(page).to_rect()))
+    }
+
     /// Draws a page's display list onto `canvas`, with `to_device` from page
     /// points to its pixels. Only what falls in `visible`, in pixels, needs to
     /// be drawn; pictures are decoded for it at the resolution shown. Nothing
-    /// is drawn outside the page.
+    /// is drawn outside `paper`, the pixels the page fills.
     pub(crate) fn paint(
         &self,
         page: usize,
         canvas: &mut impl Canvas,
         to_device: Affine,
+        paper: Rect,
         visible: Rect,
     ) {
         let list = self.drawing(page);
-        canvas.push_clip(self.source.page_size(page).to_rect(), to_device);
+        canvas.push_clip(paper, Affine::IDENTITY);
         // Clips the list opens, so that one it doesn't close, or closes
         // twice, can't undo the page's.
         let mut depth = 0usize;
@@ -607,7 +628,14 @@ mod tests {
         let laid = Laid::new(Arc::new(Spill), Arc::from([].as_slice()), Arc::default());
         let mut guard = ContextGuard::checkout(200, 100);
         let (ctx, resources) = guard.parts();
-        laid.paint(0, ctx, Affine::IDENTITY, Rect::new(0., 0., 200., 100.));
+        let paper = laid.paper(0, Affine::IDENTITY);
+        laid.paint(
+            0,
+            ctx,
+            Affine::IDENTITY,
+            paper,
+            Rect::new(0., 0., 200., 100.),
+        );
         ctx.flush();
         let mut pixels = vec![0u8; 200 * 100 * 4];
         ctx.render_with(
