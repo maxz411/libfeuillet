@@ -293,7 +293,17 @@ impl Source for FlowSource {
         }
         for decoration in &pages.flow.decorations {
             let rect = decoration.rect;
-            if rect.y1 <= range.start + 0.01 || rect.y0 >= range.end - 0.01 || rect.is_zero_area() {
+            // Half of a collapsed table's border hangs past its first and last
+            // rows. A cut right at a row keeps its borders on the row's page.
+            let [above, below] = if pages.continuous {
+                [0.; 2]
+            } else {
+                [0, 2].map(|side| decoration.borders[side].0 / 2.)
+            };
+            if rect.y1 <= range.start + below + 0.01
+                || rect.y0 >= range.end - above - 0.01
+                || rect.is_zero_area()
+            {
                 continue;
             }
             let (top, bottom) = if pages.continuous {
@@ -301,8 +311,8 @@ impl Source for FlowSource {
             } else {
                 (rect.y0.max(range.start), rect.y1.min(range.end))
             };
-            let cut_top = rect.y0 < top - 0.01;
-            let cut_bottom = rect.y1 > bottom + 0.01;
+            let cut_top = rect.y0 < top - above - 0.01;
+            let cut_bottom = rect.y1 > bottom + below + 0.01;
             let rect = Rect::new(rect.x0, top + dy, rect.x1, bottom + dy);
             if let Some(background) = decoration.background {
                 ops.push(Op::Rect {
