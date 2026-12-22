@@ -929,11 +929,8 @@ fn a_continuous_layouts_pieces_stack_into_the_column() {
         viewer.go_to(0);
         for _ in 0..3 {
             let pixels = viewer.render().unwrap();
-            let margin = pixels.as_chunks::<4>().0.iter().skip(4).step_by(160);
-            assert!(
-                !margin.clone().any(|p| *p == [82, 82, 82, 255]),
-                "at {zoom}"
-            );
+            let mut margin = pixels.as_chunks::<4>().0.iter().skip(4).step_by(160);
+            assert!(margin.all(|pixel| *pixel == [255; 4]), "seam at {zoom}");
             viewer.scroll_by(Vec2::new(0., 400.));
         }
     }
