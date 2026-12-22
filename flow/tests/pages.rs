@@ -407,6 +407,53 @@ fn links_are_clickable_per_line() {
 }
 
 #[test]
+fn a_tables_last_border_stays_on_its_page() {
+    let border = feuillet_flow::tree::Border {
+        width: 4.,
+        color: [0, 0, 0, 255],
+    };
+    let cell = element(
+        Display::TableCell {
+            columns: 1,
+            rows: 1,
+        },
+        style(|s| s.border = [border; 4]),
+        vec![text("cell", 0)],
+    );
+    let row = element(
+        Display::TableRow { header: false },
+        Arc::new(Style::default()),
+        vec![cell],
+    );
+    let table = element(
+        Display::Table { collapse: true },
+        Arc::new(Style::default()),
+        vec![row],
+    );
+    let next = element(
+        Display::Block,
+        style(|s| s.break_before = Break::Page),
+        vec![text("next", 10)],
+    );
+    let source = lay_out(book(vec![vec![table, next]]), &options());
+    let borders = |page: usize| {
+        let ops = source.drawing(page).ops;
+        ops.iter()
+            .filter_map(|op| match op {
+                Op::Rect { rect, .. } => Some(*rect),
+                _ => None,
+            })
+            .collect::<Vec<_>>()
+    };
+    assert_eq!(source.page_count(), 2);
+    assert_eq!((borders(0).len(), borders(1).len()), (4, 0));
+    // The bottom one is where the row put it, not pulled up over its text.
+    let bottom = borders(0).iter().map(|rect| rect.y1).fold(0., f64::max);
+    let line = source.text(0).lines[0].bounds;
+    assert!(bottom - 3. >= line.y1 - 0.01, "{bottom} {line:?}");
+}
+
+#[test]
 fn a_table_breaks_between_rows_across_pages() {
     let cell = |words: &str, at| {
         element(
