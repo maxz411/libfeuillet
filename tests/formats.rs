@@ -921,6 +921,22 @@ fn a_continuous_layouts_pieces_stack_into_the_column() {
     }
     assert_eq!(y, whole.page_size(0).height);
 
+    // Pages side by side meet the same way, at their right edge.
+    let paged = whole
+        .relaid(&LayoutOptions {
+            page: Size::new(471.7, 380.),
+            ..Default::default()
+        })
+        .unwrap();
+    for edge in [640, 1151, 1408] {
+        let snap = paged
+            .snapshot(0, paged.page_size(0).to_rect(), edge)
+            .unwrap();
+        for row in snap.pixels.chunks_exact(usize::from(snap.width) * 4) {
+            assert_eq!(row[row.len() - 4..], [255; 4], "right edge at {edge}");
+        }
+    }
+
     // Nor does the viewer's backdrop show between them at any zoom.
     let mut viewer = CpuViewer::new(pieces);
     viewer.resize(160, 1600);
