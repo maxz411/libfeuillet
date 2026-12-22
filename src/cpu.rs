@@ -1044,7 +1044,7 @@ fn laid_render_direct(
                 bounds.size() * scale,
             );
             // The origin also places the drawing, so only the far edges move.
-            let whole = laid.meeting(paper);
+            let whole = crate::laid::whole(paper);
             (paper.x1, paper.y1) = (whole.x1, whole.y1);
             let mut coverage = CoverageGuard::checkout();
             compose_simple_into(
