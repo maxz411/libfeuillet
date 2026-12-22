@@ -1033,10 +1033,13 @@ fn laid_render_direct(
     match drawing {
         Drawing::Simple(pair) => {
             let (page, rasterizer) = &mut **pair;
-            let paper = Rect::from_origin_size(
+            let mut paper = Rect::from_origin_size(
                 (-region.x0 * scale, -region.y0 * scale),
                 bounds.size() * scale,
             );
+            // The origin also places the drawing, so only the far edges move.
+            let whole = laid.meeting(paper);
+            (paper.x1, paper.y1) = (whole.x1, whole.y1);
             let mut coverage = CoverageGuard::checkout();
             compose_simple_into(
                 (page, rasterizer, &mut state.glyphs, &mut coverage),

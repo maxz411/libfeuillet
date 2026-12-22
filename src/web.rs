@@ -45,6 +45,12 @@ export interface Layout {
   marginBottom?: number;
   marginLeft?: number;
   fontSize?: number;
+  /**
+   * Lays each section out as one unbroken column, cut into pages of about the page's height
+   * that are each exactly as tall as their share of it, so pages stacked with no gap read as
+   * one column. Off by default.
+   */
+  continuous?: boolean;
 }
 /** A position in the content that survives a relayout. Store both numbers; they are opaque. */
 export interface Location { section: number; offset: number; }
@@ -86,6 +92,7 @@ pub(crate) fn layout_options(layout: &JsValue) -> LayoutOptions {
             left: number("marginLeft"),
         },
         font_size: number("fontSize"),
+        continuous: get(layout, "continuous").and_then(|v| v.as_bool()) == Some(true),
     }
     .normalized()
 }
@@ -234,6 +241,7 @@ pub(crate) fn layout(document: &Document) -> JsValue {
     set(&object, "marginBottom", options.margins.bottom);
     set(&object, "marginLeft", options.margins.left);
     set(&object, "fontSize", options.font_size);
+    set(&object, "continuous", options.continuous);
     object.into()
 }
 

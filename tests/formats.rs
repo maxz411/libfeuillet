@@ -868,3 +868,56 @@ fn refuses_a_reflowed_book_with_no_fonts() {
     let document = Document::open(b"![](picture.png)\n".to_vec(), &options).unwrap();
     assert!(inked(&document));
 }
+
+/// Pieces of a continuous layout stacked with no gap show what the same
+/// column shows uncut, pixel for pixel.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_continuous_layouts_pieces_stack_into_the_column() {
+    use feuillet::OpenOptions;
+    let mut text = String::from("# Notes\n\n");
+    for n in 0..30 {
+        text += &format!("Paragraph {n} jumps quickly over the lazy fox, again and again.\n\n");
+        text += "```\nfn code() {\n    jumping();\n}\n```\n\n| a | b |\n|---|---|\n| g | y |\n\n";
+        text += "> Quoted, gladly.\n\n---\n\n";
+    }
+    let tuffy: &[u8] = include_bytes!("../flow/tests/fonts/Tuffy.ttf");
+    let fonts = [FontData::new(Blob::new(Arc::new(tuffy.to_vec())), 0)];
+    let layout = |height| LayoutOptions {
+        page: Size::new(400., height),
+        continuous: true,
+        ..Default::default()
+    };
+    let options = OpenOptions {
+        format: Some(Format::Markdown),
+        fonts: &fonts,
+        layout: layout(14400.),
+        ..Default::default()
+    };
+    let whole = Document::open(text.into_bytes(), &options).unwrap();
+    assert_eq!(whole.page_count(), 1);
+    let pieces = whole.relaid(&layout(300.)).unwrap();
+    assert!(pieces.page_count() > 10);
+    let mut y = 0.;
+    for page in 0..pieces.page_count() {
+        let size = pieces.page_size(page);
+        let edge = (size.width.max(size.height) * 2.) as u16;
+        let piece = pieces.snapshot(page, size.to_rect(), edge).unwrap();
+        let share = Rect::new(0., y, size.width, y + size.height);
+        let column = whole.snapshot(0, share, edge).unwrap();
+        assert_eq!((piece.width, piece.height), (column.width, column.height));
+        let off = (piece.pixels.iter().zip(&column.pixels))
+            .filter(|(a, b)| a.abs_diff(**b) > 8)
+            .count();
+        assert_eq!(off, 0, "piece {page} at {y}");
+        // At a size its height doesn't fill whole pixels at, it still meets
+        // the next without a seam.
+        for edge in [640, 1151, 1408] {
+            let snap = pieces.snapshot(page, size.to_rect(), edge).unwrap();
+            let last = &snap.pixels[snap.pixels.len() - usize::from(snap.width) * 4..];
+            assert_eq!(last[..4], [255; 4], "piece {page} at {edge}");
+        }
+        y += size.height;
+    }
+    assert_eq!(y, whole.page_size(0).height);
+}

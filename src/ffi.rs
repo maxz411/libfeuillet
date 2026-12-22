@@ -723,6 +723,7 @@ struct FeuilletLayout {
     margin_bottom: f64,
     margin_left: f64,
     font_size: f64,
+    continuous: bool,
 }
 
 impl FeuilletLayout {
@@ -737,6 +738,7 @@ impl FeuilletLayout {
                     left: layout.margin_left,
                 },
                 font_size: layout.font_size,
+                continuous: layout.continuous,
             })
             .normalized()
     }
@@ -752,6 +754,7 @@ impl From<LayoutOptions> for FeuilletLayout {
             margin_bottom: options.margins.bottom,
             margin_left: options.margins.left,
             font_size: options.font_size,
+            continuous: options.continuous,
         }
     }
 }

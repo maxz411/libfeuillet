@@ -328,16 +328,18 @@ fn column(document: &Document) -> (Vec<Rect>, Size) {
         .map(|page| document.page_size(page))
         .collect();
     let width = sizes.iter().map(|size| size.width).fold(0.0, f64::max);
+    let continuous = document.layout().is_some_and(|layout| layout.continuous);
+    let gap = if continuous { 0.0 } else { GAP };
     let mut y = 0.0;
     let pages = sizes
         .iter()
         .map(|size| {
             let page = Rect::from_origin_size(((width - size.width) / 2.0, y), *size);
-            y = page.y1 + GAP;
+            y = page.y1 + gap;
             page
         })
         .collect();
-    (pages, Size::new(width, (y - GAP).max(0.0)))
+    (pages, Size::new(width, (y - gap).max(0.0)))
 }
 
 /// A GPU viewer. The host owns the device, queue, and presentation.

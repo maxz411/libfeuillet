@@ -936,3 +936,84 @@ fn formulas_are_laid_out_with_their_source_as_text() {
         .sum();
     assert_eq!(fallback, "so  holds".len() + r"\foo{x}".len());
 }
+
+#[test]
+fn a_continuous_layout_cuts_each_section_into_pieces_that_tile_it() {
+    let breaking = style(|s| s.break_before = Break::Page);
+    let mut first: Vec<_> = (0..12)
+        .map(|i| paragraph(&words(90, i), i as u32 * 1000))
+        .collect();
+    first.push(element(
+        Display::Block,
+        breaking,
+        vec![text("broken", 20000)],
+    ));
+    let body = element(
+        Display::Block,
+        style(|s| s.background = Some([245, 245, 245, 255])),
+        first,
+    );
+    let continuous = feuillet_page::LayoutOptions {
+        continuous: true,
+        ..options()
+    };
+    let paged = lay_out(
+        book(vec![vec![body.clone()], vec![paragraph("two", 0)]]),
+        &options(),
+    );
+    let source = paged.relaid(&continuous).expect("reflows");
+    assert!(source.layout().unwrap().continuous);
+    let pages = source.page_count();
+    assert!(pages > 3);
+    // The second section is one piece with both margins; the forced break
+    // doesn't cut the first.
+    let last = source.page_size(pages - 1);
+    assert_eq!(source.text(pages - 1).lines[0].text, "two");
+    assert!(last.height < 100., "{last:?}");
+    let text = all_text(&*source);
+    assert!(!text.contains("| broken"), "{text}");
+    // Every piece of the first section is the page's width and as tall as
+    // its share of the column; only the first has the top margin and only
+    // the last the bottom one, and the body's background fills each whole.
+    let mut column = 0.;
+    for page in 0..pages - 1 {
+        let size = source.page_size(page);
+        assert_eq!(size.width, 300.);
+        let layer = source.text(page);
+        let top = layer.lines[0].bounds.y0;
+        let bottom = layer.lines.last().unwrap().bounds.y1;
+        if page == 0 {
+            assert!(top >= 19.5, "{top}");
+        } else {
+            assert!(top < 2., "page {page} starts at {top}");
+        }
+        if page == pages - 2 {
+            assert!(size.height - bottom >= 19.5, "{size:?} {bottom}");
+        } else {
+            // The space after the last line (a paragraph's bottom margin at
+            // most) carries into the next piece.
+            assert!(size.height - bottom < 17., "page {page} {size:?} {bottom}");
+        }
+        let drawing = source.drawing(page);
+        let Op::Rect { rect, .. } = &drawing.ops[0] else {
+            panic!("no background");
+        };
+        assert!(rect.y0 <= 0. && rect.y1 >= size.height);
+        // A piece draws what overhangs a cut from the line above it.
+        if page > 0 {
+            assert!(drawing.ops.iter().any(|op| matches!(
+                op, Op::Glyphs(run) if run.transform.translation().y + f64::from(run.glyphs[0].y) < 0.
+            )));
+        }
+        column += size.height;
+    }
+    let paged_height = (0..paged.page_count() - 2)
+        .map(|page| paged.page_size(page).height)
+        .sum::<f64>();
+    assert!(column < paged_height, "{column} vs {paged_height}");
+    // Places round-trip through the pieces.
+    for page in 0..pages {
+        let there = source.resolve(source.locate(page, 30.));
+        assert_eq!(there.page, page);
+    }
+}
