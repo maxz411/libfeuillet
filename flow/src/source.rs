@@ -5,7 +5,7 @@ use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, Point, Rect, Size, Vec2};
-use feuillet_page::peniko::{Color, FontData};
+use feuillet_page::peniko::Color;
 use feuillet_page::{
     Action, Destination, DisplayList, Format, LayoutOptions, Link, Location, Op, OutlineEntry,
     Part, PartKey, PartKind, Source, TextLayer,
@@ -190,7 +190,6 @@ pub(crate) struct FlowSource {
     pub content: Arc<dyn Content>,
     pub format: Format,
     pub options: LayoutOptions,
-    pub host_fonts: Vec<FontData>,
     /// Kept by relayouts, so pictures already decoded are found again.
     pub document: u64,
     pub sections: Vec<SectionPages>,
@@ -199,6 +198,8 @@ pub(crate) struct FlowSource {
     pub starts: Vec<usize>,
     pub outline: Vec<OutlineEntry>,
     pub reflows: bool,
+    /// The document's, set up once for every layout.
+    fonts: Fonts,
     near: Mutex<Near>,
     shapes: Shapes,
 }
@@ -206,7 +207,6 @@ pub(crate) struct FlowSource {
 /// What laying out near a place reads again each time.
 #[derive(Default)]
 struct Near {
-    fonts: Option<Fonts>,
     sections: Vec<(usize, Arc<Section>)>,
 }
 
@@ -239,11 +239,11 @@ impl FlowSource {
     pub fn new(
         content: Arc<dyn Content>,
         options: LayoutOptions,
-        host_fonts: Vec<FontData>,
+        fonts: Fonts,
         sections: Vec<SectionPages>,
         document: u64,
     ) -> Self {
-        let mut source = Self::without_contents(content, options, host_fonts, sections, document);
+        let mut source = Self::without_contents(content, options, fonts, sections, document);
         source.outline = source.headings(&source.content.contents());
         source
     }
@@ -251,7 +251,7 @@ impl FlowSource {
     fn without_contents(
         content: Arc<dyn Content>,
         options: LayoutOptions,
-        host_fonts: Vec<FontData>,
+        fonts: Fonts,
         sections: Vec<SectionPages>,
         document: u64,
     ) -> Self {
@@ -277,12 +277,12 @@ impl FlowSource {
             format: content.format(),
             content,
             options,
-            host_fonts,
             document,
             sections,
             starts,
             outline: Vec::new(),
             reflows,
+            fonts,
             near: Mutex::default(),
             shapes: Shapes::default(),
         }
@@ -687,8 +687,7 @@ impl Source for FlowSource {
         crate::lay_out(
             self.content.clone(),
             options,
-            &self.host_fonts,
-            Fonts::new(&self.content.fonts(), &self.host_fonts),
+            self.fonts.clone(),
             self.document,
             stop,
         )
@@ -706,18 +705,12 @@ impl Source for FlowSource {
         if !self.reflows || first >= self.sections.len() {
             return None;
         }
-        let fonts = {
-            let mut kept = self.near.lock().ok()?;
-            kept.fonts
-                .get_or_insert_with(|| Fonts::new(&self.content.fonts(), &self.host_fonts))
-                .clone()
-        };
         let parsed = Parsed {
             content: &*self.content,
             near: &self.near,
         };
         self.shapes.turn();
-        let mut state = (fonts, parley::LayoutContext::new());
+        let mut state = (self.fonts.clone(), parley::LayoutContext::new());
         // The first section laid out has at least a line before the place,
         // where a page may have to end.
         let above = above.max(0.) + 1.;
@@ -773,7 +766,7 @@ impl Source for FlowSource {
         Some(Arc::new(FlowSource::without_contents(
             self.content.clone(),
             *options,
-            self.host_fonts.clone(),
+            self.fonts.clone(),
             sections,
             self.document,
         )))
