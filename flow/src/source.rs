@@ -670,7 +670,7 @@ impl Source for FlowSource {
         pages: usize,
     ) -> Option<Arc<dyn Source>> {
         let first = near.section as usize;
-        if !self.reflows || first >= self.sections.len() {
+        if !self.reflows || pages == 0 || first >= self.sections.len() {
             return None;
         }
         let fonts = {
@@ -685,7 +685,7 @@ impl Source for FlowSource {
         };
         let mut state = (fonts, parley::LayoutContext::new());
         let mut after = 0;
-        let sections = (0..self.sections.len())
+        let sections: Vec<_> = (0..self.sections.len())
             .map(|index| {
                 if index < first || after >= pages {
                     return SectionPages::empty();
@@ -708,6 +708,9 @@ impl Source for FlowSource {
                 section
             })
             .collect();
+        if sections.iter().all(|section| section.pages.is_empty()) {
+            return None;
+        }
         Some(Arc::new(FlowSource::without_contents(
             self.content.clone(),
             *options,

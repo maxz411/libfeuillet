@@ -1886,6 +1886,13 @@ impl Paragraph {
                 }
             }
         }
+        let marks = decorations.iter().filter_map(|op| match op {
+            Op::Rect { rect, .. } => Some(*rect),
+            _ => None,
+        });
+        for mark in backgrounds.iter().map(|&(_, _, rect)| rect).chain(marks) {
+            cover(&mut parts, mark);
+        }
         let mut ops: Vec<Op> = backgrounds
             .into_iter()
             .map(|(_, rgba, rect)| Op::Rect {
@@ -2527,5 +2534,26 @@ fn gather_inline<'a>(
             }
         }
         Node::Element(element) => blocks.push(element),
+    }
+}
+
+/// Widens a line's parts to take in all of a background or an underline
+/// behind them, with the spaces between words and the padding at its ends.
+fn cover(parts: &mut [(u32, Rect)], mark: Rect) {
+    let mut over: Vec<&mut Rect> = parts
+        .iter_mut()
+        .map(|(_, rect)| rect)
+        .filter(|rect| rect.x0 < mark.x1 && rect.x1 > mark.x0)
+        .collect();
+    over.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let starts: Vec<f64> = over.iter().skip(1).map(|rect| rect.x0).collect();
+    let ends = starts.into_iter().chain([mark.x1]);
+    if let Some(first) = over.first_mut() {
+        first.x0 = first.x0.min(mark.x0);
+    }
+    for (rect, end) in over.into_iter().zip(ends) {
+        rect.x1 = rect.x1.max(end);
+        rect.y0 = rect.y0.min(mark.y0);
+        rect.y1 = rect.y1.max(mark.y1);
     }
 }
