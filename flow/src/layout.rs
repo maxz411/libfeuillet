@@ -3,6 +3,7 @@
 
 use std::collections::HashMap;
 use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, BezPath, Rect, Stroke};
@@ -144,6 +145,8 @@ pub(crate) struct Context<'a> {
     pub canvas: usize,
     /// Which document this is, for its pictures' cache keys.
     pub document: u64,
+    /// Set once the layout is no use, to leave the rest out.
+    pub stop: &'a AtomicBool,
     pub shapes: Option<&'a Shapes>,
 }
 
@@ -290,6 +293,8 @@ pub(crate) struct Window {
     pub below: f64,
     /// Where it is in the column, once laid out.
     pub y: Option<f64>,
+    /// Whether anything after it was left out.
+    pub cut: bool,
     /// The anchors already looked through for it.
     looked: usize,
 }
@@ -301,6 +306,7 @@ impl Window {
             near,
             below,
             y: None,
+            cut: false,
             looked: 0,
         }
     }
@@ -316,6 +322,12 @@ impl Window {
             })
             .unwrap_or(0)
     }
+}
+
+/// Whether nodes are in the order of the source, which a Markdown document's
+/// footnotes aren't.
+pub(crate) fn in_order(nodes: &[Node]) -> bool {
+    nodes.iter().filter_map(starts).is_sorted()
 }
 
 /// Where a node starts in the source, if it says.
@@ -540,7 +552,10 @@ impl Builder {
         }
         for node in &nodes[first..] {
             let block = matches!(node, Node::Element(e) if e.display != Display::Inline);
-            if block && self.is_past_window() {
+            if block && (cx.stop.load(Ordering::Relaxed) || self.is_past_window()) {
+                if let Some(window) = &mut self.window {
+                    window.cut = true;
+                }
                 break;
             }
             self.node(cx, node, &mut paragraph, 0, x, width);

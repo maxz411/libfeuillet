@@ -25,7 +25,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
-use std::sync::atomic::AtomicBool;
+use std::sync::atomic::{AtomicBool, Ordering};
 
 pub use peniko;
 pub use peniko::kurbo;
@@ -156,17 +156,14 @@ pub trait Source: Send + Sync {
     /// parsed with this one. `None` exactly when [`Source::layout`] is.
     /// Locations from one resolve in the other; page indices, destinations
     /// and text offsets don't carry over.
-    fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
-        self.relaid_unless(options, &AtomicBool::new(false))
+    fn relaid(&self, _options: &LayoutOptions) -> Option<Arc<dyn Source>> {
+        None
     }
 
     /// As [`Source::relaid`], but gives up with `None` once `stop` is set.
-    fn relaid_unless(
-        &self,
-        _options: &LayoutOptions,
-        _stop: &AtomicBool,
-    ) -> Option<Arc<dyn Source>> {
-        None
+    fn relaid_unless(&self, options: &LayoutOptions, stop: &AtomicBool) -> Option<Arc<dyn Source>> {
+        let source = self.relaid(options);
+        source.filter(|_| !stop.load(Ordering::Relaxed))
     }
 
     /// As [`Source::relaid`], but only the text around `near`: at least

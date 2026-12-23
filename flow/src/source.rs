@@ -1,7 +1,7 @@
 //! A laid-out document as a [`Source`].
 
 use std::collections::HashMap;
-use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, Point, Rect, Size, Vec2};
@@ -124,6 +124,15 @@ impl SectionPages {
             Some(range) => height - (y - range.start).max(0.),
             None => height,
         }
+    }
+
+    /// The height of the pages from a place in the source on that more of the
+    /// section after them wouldn't change: all but the last.
+    pub fn whole_from(&self, offset: u32) -> f64 {
+        let last = self.pages.len().saturating_sub(1);
+        let page = self.flow.anchor_at(&self.by_source, offset);
+        let page = page.map_or(0, |anchor| self.anchor_pages[anchor]);
+        self.size.height * last.saturating_sub(page) as f64
     }
 
     /// How far down a page the column's share of it starts.
@@ -669,18 +678,22 @@ impl Source for FlowSource {
         self.reflows.then_some(self.options)
     }
 
+    fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
+        self.relaid_unless(options, &AtomicBool::new(false))
+    }
+
     fn relaid_unless(&self, options: &LayoutOptions, stop: &AtomicBool) -> Option<Arc<dyn Source>> {
-        let source = self.reflows.then(|| {
-            crate::lay_out(
-                self.content.clone(),
-                options,
-                &self.host_fonts,
-                crate::fonts::Fonts::new(&self.content.fonts(), &self.host_fonts),
-                self.document,
-                stop,
-            )
-        });
-        source.filter(|_| !stop.load(Ordering::Relaxed))
+        if !self.reflows {
+            return None;
+        }
+        crate::lay_out(
+            self.content.clone(),
+            options,
+            &self.host_fonts,
+            Fonts::new(&self.content.fonts(), &self.host_fonts),
+            self.document,
+            stop,
+        )
     }
 
     fn relaid_near(
@@ -706,8 +719,6 @@ impl Source for FlowSource {
         };
         self.shapes.turn();
         let mut state = (fonts, parley::LayoutContext::new());
-        // Where a page ends depends on a few lines after it.
-        let spare = options.page.height / 4.;
         // The first section laid out has at least a line before the place,
         // where a page may have to end.
         let above = above.max(0.) + 1.;
@@ -730,10 +741,11 @@ impl Source for FlowSource {
                     &mut state.1,
                     index,
                     self.document,
+                    &AtomicBool::new(false),
                     Some(crate::Near {
                         offset,
                         above,
-                        below: below + spare,
+                        below,
                         shapes: &self.shapes,
                     }),
                 );

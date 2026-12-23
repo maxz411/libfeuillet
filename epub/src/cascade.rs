@@ -1,5 +1,7 @@
 //! Selector matching and cascade order.
 
+use std::cell::RefCell;
+use std::collections::HashMap;
 use std::sync::OnceLock;
 
 use simplecss::{AttributeOperator, Declaration, PseudoClass, Selector};
@@ -27,9 +29,88 @@ pub struct Rule<'a> {
     pub order: u32,
 }
 
-/// The rules that apply to one document, in source order.
+/// Rules by what they need of an element, so each is tried only on those it
+/// may match.
+#[derive(Default)]
+struct Rules<'a> {
+    classes: HashMap<String, Vec<Rule<'a>>>,
+    /// By lowercase local name.
+    names: HashMap<String, Vec<Rule<'a>>>,
+    others: Vec<Rule<'a>>,
+}
+
+impl<'a> Rules<'a> {
+    fn add(&mut self, rule: Rule<'a>) {
+        let probe = Probe::default();
+        rule.selector.matches(&&probe);
+        let rules = if let Some(class) = probe.class.take() {
+            self.classes.entry(class).or_default()
+        } else if let Some(name) = probe.name.take() {
+            self.names.entry(name).or_default()
+        } else {
+            &mut self.others
+        };
+        rules.push(rule);
+    }
+
+    fn matching<'b, 'e>(&'b self, element: El<'e>) -> impl Iterator<Item = &'b Rule<'a>> {
+        let data = element.dom.element(element.id);
+        let classes = data
+            .and_then(|e| e.attr("class"))
+            .into_iter()
+            .flat_map(str::split_ascii_whitespace)
+            .filter_map(|class| self.classes.get(class));
+        let names = data.and_then(|e| {
+            let name = e.local();
+            self.names.get(name).or_else(|| {
+                let mixed = name.bytes().any(|b| b.is_ascii_uppercase());
+                mixed.then(|| self.names.get(&name.to_ascii_lowercase()))?
+            })
+        });
+        classes
+            .chain(names)
+            .flatten()
+            .chain(&self.others)
+            .filter(move |rule| rule.selector.matches(&element))
+    }
+}
+
+/// Notes what a selector asks of the element it is for.
+#[derive(Default)]
+struct Probe {
+    class: RefCell<Option<String>>,
+    name: RefCell<Option<String>>,
+}
+
+impl simplecss::Element for &Probe {
+    fn parent_element(&self) -> Option<Self> {
+        None
+    }
+
+    fn prev_sibling_element(&self) -> Option<Self> {
+        None
+    }
+
+    fn has_local_name(&self, name: &str) -> bool {
+        *self.name.borrow_mut() = Some(name.to_ascii_lowercase());
+        true
+    }
+
+    fn attribute_matches(&self, name: &str, operator: AttributeOperator<'_>) -> bool {
+        if let ("class", AttributeOperator::Contains(class)) = (name, operator) {
+            *self.class.borrow_mut() = Some(class.to_owned());
+        }
+        true
+    }
+
+    fn pseudo_class_matches(&self, _: PseudoClass<'_>) -> bool {
+        true
+    }
+}
+
+/// The rules that apply to one document.
 pub struct Cascade<'a> {
-    rules: Vec<Rule<'a>>,
+    rules: Rules<'a>,
 }
 
 /// The built-in stylesheet for HTML elements.
@@ -82,17 +163,17 @@ center { text-align: center }
 mark { background-color: #ffff00 }
 "#;
 
-fn user_agent() -> &'static [Rule<'static>] {
-    static RULES: OnceLock<Vec<Rule<'static>>> = OnceLock::new();
+fn user_agent() -> &'static Rules<'static> {
+    static RULES: OnceLock<Rules<'static>> = OnceLock::new();
     RULES.get_or_init(|| {
-        let mut rules = Vec::new();
+        let mut rules = Rules::default();
         add_rules(USER_AGENT, Origin::UserAgent, &mut 0, &mut rules);
         rules
     })
 }
 
 /// Parses ordinary rules (no at-rules) onto `rules`.
-fn add_rules<'a>(text: &'a str, origin: Origin, order: &mut u32, rules: &mut Vec<Rule<'a>>) {
+fn add_rules<'a>(text: &'a str, origin: Origin, order: &mut u32, rules: &mut Rules<'a>) {
     let mut items = Vec::new();
     css::split(text, &mut items);
     for item in items {
@@ -105,7 +186,7 @@ fn add_rules<'a>(text: &'a str, origin: Origin, order: &mut u32, rules: &mut Vec
             continue;
         }
         for selector in selectors.into_iter().filter_map(Selector::parse) {
-            rules.push(Rule {
+            rules.add(Rule {
                 specificity: selector.specificity(),
                 selector,
                 declarations: declarations.clone(),
@@ -121,7 +202,7 @@ impl<'a> Cascade<'a> {
     /// The rules of these author stylesheets, in order (imports already
     /// expanded in place).
     pub fn new(sheets: &'a [String]) -> Self {
-        let mut rules = Vec::new();
+        let mut rules = Rules::default();
         let mut order = 0;
         for sheet in sheets {
             add_rules(sheet, Origin::Author, &mut order, &mut rules);
@@ -150,11 +231,10 @@ impl<'a> Cascade<'a> {
             };
             matched.push((level, specificity, order, d));
         };
-        for rule in user_agent().iter().chain(&self.rules) {
-            if rule.selector.matches(&element) {
-                for d in &rule.declarations {
-                    add(rule.origin, rule.specificity, rule.order, d);
-                }
+        let rules = user_agent().matching(element);
+        for rule in rules.chain(self.rules.matching(element)) {
+            for d in &rule.declarations {
+                add(rule.origin, rule.specificity, rule.order, d);
             }
         }
         for d in hints {

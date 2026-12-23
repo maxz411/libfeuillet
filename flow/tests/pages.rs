@@ -1208,3 +1208,39 @@ fn a_page_starts_where_asked_and_laying_out_near_it_matches() {
             .all(|part| keys.contains(&part.key))
     );
 }
+
+#[test]
+fn laying_out_near_a_place_fills_its_pages_whatever_comes_after() {
+    // A page of margin above the second page's first paragraph, which the page
+    // leaves out.
+    let mut nodes: Vec<_> = (0..80)
+        .map(|i| paragraph(&words(40, i), 1 + i as u32 * 1000))
+        .collect();
+    let options = LayoutOptions {
+        start: Some(Location {
+            section: 0,
+            offset: 20_001,
+        }),
+        ..options()
+    };
+    let place = options.start.unwrap();
+    let plain = lay_out(book(vec![nodes.clone()]), &options);
+    let page = plain.resolve(place).page + 1;
+    let next = plain.locate(page, 0.).offset as usize / 1000;
+    let mut style = Style::default();
+    style.margin[0] = Length::Px(options.page.height as f32 * 3.);
+    let Node::Element(element) = &mut nodes[next] else {
+        unreachable!()
+    };
+    element.style = Arc::new(style);
+    // A footnote, which the source has before the place.
+    let mut noted = nodes.clone();
+    noted.push(paragraph(&words(40, 3), 500));
+    for nodes in [nodes, noted] {
+        let whole = lay_out(book(vec![nodes]), &options);
+        let near = whole
+            .relaid_near(&options, place, 0., 2. * options.page.height)
+            .unwrap();
+        same_parts(&*whole, &*near, place, 0..2);
+    }
+}
