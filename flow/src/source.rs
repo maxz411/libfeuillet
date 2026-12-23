@@ -440,6 +440,11 @@ impl FlowSource {
     }
 }
 
+/// How far down a fixed page an offset in it is.
+fn fraction_down(offset: u32) -> f64 {
+    f64::from(offset.min(65535)) / 65536.
+}
+
 impl Source for FlowSource {
     fn format(&self) -> Format {
         self.format
@@ -633,7 +638,7 @@ impl Source for FlowSource {
             return self.end();
         };
         if pages.fixed && !pages.pages.is_empty() {
-            let down = f64::from(location.offset.min(65535)) / 65536.;
+            let down = fraction_down(location.offset);
             return Destination {
                 page: self.starts[index],
                 point: Some(Point::new(0., down * pages.size.height)),
@@ -743,7 +748,16 @@ impl Source for FlowSource {
                         shapes: &self.shapes,
                     }),
                 );
-                below -= if index == first {
+                below -= if section.fixed {
+                    // Shown as wide as the others in a column, else whole.
+                    let page = options.page;
+                    if options.continuous {
+                        let height = section.size.height * page.width / section.size.width;
+                        height * (1. - fraction_down(offset))
+                    } else {
+                        page.height
+                    }
+                } else if index == first {
                     section.heights_from(offset).0
                 } else {
                     (0..section.pages.len())

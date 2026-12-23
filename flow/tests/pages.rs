@@ -1300,3 +1300,32 @@ fn laying_out_near_a_place_goes_as_far_as_asked() {
         assert!(ends || height - at.point.unwrap().y >= below, "{below}");
     }
 }
+
+#[test]
+fn laying_out_near_a_fixed_cover_shows_what_follows() {
+    let mut book = book(vec![
+        vec![image("cover.png", "", Display::Block, 0)],
+        (0..9)
+            .map(|i| paragraph(&words(40, i), 1 + i as u32 * 1000))
+            .collect(),
+    ]);
+    book.sections[0].page = Some((600., 800.));
+    book.resources
+        .insert("cover.png".into(), png(600, 800).into());
+    let source = lay_out(book, &options());
+    // The cover is taller than the two pages asked for.
+    let page = options().page;
+    let near = source.relaid_near(&options(), Location::default(), 0., page.height * 1.5);
+    assert!(near.unwrap().page_count() > 1);
+    // The last of it with the chapter after it, in a column.
+    let foot = Location {
+        section: 0,
+        offset: 65_000,
+    };
+    let continuous = LayoutOptions {
+        continuous: true,
+        ..options()
+    };
+    let near = source.relaid_near(&continuous, foot, 0., 30.);
+    assert!(near.unwrap().page_count() > 1);
+}
