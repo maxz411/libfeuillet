@@ -2,7 +2,9 @@
 //! on parley, lists, tables and images.
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::hash::{Hash, Hasher};
+use std::sync::atomic::{AtomicBool, Ordering};
+use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, BezPath, Rect, Stroke};
 use feuillet_page::peniko::{Color, Fill};
@@ -57,6 +59,75 @@ fn formula(cx: &mut Context, tex: &str, display: bool, style: &Style) -> Option<
     }
 }
 
+/// Paragraphs shaped for the last layouts near a place, so the next one, at
+/// another size or width, only breaks their lines again.
+#[derive(Default)]
+pub(crate) struct Shapes {
+    kept: Mutex<HashMap<Shape, (Layout<u32>, u64)>>,
+    turn: std::sync::atomic::AtomicU64,
+}
+
+impl Shapes {
+    /// Starts another layout, forgetting what the last one didn't use.
+    pub fn turn(&self) {
+        let turn = self.turn.fetch_add(1, std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.retain(|_, (_, used)| *used >= turn);
+        }
+    }
+
+    fn take(&self, shape: &Shape) -> Option<Layout<u32>> {
+        Some(self.kept.lock().ok()?.remove(shape)?.0)
+    }
+
+    fn keep(&self, shape: Shape, layout: Layout<u32>) {
+        let turn = self.turn.load(std::sync::atomic::Ordering::Relaxed);
+        if let Ok(mut kept) = self.kept.lock() {
+            kept.insert(shape, (layout, turn));
+        }
+    }
+}
+
+/// All that a paragraph's shaping depends on.
+#[derive(PartialEq)]
+struct Shape {
+    text: String,
+    runs: Vec<(usize, usize, u32)>,
+    styles: Vec<Arc<Style>>,
+    /// Where inline boxes are, and their spans.
+    objects: Vec<(usize, u32)>,
+}
+
+impl Eq for Shape {}
+
+impl Hash for Shape {
+    fn hash<H: Hasher>(&self, state: &mut H) {
+        self.text.hash(state);
+        self.runs.hash(state);
+    }
+}
+
+/// A paragraph's lines, in CSS pixels.
+struct Shaped {
+    layout: Layout<u32>,
+    shape: Option<Shape>,
+}
+
+impl Shaped {
+    /// The narrowest and widest its lines can be, in points.
+    fn widths(&self, scale: f64) -> (f64, f64) {
+        let widths = self.layout.calculate_content_widths();
+        (f64::from(widths.min) * scale, f64::from(widths.max) * scale)
+    }
+
+    /// Done with, for the next layout to use.
+    fn keep(self, cx: &Context) {
+        if let (Some(shapes), Some(shape)) = (cx.shapes, self.shape) {
+            shapes.keep(shape, self.layout);
+        }
+    }
+}
+
 /// What every part of one section's layout shares.
 pub(crate) struct Context<'a> {
     pub fonts: &'a mut Fonts,
@@ -74,6 +145,9 @@ pub(crate) struct Context<'a> {
     pub canvas: usize,
     /// Which document this is, for its pictures' cache keys.
     pub document: u64,
+    /// Set once the layout is no use, to leave the rest out.
+    pub stop: &'a AtomicBool,
+    pub shapes: Option<&'a Shapes>,
 }
 
 /// The element whose background is the page's, as CSS propagates the root
@@ -209,6 +283,60 @@ impl Margin {
     }
 }
 
+/// The stretch of a section to lay out around a place in it.
+pub(crate) struct Window {
+    /// Blocks that end before this source offset are left out.
+    pub from: u32,
+    /// The place.
+    pub near: u32,
+    /// How far down the column to go past it.
+    pub below: f64,
+    /// Where it is in the column, once laid out.
+    pub y: Option<f64>,
+    /// Whether anything after it was left out.
+    pub cut: bool,
+    /// The anchors already looked through for it.
+    looked: usize,
+}
+
+impl Window {
+    pub fn new(from: u32, near: u32, below: f64) -> Self {
+        Self {
+            from,
+            near,
+            below,
+            y: None,
+            cut: false,
+            looked: 0,
+        }
+    }
+
+    /// The first of a block's children to lay out: the last block that
+    /// starts by `from`.
+    fn first(&self, nodes: &[Node]) -> usize {
+        nodes
+            .iter()
+            .rposition(|node| {
+                matches!(node, Node::Element(element) if element.display != Display::Inline)
+                    && starts(node).is_some_and(|start| start <= self.from)
+            })
+            .unwrap_or(0)
+    }
+}
+
+/// Where a node starts in the source, if it says.
+fn starts(node: &Node) -> Option<u32> {
+    match node {
+        Node::Text(text) => Some(text.source.start),
+        Node::Break => None,
+        Node::Element(element) if element.source > 0 => Some(element.source),
+        Node::Element(element) => match &element.body {
+            Body::Children(children) => children.iter().find_map(starts),
+            _ => None,
+        },
+    }
+}
+
 struct PendingMarker {
     marker: Marker,
     style: Arc<Style>,
@@ -239,6 +367,8 @@ pub(crate) struct Builder {
     /// Where the first slice's content starts, which ids waiting before it
     /// mark.
     first_top: Option<f64>,
+    /// Lays out only this much, if set.
+    pub window: Option<Window>,
 }
 
 struct OpenBox {
@@ -408,10 +538,41 @@ impl Builder {
         style: &Arc<Style>,
     ) {
         let mut paragraph = Paragraph::new(style.clone(), width, self.link.clone());
-        for node in nodes {
+        let first = self.window.as_ref().map_or(0, |window| window.first(nodes));
+        if first > 0 {
+            // These go with the first line, which is left out.
+            self.markers.clear();
+            self.fragments.clear();
+        }
+        for node in &nodes[first..] {
+            let block = matches!(node, Node::Element(e) if e.display != Display::Inline);
+            if block && (cx.stop.load(Ordering::Relaxed) || self.is_past_window()) {
+                if let Some(window) = &mut self.window {
+                    window.cut = true;
+                }
+                break;
+            }
             self.node(cx, node, &mut paragraph, 0, x, width);
         }
         self.paragraph(cx, &mut paragraph, x);
+    }
+
+    /// Whether there is already enough below the window's place.
+    fn is_past_window(&mut self) -> bool {
+        let Some(window) = &mut self.window else {
+            return false;
+        };
+        if window.y.is_none() {
+            let anchors = &self.flow.anchors[window.looked..];
+            window.looked = self.flow.anchors.len();
+            window.y = anchors
+                .iter()
+                .find(|anchor| {
+                    window.near == 0 || anchor.start <= window.near && window.near < anchor.end
+                })
+                .map(|anchor| anchor.y);
+        }
+        window.y.is_some_and(|y| self.y > y + window.below)
     }
 
     fn node(
@@ -503,10 +664,12 @@ impl Builder {
             return;
         }
         self.flush_margin();
-        let Some(layout) = paragraph.build(cx) else {
+        let Some(shaped) = paragraph.build(cx) else {
             paragraph.clear();
             return;
         };
+        let layout = &shaped.layout;
+        let scale = cx.scale;
         let style = paragraph.style.clone();
         let line_count = layout.len();
         let top = self.y;
@@ -515,11 +678,12 @@ impl Builder {
         let mut fragments = fragments.into_iter().peekable();
         for (index, line) in layout.lines().enumerate() {
             let metrics = line.metrics();
-            let line_top = top + f64::from(metrics.block_min_coord);
-            let line_bottom = top + f64::from(metrics.block_max_coord);
+            let line_top = top + f64::from(metrics.block_min_coord) * scale;
+            let line_bottom = top + f64::from(metrics.block_max_coord) * scale;
+            let line_x = x + f64::from(metrics.offset) * scale;
             let range = line.text_range();
             while let Some((id, _)) = fragments.next_if(|(_, at)| *at < range.end.max(1)) {
-                self.fragments.push((id, x + f64::from(metrics.offset)));
+                self.fragments.push((id, line_x));
             }
             let slice = self.push_slice(line_top, line_bottom);
             if index > 0 {
@@ -530,7 +694,7 @@ impl Builder {
                     *gap = (*gap).max(Gap::Avoid);
                 }
             }
-            let baseline = top + f64::from(metrics.baseline);
+            let baseline = top + f64::from(metrics.baseline) * scale;
             self.first_baseline.get_or_insert(baseline);
             let mut item = paragraph.line_item(cx, &line, x, top, slice);
             if index == 0 {
@@ -541,7 +705,7 @@ impl Builder {
             if let Some((start, end)) = paragraph.source_range(range.clone()) {
                 self.flow.anchors.push(Anchor {
                     slice,
-                    x: x + f64::from(metrics.offset),
+                    x: line_x,
                     y: line_top,
                     start,
                     end: end.max(start + 1),
@@ -552,7 +716,8 @@ impl Builder {
         for (id, _) in fragments {
             self.fragments.push((id, x));
         }
-        self.y = top + f64::from(layout.height());
+        self.y = top + f64::from(layout.height()) * scale;
+        shaped.keep(cx);
         paragraph.clear();
     }
 
@@ -747,6 +912,9 @@ impl Builder {
         let mut max = vec![0f64; grid.columns];
         let mut measured = Vec::with_capacity(grid.cells.len());
         for cell in &grid.cells {
+            if cx.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let insets = cell_insets(cx, cell, edges.as_ref(), space);
             let (mut low, mut high) = intrinsic_cell(cx, cell.element, space);
             if let Length::Px(_) | Length::Percent(_) = cell.element.style.width {
@@ -828,6 +996,9 @@ impl Builder {
         let mut laid = Vec::with_capacity(grid.cells.len());
         let mut heights = vec![0f64; grid.rows.len()];
         for cell in &grid.cells {
+            if cx.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let insets = cell_insets(cx, cell, edges.as_ref(), space);
             let width = column_x[cell.column + cell.columns] - column_x[cell.column];
             let content_width = (width - insets[1] - insets[3]).max(1.);
@@ -1006,11 +1177,24 @@ impl Builder {
     /// Lays out a stretch of a section's top-level nodes, to be joined to
     /// the stretches around it with [`join`].
     pub fn chunk(cx: &mut Context, nodes: &[Node], spine: &Spine) -> Chunk {
+        Self::stretch(cx, nodes, spine, None).0
+    }
+
+    /// Lays out what a window shows of a section's top-level nodes, and
+    /// gives the window back with its place found.
+    pub fn stretch(
+        cx: &mut Context,
+        nodes: &[Node],
+        spine: &Spine,
+        window: Option<Window>,
+    ) -> (Chunk, Option<Window>) {
         let mut builder = Builder::new();
+        builder.window = window;
         builder.link = spine.link.clone();
         builder.children(cx, nodes, spine.x, spine.width, &spine.style);
+        builder.is_past_window();
         builder.flow.items.sort_by_key(|item| item.slice);
-        Chunk {
+        let chunk = Chunk {
             pending: std::mem::take(&mut builder.fragments),
             first_top: builder.first_top,
             leading: builder.leading,
@@ -1018,7 +1202,8 @@ impl Builder {
             gap: builder.gap,
             y: builder.y,
             flow: builder.flow,
-        }
+        };
+        (chunk, builder.window)
     }
 }
 
@@ -1084,6 +1269,13 @@ impl<'a> Spine<'a> {
             spine.style = style.clone();
             spine.nodes = children;
         }
+    }
+}
+
+impl Chunk {
+    /// Whether it has `height` of content above `y`.
+    pub fn reaches(&self, y: f64, height: f64) -> bool {
+        self.first_top.is_some_and(|top| y - top >= height)
     }
 }
 
@@ -1305,16 +1497,17 @@ fn draw_marker(
             paragraph.style = Arc::new(style);
             paragraph.spans[0].style = paragraph.style.clone();
             paragraph.push_text(text, 0..0, 0);
-            let Some(layout) = paragraph.build(cx) else {
+            let Some(shaped) = paragraph.build(cx) else {
                 return (edge, edge);
             };
-            let Some(line) = layout.lines().next() else {
+            let Some(line) = shaped.layout.lines().next() else {
                 return (edge, edge);
             };
-            let width = f64::from(line.metrics().advance);
-            let top = baseline - f64::from(line.metrics().baseline);
+            let width = f64::from(line.metrics().advance) * cx.scale;
+            let top = baseline - f64::from(line.metrics().baseline) * cx.scale;
             let item = paragraph.line_item(cx, &line, toward(width), top, 0);
             ops.extend(item.ops);
+            shaped.keep(cx);
             width
         }
     };
@@ -1644,7 +1837,9 @@ impl Paragraph {
         found
     }
 
-    fn build(&mut self, cx: &mut Context) -> Option<Layout<u32>> {
+    /// Shapes the paragraph and breaks its lines, in CSS pixels: the shapes
+    /// stay the same at every text size.
+    fn build(&mut self, cx: &mut Context) -> Option<Shaped> {
         if self.text.ends_with('\n')
             && self.text.len() > 1
             && !self.text[..self.text.len() - 1].ends_with('\n')
@@ -1659,51 +1854,34 @@ impl Paragraph {
             return None;
         }
         let scale = cx.scale;
-        let root = self.spans[0].style.clone();
-        let fallbacks = cx.fonts.fallbacks.clone();
-        let mut builder = cx
-            .layout
-            .ranged_builder(&mut cx.fonts.context, &self.text, 1., false);
-        push_style(&mut builder, &fallbacks, &root, None, scale, None);
-        for &(start, end, span) in &self.runs {
-            let style = &self.spans[span as usize].style;
-            push_style(
-                &mut builder,
-                &fallbacks,
-                style,
-                Some(&root),
-                scale,
-                Some(start..end),
-            );
-            builder.push(StyleProperty::Brush(span), start..end);
-        }
-        for (id, object) in self.objects.iter().enumerate() {
-            let style = &self.spans[object.span as usize].style;
-            builder.push_inline_box(InlineBox {
-                id: id as u64,
-                index: object.index,
-                width: object.width as f32,
-                height: object.height as f32,
-                baseline: object.baseline.map(|baseline| baseline as f32),
-                vertical_align: match style.vertical_align {
-                    VerticalAlign::Middle => parley::VerticalAlign::MIDDLE,
-                    VerticalAlign::Sub => parley::VerticalAlign::SUB,
-                    VerticalAlign::Super => parley::VerticalAlign::SUPER,
-                    VerticalAlign::Baseline => parley::VerticalAlign::BASELINE,
-                },
-            });
-        }
-        let rtl = root.direction == Direction::Rtl;
-        builder.set_base_direction(if rtl {
-            BaseDirection::Rtl
-        } else {
-            BaseDirection::Ltr
+        let shape = cx.shapes.map(|_| Shape {
+            text: self.text.clone(),
+            runs: self.runs.clone(),
+            styles: self.spans.iter().map(|span| span.style.clone()).collect(),
+            objects: self.objects.iter().map(|o| (o.index, o.span)).collect(),
         });
-        let mut layout = builder.build(&self.text);
-        let indent = cx.length(root.text_indent, self.width);
-        if indent != 0. {
-            layout.set_text_indent(indent as f32, IndentOptions::default());
-        }
+        let kept = cx
+            .shapes
+            .zip(shape.as_ref())
+            .and_then(|(shapes, shape)| shapes.take(shape));
+        let mut layout = match kept {
+            Some(mut layout) => {
+                let boxes = layout.inline_boxes().len();
+                for index in 0..boxes {
+                    layout.edit_inline_box(index, |placed| {
+                        let object = &self.objects[placed.id as usize];
+                        placed.width = (object.width / scale) as f32;
+                        placed.height = (object.height / scale) as f32;
+                        placed.baseline = object.baseline.map(|y| (y / scale) as f32);
+                    });
+                }
+                layout
+            }
+            None => self.shape(cx),
+        };
+        let root = &self.spans[0].style;
+        let indent = cx.length(root.text_indent, self.width) / scale;
+        layout.set_text_indent(indent as f32, IndentOptions::default());
         layout.set_alignment(
             match root.text_align {
                 TextAlign::Start | TextAlign::Justify => Alignment::Start,
@@ -1714,7 +1892,7 @@ impl Paragraph {
             },
             AlignmentOptions::default(),
         );
-        let width = (self.width < f64::MAX / 2.).then_some(self.width as f32);
+        let width = (self.width < f64::MAX / 2.).then_some((self.width / scale + FIT) as f32);
         layout.break_all_lines(width);
         // Text shaped in the placeholder has no face; U+FFFC holds an
         // inline box's place.
@@ -1734,7 +1912,50 @@ impl Paragraph {
                 .faceless
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
-        Some(layout)
+        Some(Shaped { layout, shape })
+    }
+
+    fn shape(&self, cx: &mut Context) -> Layout<u32> {
+        let root = self.spans[0].style.clone();
+        let fallbacks = cx.fonts.fallbacks.clone();
+        let mut builder = cx
+            .layout
+            .ranged_builder(&mut cx.fonts.context, &self.text, 1., false);
+        push_style(&mut builder, &fallbacks, &root, None, None);
+        for &(start, end, span) in &self.runs {
+            let style = &self.spans[span as usize].style;
+            push_style(
+                &mut builder,
+                &fallbacks,
+                style,
+                Some(&root),
+                Some(start..end),
+            );
+            builder.push(StyleProperty::Brush(span), start..end);
+        }
+        for (id, object) in self.objects.iter().enumerate() {
+            let style = &self.spans[object.span as usize].style;
+            builder.push_inline_box(InlineBox {
+                id: id as u64,
+                index: object.index,
+                width: (object.width / cx.scale) as f32,
+                height: (object.height / cx.scale) as f32,
+                baseline: object.baseline.map(|y| (y / cx.scale) as f32),
+                vertical_align: match style.vertical_align {
+                    VerticalAlign::Middle => parley::VerticalAlign::MIDDLE,
+                    VerticalAlign::Sub => parley::VerticalAlign::SUB,
+                    VerticalAlign::Super => parley::VerticalAlign::SUPER,
+                    VerticalAlign::Baseline => parley::VerticalAlign::BASELINE,
+                },
+            });
+        }
+        let rtl = root.direction == Direction::Rtl;
+        builder.set_base_direction(if rtl {
+            BaseDirection::Rtl
+        } else {
+            BaseDirection::Ltr
+        });
+        builder.build(&self.text)
     }
 
     /// One laid-out line as an item: its glyphs, decorations, inline boxes,
@@ -1747,17 +1968,18 @@ impl Paragraph {
         top: f64,
         slice: usize,
     ) -> Item {
+        let scale = cx.scale;
         let metrics = line.metrics();
-        let line_top = top + f64::from(metrics.block_min_coord);
-        let line_bottom = top + f64::from(metrics.block_max_coord);
-        let content_top = top + f64::from(metrics.content_block_min_coord);
-        let content_bottom = top + f64::from(metrics.content_block_max_coord);
+        let line_top = top + f64::from(metrics.block_min_coord) * scale;
+        let line_bottom = top + f64::from(metrics.block_max_coord) * scale;
+        let content_top = top + f64::from(metrics.content_block_min_coord) * scale;
+        let content_bottom = top + f64::from(metrics.content_block_max_coord) * scale;
         let mut backgrounds: Vec<(u32, Rgba, Rect)> = Vec::new();
         let mut links: Vec<(Rect, Arc<Target>)> = Vec::new();
         let mut glyph_ops = Vec::new();
         let mut decorations = Vec::new();
         let mut image_area = 0.;
-        let mut parts = self.words(line, x, content_top, content_bottom);
+        let mut parts = self.words(line, scale, x, content_top, content_bottom);
         // How far up and down the line draws, for pages that cut it.
         let mut drawn = (f64::INFINITY, f64::NEG_INFINITY);
         let mut extend = |span: &Span, rect: Rect, link_rect: Rect| {
@@ -1782,33 +2004,30 @@ impl Paragraph {
                     let style = &span.style;
                     let ink = color(style.color);
                     let metrics = run.font_metrics();
-                    let baseline = top + f64::from(glyph_run.baseline());
-                    let left = x + f64::from(glyph_run.offset());
-                    let right = left + f64::from(glyph_run.advance());
+                    let [ascent, descent] =
+                        [metrics.ascent, metrics.descent].map(|part| f64::from(part) * scale);
+                    let baseline = top + f64::from(glyph_run.baseline()) * scale;
+                    let left = x + f64::from(glyph_run.offset()) * scale;
+                    let right = left + f64::from(glyph_run.advance()) * scale;
                     extend(
                         span,
-                        Rect::new(
-                            left,
-                            baseline - f64::from(metrics.ascent),
-                            right,
-                            baseline + f64::from(metrics.descent),
-                        ),
+                        Rect::new(left, baseline - ascent, right, baseline + descent),
                         Rect::new(left, line_top, right, line_bottom),
                     );
                     let glyphs: Vec<RunGlyph> = glyph_run
                         .positioned_glyphs()
                         .map(|glyph| RunGlyph {
                             id: glyph.id,
-                            x: glyph.x,
-                            y: glyph.y,
+                            x: glyph.x * scale as f32,
+                            y: glyph.y * scale as f32,
                         })
                         .collect();
                     if !glyphs.is_empty() && style.color[3] > 0 {
-                        drawn.0 = drawn.0.min(baseline - f64::from(metrics.ascent));
-                        drawn.1 = drawn.1.max(baseline + f64::from(metrics.descent));
+                        drawn.0 = drawn.0.min(baseline - ascent);
+                        drawn.1 = drawn.1.max(baseline + descent);
                         glyph_ops.push(Op::Glyphs(Box::new(GlyphRun {
                             font: run.font().clone(),
-                            size: run.font_size(),
+                            size: run.font_size() * scale as f32,
                             coords: run
                                 .normalized_coords()
                                 .iter()
@@ -1824,16 +2043,16 @@ impl Paragraph {
                         })));
                     }
                     if style.underline {
-                        let size = f64::from(metrics.underline_size).max(0.5);
-                        let y = baseline - f64::from(metrics.underline_offset);
+                        let size = (f64::from(metrics.underline_size) * scale).max(0.5);
+                        let y = baseline - (f64::from(metrics.underline_offset) * scale);
                         decorations.push(Op::Rect {
                             rect: Rect::new(left, y - size / 2., right, y + size / 2.),
                             color: ink,
                         });
                     }
                     if style.line_through {
-                        let size = f64::from(metrics.strikethrough_size).max(0.5);
-                        let y = baseline - f64::from(metrics.strikethrough_offset);
+                        let size = (f64::from(metrics.strikethrough_size) * scale).max(0.5);
+                        let y = baseline - (f64::from(metrics.strikethrough_offset) * scale);
                         decorations.push(Op::Rect {
                             rect: Rect::new(left, y - size / 2., right, y + size / 2.),
                             color: ink,
@@ -1844,10 +2063,10 @@ impl Paragraph {
                     let object = &self.objects[placed.id as usize];
                     let span = &self.spans[object.span as usize];
                     let rect = Rect::new(
-                        x + f64::from(placed.x),
-                        top + f64::from(placed.y),
-                        x + f64::from(placed.x + placed.width),
-                        top + f64::from(placed.y + placed.height),
+                        x + f64::from(placed.x) * scale,
+                        top + f64::from(placed.y) * scale,
+                        x + f64::from(placed.x + placed.width) * scale,
+                        top + f64::from(placed.y + placed.height) * scale,
                     );
                     let line_rect = Rect::new(rect.x0, line_top, rect.x1, line_bottom);
                     if !matches!(object.kind, InlineKind::Spacer) {
@@ -1902,7 +2121,6 @@ impl Paragraph {
             .collect();
         ops.extend(glyph_ops);
         ops.extend(decorations);
-        let _ = cx;
         // Underlines and backgrounds stay within the line box.
         let drawn_bottom = if drawn.0 < drawn.1 {
             drawn.1.min(line_bottom)
@@ -1916,7 +2134,7 @@ impl Paragraph {
             drawn_bottom,
             ops,
             lines: self
-                .text_line(line, x, content_top, content_bottom)
+                .text_line(line, scale, x, content_top, content_bottom)
                 .into_iter()
                 .collect(),
             links: links
@@ -1953,17 +2171,18 @@ impl Paragraph {
     fn words(
         &self,
         line: &parley::Line<'_, u32>,
+        scale: f64,
         x: f64,
         top: f64,
         bottom: f64,
     ) -> Vec<(u32, Rect)> {
         let metrics = line.metrics();
-        let mut position = x + f64::from(metrics.offset + metrics.inline_min_coord);
+        let mut position = x + f64::from(metrics.offset + metrics.inline_min_coord) * scale;
         // Each with its first byte and the byte after it.
         let mut words: Vec<(usize, usize, f64, f64)> = Vec::new();
         for run in line.runs() {
             for cluster in run.visual_clusters() {
-                let (x0, x1) = (position, position + f64::from(cluster.advance()));
+                let (x0, x1) = (position, position + f64::from(cluster.advance()) * scale);
                 position = x1;
                 let range = cluster.text_range();
                 let text = &self.text[range.clone()];
@@ -2015,16 +2234,17 @@ impl Paragraph {
     fn text_line(
         &self,
         line: &parley::Line<'_, u32>,
+        scale: f64,
         x: f64,
         top: f64,
         bottom: f64,
     ) -> Option<Line> {
         let metrics = line.metrics();
-        let mut position = x + f64::from(metrics.offset + metrics.inline_min_coord);
+        let mut position = x + f64::from(metrics.offset + metrics.inline_min_coord) * scale;
         let mut clusters: Vec<(std::ops::Range<usize>, f64, f64)> = Vec::new();
         for run in line.runs() {
             for cluster in run.visual_clusters() {
-                let advance = f64::from(cluster.advance());
+                let advance = f64::from(cluster.advance()) * scale;
                 let range = cluster.text_range();
                 if !range.is_empty() {
                     clusters.push((range, position, position + advance));
@@ -2085,6 +2305,10 @@ fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
+/// Room past a line's width, in CSS pixels, so rounding doesn't break a line
+/// that just fits.
+const FIT: f64 = 0.005;
+
 /// Pushes the parley properties of `style` that differ from `root` (all of
 /// them when `root` is `None`), on `range` or as defaults.
 fn push_style(
@@ -2092,7 +2316,6 @@ fn push_style(
     fallbacks: &[Arc<str>],
     style: &Style,
     root: Option<&Style>,
-    scale: f64,
     range: Option<std::ops::Range<usize>>,
 ) {
     let mut push = |property: StyleProperty<'static, u32>| match &range {
@@ -2107,9 +2330,7 @@ fn push_style(
         )));
     }
     if differs(&|root| root.font_size == style.font_size) {
-        push(StyleProperty::FontSize(
-            (f64::from(style.font_size) * scale) as f32,
-        ));
+        push(StyleProperty::FontSize(style.font_size));
     }
     if differs(&|root| root.font_weight == style.font_weight) {
         push(StyleProperty::FontWeight(parley::FontWeight::new(
@@ -2123,18 +2344,14 @@ fn push_style(
         push(StyleProperty::LineHeight(match style.line_height {
             LineHeight::Normal => parley::LineHeight::NORMAL,
             LineHeight::Factor(factor) => parley::LineHeight::FontSizeRelative(factor),
-            LineHeight::Px(px) => parley::LineHeight::Absolute((f64::from(px) * scale) as f32),
+            LineHeight::Px(px) => parley::LineHeight::Absolute(px),
         }));
     }
     if differs(&|root| root.letter_spacing == style.letter_spacing) {
-        push(StyleProperty::LetterSpacing(
-            (f64::from(style.letter_spacing) * scale) as f32,
-        ));
+        push(StyleProperty::LetterSpacing(style.letter_spacing));
     }
     if differs(&|root| root.word_spacing == style.word_spacing) {
-        push(StyleProperty::WordSpacing(
-            (f64::from(style.word_spacing) * scale) as f32,
-        ));
+        push(StyleProperty::WordSpacing(style.word_spacing));
     }
     if differs(&|root| root.language == style.language) {
         push(StyleProperty::Locale(
@@ -2419,11 +2636,12 @@ fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -
     for node in nodes {
         gather_inline(cx, node, &mut paragraph, 0, &mut blocks);
     }
-    if let Some(layout) = paragraph.build(cx) {
-        let widths = layout.calculate_content_widths();
+    if let Some(shaped) = paragraph.build(cx) {
+        let (min, max) = shaped.widths(cx.scale);
+        shaped.keep(cx);
         let indent = cx.length(style.text_indent, space).max(0.);
-        result.0 = result.0.max(f64::from(widths.min) + indent);
-        result.1 = result.1.max(f64::from(widths.max) + indent);
+        result.0 = result.0.max(min + indent);
+        result.1 = result.1.max(max + indent);
     }
     for element in blocks {
         let child = &element.style;
@@ -2469,10 +2687,9 @@ fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -
                 let mut paragraph = Paragraph::new(child.clone(), f64::MAX, None);
                 let span = paragraph.open_source_span(0);
                 paragraph.push_text(&math.tex, 0..0, span);
-                paragraph.build(cx).map_or((0., 0.), |layout| {
-                    let widths = layout.calculate_content_widths();
-                    (f64::from(widths.min), f64::from(widths.max))
-                })
+                paragraph
+                    .build(cx)
+                    .map_or((0., 0.), |shaped| shaped.widths(cx.scale))
             }
         };
         let (low, high) = match child.width {

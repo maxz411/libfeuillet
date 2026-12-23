@@ -7,7 +7,7 @@ use std::sync::{Arc, OnceLock};
 
 use feuillet_page::peniko::{Blob, FontData};
 
-use parley::fontique::{Collection, CollectionOptions, FontInfoOverride, SourceCache};
+use parley::fontique::{Collection, CollectionOptions, FontInfoOverride, Script, SourceCache};
 use parley::{FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily};
 
 use crate::FontFace;
@@ -34,6 +34,14 @@ const SYMBOL_FAMILIES: [&str; 6] = [
     "DejaVu Sans",
 ];
 
+/// Scripts whose fallback families are looked up once, for every document.
+/// Fontique keeps no answer for these in a paragraph with a language, so it
+/// would ask the system again, one thread at a time, for every paragraph; an
+/// answer found without a language serves those too.
+const SCRIPTS: [&[u8; 4]; 9] = [
+    b"Latn", b"Grek", b"Cyrl", b"Zyyy", b"Zinh", b"Hira", b"Kana", b"Hang", b"Thai",
+];
+
 const GENERICS: [GenericFamily; 9] = [
     GenericFamily::Serif,
     GenericFamily::SansSerif,
@@ -53,10 +61,14 @@ impl Fonts {
         static BASE: OnceLock<Collection> = OnceLock::new();
         let mut collection = BASE
             .get_or_init(|| {
-                Collection::new(CollectionOptions {
+                let mut base = Collection::new(CollectionOptions {
                     shared: false,
                     system_fonts: cfg!(feature = "system-fonts"),
-                })
+                });
+                for script in SCRIPTS {
+                    drop(base.fallback_families(Script::from_bytes(*script)));
+                }
+                base
             })
             .clone();
         for face in embedded {

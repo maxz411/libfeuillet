@@ -1,6 +1,7 @@
 //! A laid-out document as a [`Source`].
 
 use std::collections::HashMap;
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, Point, Rect, Size, Vec2};
@@ -12,6 +13,7 @@ use feuillet_page::{
 
 use crate::flow::{Decoration, Flow, PageRange, translate};
 use crate::fonts::Fonts;
+use crate::layout::Shapes;
 use crate::tree::{Section, Target};
 use crate::{Content, Heading};
 
@@ -104,10 +106,26 @@ impl SectionPages {
     }
 
     /// A section left out of the layout, which has no pages.
-    fn empty() -> Self {
+    pub fn empty() -> Self {
         let flow = Flow::default();
         let pages = flow.paginate(0.);
         Self::new(flow, pages, Size::ZERO, Point::ZERO, false, false, 0.)
+    }
+
+    /// The height of the pages from a place in the source on, but for what
+    /// its own page has before it, and the same without the last page, which
+    /// more of the section could change.
+    pub fn heights_from(&self, offset: u32) -> (f64, f64) {
+        let (page, above) = match self.flow.anchor_at(&self.by_source, offset) {
+            Some(anchor) if !self.pages.is_empty() => {
+                let page = self.anchor_pages[anchor];
+                (page, self.point(page, 0., self.flow.anchors[anchor].y).y)
+            }
+            _ => (0, 0.),
+        };
+        let heights = (page..self.pages.len()).map(|p| self.size(p).height);
+        let (height, last) = heights.fold((0., 0.), |(sum, _), height| (sum + height, height));
+        (height - above, height - last - above)
     }
 
     /// How far down a page the column's share of it starts.
@@ -182,6 +200,7 @@ pub(crate) struct FlowSource {
     pub outline: Vec<OutlineEntry>,
     pub reflows: bool,
     near: Mutex<Near>,
+    shapes: Shapes,
 }
 
 /// What laying out near a place reads again each time.
@@ -265,6 +284,7 @@ impl FlowSource {
             outline: Vec::new(),
             reflows,
             near: Mutex::default(),
+            shapes: Shapes::default(),
         }
     }
 
@@ -418,6 +438,11 @@ impl FlowSource {
             point: Some(Point::new(0., self.page_size(page).height)),
         }
     }
+}
+
+/// How far down a fixed page an offset in it is.
+fn fraction_down(offset: u32) -> f64 {
+    f64::from(offset.min(65535)) / 65536.
 }
 
 impl Source for FlowSource {
@@ -613,7 +638,7 @@ impl Source for FlowSource {
             return self.end();
         };
         if pages.fixed && !pages.pages.is_empty() {
-            let down = f64::from(location.offset.min(65535)) / 65536.;
+            let down = fraction_down(location.offset);
             return Destination {
                 page: self.starts[index],
                 point: Some(Point::new(0., down * pages.size.height)),
@@ -652,25 +677,33 @@ impl Source for FlowSource {
     }
 
     fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
-        self.reflows.then(|| {
-            crate::lay_out(
-                self.content.clone(),
-                options,
-                &self.host_fonts,
-                crate::fonts::Fonts::new(&self.content.fonts(), &self.host_fonts),
-                self.document,
-            )
-        })
+        self.relaid_unless(options, &AtomicBool::new(false))
+    }
+
+    fn relaid_unless(&self, options: &LayoutOptions, stop: &AtomicBool) -> Option<Arc<dyn Source>> {
+        if !self.reflows {
+            return None;
+        }
+        crate::lay_out(
+            self.content.clone(),
+            options,
+            &self.host_fonts,
+            Fonts::new(&self.content.fonts(), &self.host_fonts),
+            self.document,
+            stop,
+        )
     }
 
     fn relaid_near(
         &self,
         options: &LayoutOptions,
         near: Location,
-        pages: usize,
+        above: f64,
+        below: f64,
     ) -> Option<Arc<dyn Source>> {
+        let options = &options.normalized();
         let first = near.section as usize;
-        if !self.reflows || pages == 0 || first >= self.sections.len() {
+        if !self.reflows || first >= self.sections.len() {
             return None;
         }
         let fonts = {
@@ -683,13 +716,22 @@ impl Source for FlowSource {
             content: &*self.content,
             near: &self.near,
         };
+        self.shapes.turn();
         let mut state = (fonts, parley::LayoutContext::new());
-        let mut after = 0;
+        // The first section laid out has at least a line before the place,
+        // where a page may have to end.
+        let above = above.max(0.) + 1.;
+        let mut below = below.max(0.);
         let sections: Vec<_> = (0..self.sections.len())
             .map(|index| {
-                if index < first || after >= pages {
+                if index < first || below <= 0. && index > first {
                     return SectionPages::empty();
                 }
+                let (offset, above) = if index == first {
+                    (near.offset, above)
+                } else {
+                    (0, 0.)
+                };
                 let section = crate::lay_out_section(
                     &self.content,
                     parsed.section(index),
@@ -698,13 +740,30 @@ impl Source for FlowSource {
                     &mut state.1,
                     index,
                     self.document,
+                    &AtomicBool::new(false),
+                    Some(crate::Near {
+                        offset,
+                        above,
+                        below,
+                        shapes: &self.shapes,
+                    }),
                 );
-                after += section.pages.len();
-                if index == first
-                    && let Some(anchor) = section.flow.anchor_at(&section.by_source, near.offset)
-                {
-                    after -= section.anchor_pages[anchor];
-                }
+                below -= if section.fixed {
+                    // Shown as wide as the others in a column, else whole.
+                    let page = options.page;
+                    if options.continuous {
+                        let height = section.size.height * page.width / section.size.width;
+                        height * (1. - fraction_down(offset))
+                    } else {
+                        page.height
+                    }
+                } else if index == first {
+                    section.heights_from(offset).0
+                } else {
+                    (0..section.pages.len())
+                        .map(|p| section.size(p).height)
+                        .sum()
+                };
                 section
             })
             .collect();

@@ -2,6 +2,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+typedef struct FeuilletCancelToken FeuilletCancelToken;
 typedef struct FeuilletDocument FeuilletDocument;
 typedef struct FeuilletSnapshot FeuilletSnapshot;
 // Input is copied. Use each document serially. Release each returned handle once.
@@ -262,15 +263,17 @@ bool feuillet_layout(const FeuilletDocument *document, FeuilletLayout *layout);
 // release with feuillet_close, independent of the first, which stays valid and
 // unchanged. Its page count, page sizes, text and destinations are its own;
 // find your place in it with feuillet_resolve. Null if feuillet_layout is
-// false for the document. A null layout is the default layout.
+// false for the document. A null layout is the default layout. cancel may be
+// null; once it is cancelled the call soon returns null.
 FeuilletDocument *feuillet_relayout(const FeuilletDocument *document,
-    const FeuilletLayout *layout);
-// As feuillet_relayout, but only the sections from the one holding near, as
-// many as fill pages pages from there. The others have no pages, and there is
-// no table of contents. What it lays out is exactly as in the whole document,
-// fast enough to follow a changing text size.
+    const FeuilletLayout *layout, const FeuilletCancelToken *cancel);
+// As feuillet_relayout, but only the text around near: at least above points
+// of its section before it and below points from it on, into the next sections.
+// The rest has no pages, and there is no table of contents. What it lays out
+// is as in the whole document, fast enough to follow a changing text size.
 FeuilletDocument *feuillet_relayout_near(const FeuilletDocument *document,
-    const FeuilletLayout *layout, FeuilletLocation near, size_t pages);
+    const FeuilletLayout *layout, FeuilletLocation near, double above,
+    double below);
 // A FeuilletLocation is a position in the content that survives a new layout,
 // a restart and, for Markdown, an edit of the file. Store both numbers; they
 // are opaque.
@@ -329,10 +332,9 @@ FeuilletRenderer *feuillet_renderer(const FeuilletDocument *document);
 void feuillet_renderer_release(FeuilletRenderer *renderer);
 size_t feuillet_renderer_count(const FeuilletRenderer *renderer);
 FeuilletSize feuillet_renderer_page_size(const FeuilletRenderer *renderer, size_t page);
-// Cancellation token shared across threads to abort an in-flight render or
+// Cancellation token shared across threads to abort an in-flight render, layout or
 // text extraction. Safe to call feuillet_cancel from any thread. Keep token
 // alive until every call that was passed it has returned, then release once.
-typedef struct FeuilletCancelToken FeuilletCancelToken;
 FeuilletCancelToken *feuillet_cancel_token_new(void);
 void feuillet_cancel(const FeuilletCancelToken *token);
 void feuillet_cancel_token_release(FeuilletCancelToken *token);

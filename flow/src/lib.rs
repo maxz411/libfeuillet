@@ -17,6 +17,7 @@ mod source;
 pub mod tree;
 
 use std::sync::Arc;
+use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 
 use feuillet_page::peniko::FontData;
 use feuillet_page::{Format, LayoutOptions, OpenError, Source};
@@ -117,7 +118,6 @@ pub fn layout(
     options: &LayoutOptions,
     fonts: &[FontData],
 ) -> Result<Arc<dyn Source>, OpenError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
     static DOCUMENTS: AtomicU64 = AtomicU64::new(0);
     let fonts_setup = fonts::Fonts::new(&content.fonts(), fonts);
     let faceless = fonts_setup.faceless.clone();
@@ -127,7 +127,9 @@ pub fn layout(
         fonts,
         fonts_setup,
         DOCUMENTS.fetch_add(1, Ordering::Relaxed),
-    );
+        &AtomicBool::new(false),
+    )
+    .expect("nothing stops it");
     if faceless.load(Ordering::Relaxed) {
         return Err(OpenError::Unsupported(
             "no fonts to set the text in: pass fonts, or build with system-fonts".into(),
@@ -138,17 +140,21 @@ pub fn layout(
 
 /// Lays a document out; `document` names it for as long as the process
 /// runs, the same for its relayouts, so its decoded pictures can be found
-/// again by their path.
+/// again by their path. Gives up with `None` once `stop` is set.
 pub(crate) fn lay_out(
     content: Arc<dyn Content>,
     options: &LayoutOptions,
     fonts: &[FontData],
     fonts_setup: fonts::Fonts,
     document: u64,
-) -> Arc<dyn Source> {
+    stop: &AtomicBool,
+) -> Option<Arc<dyn Source>> {
     let options = options.normalized();
     let count = content.section_count().max(1);
     let lay_out = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>), index: usize| {
+        if stop.load(Ordering::Relaxed) {
+            return source::SectionPages::empty();
+        }
         let section = if index < content.section_count() {
             content.section(index)
         } else {
@@ -162,6 +168,8 @@ pub(crate) fn lay_out(
             &mut state.1,
             index,
             document,
+            stop,
+            None,
         )
     };
     let new_state = || (fonts_setup.clone(), parley::LayoutContext::new());
@@ -178,13 +186,16 @@ pub(crate) fn lay_out(
         let mut state = new_state();
         (0..count).map(|index| lay_out(&mut state, index)).collect()
     };
-    Arc::new(source::FlowSource::new(
+    if stop.load(Ordering::Relaxed) {
+        return None;
+    }
+    Some(Arc::new(source::FlowSource::new(
         content.clone(),
         options,
         fonts.to_vec(),
         sections,
         document,
-    ))
+    )))
 }
 
 /// How many top-level nodes a section's stretches hold, about.
@@ -219,8 +230,14 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
     } else {
         use rayon::prelude::*;
         let fonts = cx.fonts.clone();
-        let (scale, max_height, canvas, document, content) =
-            (cx.scale, cx.max_height, cx.canvas, cx.document, cx.content);
+        let (scale, max_height, canvas, document, content, stop) = (
+            cx.scale,
+            cx.max_height,
+            cx.canvas,
+            cx.document,
+            cx.content,
+            cx.stop,
+        );
         let chunk = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>),
                      range: std::ops::Range<usize>| {
             let mut cx = layout::Context {
@@ -233,6 +250,8 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
                 glyphs: Default::default(),
                 canvas,
                 document,
+                stop,
+                shapes: None,
             };
             layout::Builder::chunk(&mut cx, &nodes[range], spine)
         };
@@ -253,6 +272,47 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
     flow
 }
 
+/// Which part of a section to lay out.
+#[derive(Clone, Copy)]
+pub(crate) struct Near<'a> {
+    /// A place in its source.
+    pub offset: u32,
+    /// How much of the column before and after the place.
+    pub above: f64,
+    pub below: f64,
+    pub shapes: &'a layout::Shapes,
+}
+
+/// Lays out the blocks near a place in a section, each as in the whole of it,
+/// and tells whether it left out any after them. `whole` leaves out none
+/// before them.
+fn lay_out_near(
+    cx: &mut layout::Context,
+    spine: &layout::Spine,
+    near: Near,
+    whole: bool,
+) -> (flow::Flow, bool) {
+    // How much source fills the space above can only be guessed.
+    let mut reach = if whole { u32::MAX } else { 2_000 };
+    loop {
+        let from = near.offset.saturating_sub(reach);
+        let window = layout::Window::new(from, near.offset, near.below);
+        let (chunk, window) = layout::Builder::stretch(cx, spine.nodes, spine, Some(window));
+        let (y, cut) = window.map_or((None, false), |window| (window.y, window.cut));
+        if from == 0 || y.is_some_and(|y| chunk.reaches(y, near.above)) {
+            return (layout::join(vec![chunk], spine), cut);
+        }
+        // Notes and captions can be shown out of the source's order: without
+        // the place, it is in what was left out before.
+        reach = if y.is_some() {
+            reach.saturating_mul(4)
+        } else {
+            u32::MAX
+        };
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_section(
     content: &Arc<dyn Content>,
     section: Arc<Section>,
@@ -261,6 +321,8 @@ pub(crate) fn lay_out_section(
     layout_context: &mut parley::LayoutContext<u32>,
     index: usize,
     document: u64,
+    stop: &AtomicBool,
+    near: Option<Near>,
 ) -> source::SectionPages {
     use feuillet_page::kurbo::{Point, Size};
     let fixed = section
@@ -293,13 +355,30 @@ pub(crate) fn lay_out_section(
         glyphs: Default::default(),
         canvas: 0,
         document,
+        stop,
+        shapes: near.map(|near| near.shapes),
     };
     let background = layout::canvas(&section.nodes).map(|(element, background)| {
         cx.canvas = std::ptr::from_ref(element) as usize;
         background
     });
     let spine = layout::Spine::find(&cx, &section.nodes, origin.x, width);
-    let mut flow = lay_out_chunks(&mut cx, &spine);
+    // Where a page ends depends on a few lines after it.
+    let spare = options.page.height / 4.;
+    let (mut flow, cut) = match near {
+        Some(near) if fixed.is_none() => {
+            let below = near.below + spare;
+            // Pages are cut from the section's start, or from a place that
+            // starts one.
+            let place = feuillet_page::Location {
+                section: index as u32,
+                offset: near.offset,
+            };
+            let whole = !options.continuous && options.start != Some(place);
+            lay_out_near(&mut cx, &spine, Near { below, ..near }, whole)
+        }
+        _ => (lay_out_chunks(&mut cx, &spine), false),
+    };
     if let Some(start) = options.start
         && start.section as usize == index
         && !options.continuous
@@ -326,6 +405,26 @@ pub(crate) fn lay_out_section(
         continuous,
         bottom,
     );
+    // Margins that pages leave out where they end can use up the space below.
+    if let Some(near) = near
+        && cut
+        && !continuous
+        && pages.heights_from(near.offset).1 < near.below
+    {
+        let below = near.below * 2. + spare;
+        let near = Some(Near { below, ..near });
+        return lay_out_section(
+            content,
+            section,
+            options,
+            fonts,
+            layout_context,
+            index,
+            document,
+            stop,
+            near,
+        );
+    }
     pages.background = background.map(layout::color);
     pages
 }

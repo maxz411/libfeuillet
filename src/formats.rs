@@ -4,6 +4,7 @@
 //! format.
 
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 use feuillet_page::peniko::FontData;
 use feuillet_page::{
@@ -155,10 +156,15 @@ impl Document {
     /// parsed. `None` exactly when [`Document::layout`] is. The new document
     /// is independent of this one, which stays as it is.
     pub fn relaid(&self, options: &LayoutOptions) -> Option<Self> {
+        self.relaid_unless(options, &AtomicBool::new(false))
+    }
+
+    /// As [`Document::relaid`], but gives up with `None` once `stop` is set.
+    pub(crate) fn relaid_unless(&self, options: &LayoutOptions, stop: &AtomicBool) -> Option<Self> {
         let Content::Laid(laid) = &self.content else {
             return None;
         };
-        let source = laid.source.relaid(&options.normalized())?;
+        let source = laid.source.relaid_unless(&options.normalized(), stop)?;
         Some(Self::from_laid(Laid::new(
             source,
             laid.bytes.clone(),
@@ -166,21 +172,23 @@ impl Document {
         )))
     }
 
-    /// As [`Document::relaid`], but only the sections from the one holding
-    /// `near`, as many as fill `pages` pages from there, without a table of
-    /// contents: fast enough to follow a changing text size.
+    /// As [`Document::relaid`], but only the text around `near`: at least
+    /// `above` points of its section before it and `below` points from it on,
+    /// into the next sections. The rest has no pages, and there is no table
+    /// of contents. Fast enough to follow a changing text size.
     pub fn relaid_near(
         &self,
         options: &LayoutOptions,
         near: Location,
-        pages: usize,
+        above: f64,
+        below: f64,
     ) -> Option<Self> {
         let Content::Laid(laid) = &self.content else {
             return None;
         };
         let source = laid
             .source
-            .relaid_near(&options.normalized(), near, pages)?;
+            .relaid_near(&options.normalized(), near, above, below)?;
         Some(Self::from_laid(Laid::new(
             source,
             laid.bytes.clone(),

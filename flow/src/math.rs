@@ -354,8 +354,8 @@ fn fallback(cx: &mut Context, c: char) -> Option<Found> {
     };
     let mut paragraph = Paragraph::new(Arc::new(style), f64::MAX, None);
     paragraph.push_text(c.encode_utf8(&mut [0; 4]), 0..0, 0);
-    let layout = paragraph.build(cx)?;
-    let line = layout.lines().next()?;
+    let shaped = paragraph.build(cx)?;
+    let line = shaped.layout.lines().next()?;
     line.items().find_map(|item| match item {
         PositionedLayoutItem::GlyphRun(run) => {
             let glyph = run.glyphs().next()?;
