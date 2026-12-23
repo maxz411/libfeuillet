@@ -1949,6 +1949,7 @@ impl Paragraph {
 
     /// The line's words and where they start in the source. A word ends at
     /// white space, an inline box, or a dash, after which a line can break.
+    /// Scripts without spaces have a part for each character.
     fn words(
         &self,
         line: &parley::Line<'_, u32>,
@@ -1970,7 +1971,10 @@ impl Paragraph {
                     continue;
                 }
                 let joins = |byte: usize| {
-                    !self.text[..byte].ends_with(['-', '\u{2010}', '\u{2013}', '\u{2014}'])
+                    let (before, after) = self.text.split_at(byte);
+                    !before.ends_with(['-', '\u{2010}', '\u{2013}', '\u{2014}'])
+                        && !before.ends_with(unspaced)
+                        && !after.starts_with(unspaced)
                 };
                 match words.last_mut() {
                     Some(word) if word.1 == range.start && joins(range.start) => {
@@ -2535,6 +2539,15 @@ fn gather_inline<'a>(
         }
         Node::Element(element) => blocks.push(element),
     }
+}
+
+/// Whether a character is of a script that breaks lines without spaces:
+/// Chinese, Japanese, Thai, Lao, Burmese and Khmer.
+fn unspaced(c: char) -> bool {
+    matches!(c,
+        '\u{E00}'..='\u{EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}'
+        | '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
 }
 
 /// Widens a line's parts to take in all of a background or an underline
