@@ -115,15 +115,15 @@ impl SectionPages {
     /// The height of the pages from a place in the source on, but for what
     /// its own page has before it.
     fn height_from(&self, offset: u32) -> f64 {
-        let (page, y) = match self.flow.anchor_at(&self.by_source, offset) {
-            Some(anchor) => (self.anchor_pages[anchor], self.flow.anchors[anchor].y),
-            None => (0, f64::NEG_INFINITY),
+        let (page, above) = match self.flow.anchor_at(&self.by_source, offset) {
+            Some(anchor) if !self.pages.is_empty() => {
+                let page = self.anchor_pages[anchor];
+                (page, self.point(page, 0., self.flow.anchors[anchor].y).y)
+            }
+            _ => (0, 0.),
         };
         let height: f64 = (page..self.pages.len()).map(|p| self.size(p).height).sum();
-        match self.pages.get(page) {
-            Some(range) => height - (y - range.start).max(0.),
-            None => height,
-        }
+        height - above
     }
 
     /// The height of the pages from a place in the source on that more of the
@@ -749,7 +749,13 @@ impl Source for FlowSource {
                         shapes: &self.shapes,
                     }),
                 );
-                below -= section.height_from(offset);
+                below -= if index == first {
+                    section.height_from(offset)
+                } else {
+                    (0..section.pages.len())
+                        .map(|p| section.size(p).height)
+                        .sum()
+                };
                 section
             })
             .collect();

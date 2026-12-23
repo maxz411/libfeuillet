@@ -325,9 +325,11 @@ impl Window {
 }
 
 /// Whether nodes are in the order of the source, which a Markdown document's
-/// footnotes aren't.
+/// footnotes aren't. A table follows its own caption, which is no matter.
 pub(crate) fn in_order(nodes: &[Node]) -> bool {
-    nodes.iter().filter_map(starts).is_sorted()
+    let table = |node: &Node| matches!(node, Node::Element(e) if matches!(e.display, Display::Table { .. }));
+    let nodes = nodes.iter().filter(|node| !table(node));
+    nodes.filter_map(starts).is_sorted()
 }
 
 /// Where a node starts in the source, if it says.

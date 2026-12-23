@@ -1244,3 +1244,45 @@ fn laying_out_near_a_place_fills_its_pages_whatever_comes_after() {
         same_parts(&*whole, &*near, place, 0..2);
     }
 }
+
+#[test]
+fn laying_out_near_a_place_goes_as_far_as_asked() {
+    let section = |count: usize| -> Vec<_> {
+        (0..count)
+            .map(|i| paragraph(&words(40, i), 1 + i as u32 * 1000))
+            .collect()
+    };
+    let source = lay_out(book(vec![section(40), section(1), section(1)]), &options());
+    // Without a page to start at the place, it is on the page it always is.
+    let place = Location {
+        section: 0,
+        offset: 30_001,
+    };
+    let options = LayoutOptions {
+        font_size: 11.,
+        ..options()
+    };
+    let whole = source.relaid(&options).unwrap();
+    let near = source.relaid_near(&options, place, 0., 10.).unwrap();
+    let points = [&whole, &near].map(|source| source.resolve(place).point.unwrap());
+    assert!((points[0] - points[1]).hypot() < 1e-3, "{points:?}");
+    // A column reaches into the next sections, past their margins.
+    let options = LayoutOptions {
+        continuous: true,
+        ..options
+    };
+    let place = Location {
+        section: 1,
+        offset: 1,
+    };
+    for below in 1..200 {
+        let below = f64::from(below);
+        let near = source.relaid_near(&options, place, 0., below).unwrap();
+        let at = near.resolve(place);
+        let height: f64 = (at.page..near.page_count())
+            .map(|page| near.page_size(page).height)
+            .sum();
+        let ends = near.page_count() - at.page > 1;
+        assert!(ends || height - at.point.unwrap().y >= below, "{below}");
+    }
+}

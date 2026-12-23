@@ -951,3 +951,40 @@ fn a_continuous_layouts_pieces_stack_into_the_column() {
         }
     }
 }
+
+/// Notes appear in the order they are first referred to, wherever the file
+/// defines them.
+#[cfg(feature = "markdown")]
+#[test]
+fn a_markdown_note_is_found_near_itself() {
+    use feuillet::OpenOptions;
+    let tuffy: &[u8] = include_bytes!("../flow/tests/fonts/Tuffy.ttf");
+    let fonts = [FontData::new(Blob::new(Arc::new(tuffy.to_vec())), 0)];
+    let body = "Words to fill the page with. ".repeat(20);
+    let text = format!(
+        "One[^late] and two[^early].\n\n[^early]: Early note.\n\n{}[^late]: Late note.\n",
+        format!("{body}\n\n").repeat(30)
+    );
+    let near = text.find("Early note").unwrap() as u32;
+    let near = Location {
+        section: 0,
+        offset: near,
+    };
+    let options = OpenOptions {
+        format: Some(Format::Markdown),
+        fonts: &fonts,
+        ..Default::default()
+    };
+    let whole = Document::open(text.into_bytes(), &options).unwrap();
+    let layout = LayoutOptions {
+        continuous: true,
+        ..whole.layout().unwrap()
+    };
+    let found = |document: Document| {
+        let at = document.resolve(near);
+        let layer = document.text_layer(at.page);
+        format!("{layer:?}").contains("Early note")
+    };
+    assert!(found(whole.relaid(&layout).unwrap()));
+    assert!(found(whole.relaid_near(&layout, near, 0., 10.).unwrap()));
+}

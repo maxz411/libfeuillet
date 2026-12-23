@@ -284,13 +284,19 @@ pub(crate) struct Near<'a> {
 }
 
 /// Lays out the blocks near a place in a section, each as in the whole of it,
-/// and tells whether it left out any after them.
-fn lay_out_near(cx: &mut layout::Context, spine: &layout::Spine, near: Near) -> (flow::Flow, bool) {
+/// and tells whether it left out any after them. `whole` leaves out none
+/// before them.
+fn lay_out_near(
+    cx: &mut layout::Context,
+    spine: &layout::Spine,
+    near: Near,
+    whole: bool,
+) -> (flow::Flow, bool) {
     if !layout::in_order(spine.nodes) {
         return (lay_out_chunks(cx, spine), false);
     }
     // How much source fills the space above can only be guessed.
-    let mut reach = 2_000;
+    let mut reach = if whole { u32::MAX } else { 2_000 };
     loop {
         let from = near.offset.saturating_sub(reach);
         let window = layout::Window::new(from, near.offset, near.below);
@@ -359,7 +365,14 @@ pub(crate) fn lay_out_section(
     let (mut flow, cut) = match near {
         Some(near) if fixed.is_none() => {
             let below = near.below + spare;
-            lay_out_near(&mut cx, &spine, Near { below, ..near })
+            // Pages are cut from the section's start, or from a place that
+            // starts one.
+            let place = feuillet_page::Location {
+                section: index as u32,
+                offset: near.offset,
+            };
+            let whole = !options.continuous && options.start != Some(place);
+            lay_out_near(&mut cx, &spine, Near { below, ..near }, whole)
         }
         _ => (lay_out_chunks(&mut cx, &spine), false),
     };
