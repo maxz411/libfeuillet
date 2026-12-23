@@ -324,14 +324,6 @@ impl Window {
     }
 }
 
-/// Whether nodes are in the order of the source, which a Markdown document's
-/// footnotes aren't. A table follows its own caption, which is no matter.
-pub(crate) fn in_order(nodes: &[Node]) -> bool {
-    let table = |node: &Node| matches!(node, Node::Element(e) if matches!(e.display, Display::Table { .. }));
-    let nodes = nodes.iter().filter(|node| !table(node));
-    nodes.filter_map(starts).is_sorted()
-}
-
 /// Where a node starts in the source, if it says.
 fn starts(node: &Node) -> Option<u32> {
     match node {
@@ -575,7 +567,9 @@ impl Builder {
             window.looked = self.flow.anchors.len();
             window.y = anchors
                 .iter()
-                .find(|anchor| anchor.end > window.near)
+                .find(|anchor| {
+                    window.near == 0 || anchor.start <= window.near && window.near < anchor.end
+                })
                 .map(|anchor| anchor.y);
         }
         window.y.is_some_and(|y| self.y > y + window.below)
@@ -918,6 +912,9 @@ impl Builder {
         let mut max = vec![0f64; grid.columns];
         let mut measured = Vec::with_capacity(grid.cells.len());
         for cell in &grid.cells {
+            if cx.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let insets = cell_insets(cx, cell, edges.as_ref(), space);
             let (mut low, mut high) = intrinsic_cell(cx, cell.element, space);
             if let Length::Px(_) | Length::Percent(_) = cell.element.style.width {
@@ -999,6 +996,9 @@ impl Builder {
         let mut laid = Vec::with_capacity(grid.cells.len());
         let mut heights = vec![0f64; grid.rows.len()];
         for cell in &grid.cells {
+            if cx.stop.load(Ordering::Relaxed) {
+                return;
+            }
             let insets = cell_insets(cx, cell, edges.as_ref(), space);
             let width = column_x[cell.column + cell.columns] - column_x[cell.column];
             let content_width = (width - insets[1] - insets[3]).max(1.);

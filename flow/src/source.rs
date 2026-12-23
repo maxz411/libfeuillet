@@ -113,8 +113,9 @@ impl SectionPages {
     }
 
     /// The height of the pages from a place in the source on, but for what
-    /// its own page has before it.
-    fn height_from(&self, offset: u32) -> f64 {
+    /// its own page has before it, and the same without the last page, which
+    /// more of the section could change.
+    pub fn heights_from(&self, offset: u32) -> (f64, f64) {
         let (page, above) = match self.flow.anchor_at(&self.by_source, offset) {
             Some(anchor) if !self.pages.is_empty() => {
                 let page = self.anchor_pages[anchor];
@@ -122,17 +123,9 @@ impl SectionPages {
             }
             _ => (0, 0.),
         };
-        let height: f64 = (page..self.pages.len()).map(|p| self.size(p).height).sum();
-        height - above
-    }
-
-    /// The height of the pages from a place in the source on that more of the
-    /// section after them wouldn't change: all but the last.
-    pub fn whole_from(&self, offset: u32) -> f64 {
-        let last = self.pages.len().saturating_sub(1);
-        let page = self.flow.anchor_at(&self.by_source, offset);
-        let page = page.map_or(0, |anchor| self.anchor_pages[anchor]);
-        self.size.height * last.saturating_sub(page) as f64
+        let heights = (page..self.pages.len()).map(|p| self.size(p).height);
+        let (height, last) = heights.fold((0., 0.), |(sum, _), height| (sum + height, height));
+        (height - above, height - last - above)
     }
 
     /// How far down a page the column's share of it starts.
@@ -703,6 +696,7 @@ impl Source for FlowSource {
         above: f64,
         below: f64,
     ) -> Option<Arc<dyn Source>> {
+        let options = &options.normalized();
         let first = near.section as usize;
         if !self.reflows || first >= self.sections.len() {
             return None;
@@ -750,7 +744,7 @@ impl Source for FlowSource {
                     }),
                 );
                 below -= if index == first {
-                    section.height_from(offset)
+                    section.heights_from(offset).0
                 } else {
                     (0..section.pages.len())
                         .map(|p| section.size(p).height)

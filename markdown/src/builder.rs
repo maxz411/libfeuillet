@@ -962,13 +962,10 @@ impl<'a> Builder<'a> {
         if items.is_empty() {
             return;
         }
-        // The earliest, so the list shows as out of the source's order when
-        // any note in it is.
-        let first = items.iter().filter_map(|item| match item {
-            Node::Element(element) => Some(element.source.max(1)),
-            _ => None,
-        });
-        let first = first.min().unwrap_or(0);
+        let first = match &items[0] {
+            Node::Element(element) => element.source,
+            _ => 0,
+        };
         let footnotes = self.sheet.footnotes(&self.stack[0].style.clone());
         let list = self.sheet.list(&footnotes, true);
         let list = Node::Element(Element {

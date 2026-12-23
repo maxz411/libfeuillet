@@ -1266,6 +1266,20 @@ fn laying_out_near_a_place_goes_as_far_as_asked() {
     let near = source.relaid_near(&options, place, 0., 10.).unwrap();
     let points = [&whole, &near].map(|source| source.resolve(place).point.unwrap());
     assert!((points[0] - points[1]).hypot() < 1e-3, "{points:?}");
+    // Whole pages, as far as asked, though a margin is left out between two.
+    let mut nodes = section(40);
+    let page = whole.resolve(place).page;
+    let next = whole.locate(page + 1, 0.).offset as usize / 1000;
+    let mut style = Style::default();
+    style.margin[0] = Length::Px(options.page.height as f32 * 3.);
+    let Node::Element(element) = &mut nodes[next] else {
+        unreachable!()
+    };
+    element.style = Arc::new(style);
+    let spaced = lay_out(book(vec![nodes]), &options);
+    let below = 2. * options.page.height - points[0].y;
+    let near = spaced.relaid_near(&options, place, 0., below).unwrap();
+    same_parts(&*spaced, &*near, place, 0..2);
     // A column reaches into the next sections, past their margins.
     let options = LayoutOptions {
         continuous: true,

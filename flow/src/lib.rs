@@ -292,9 +292,6 @@ fn lay_out_near(
     near: Near,
     whole: bool,
 ) -> (flow::Flow, bool) {
-    if !layout::in_order(spine.nodes) {
-        return (lay_out_chunks(cx, spine), false);
-    }
     // How much source fills the space above can only be guessed.
     let mut reach = if whole { u32::MAX } else { 2_000 };
     loop {
@@ -302,10 +299,16 @@ fn lay_out_near(
         let window = layout::Window::new(from, near.offset, near.below);
         let (chunk, window) = layout::Builder::stretch(cx, spine.nodes, spine, Some(window));
         let (y, cut) = window.map_or((None, false), |window| (window.y, window.cut));
-        if from == 0 || chunk.reaches(y.unwrap_or(f64::INFINITY), near.above) {
+        if from == 0 || y.is_some_and(|y| chunk.reaches(y, near.above)) {
             return (layout::join(vec![chunk], spine), cut);
         }
-        reach = reach.saturating_mul(4);
+        // Notes and captions can be shown out of the source's order: without
+        // the place, it is in what was left out before.
+        reach = if y.is_some() {
+            reach.saturating_mul(4)
+        } else {
+            u32::MAX
+        };
     }
 }
 
@@ -406,7 +409,7 @@ pub(crate) fn lay_out_section(
     if let Some(near) = near
         && cut
         && !continuous
-        && pages.whole_from(near.offset) < near.below
+        && pages.heights_from(near.offset).1 < near.below
     {
         let below = near.below * 2. + spare;
         let near = Some(Near { below, ..near });
