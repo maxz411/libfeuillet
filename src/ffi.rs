@@ -919,11 +919,16 @@ extern "C" fn feuillet_layout(doc: Option<&Document>, layout: Option<&mut Feuill
 extern "C" fn feuillet_relayout(
     doc: Option<&Document>,
     layout: Option<&FeuilletLayout>,
+    cancel: Option<&CancelToken>,
 ) -> *mut Document {
     catch_unwind(AssertUnwindSafe(|| {
-        doc?.relaid(&FeuilletLayout::options(layout))
-            .map(Box::new)
-            .map(Box::into_raw)
+        let never = CancelToken::new();
+        doc?.relaid_unless(
+            &FeuilletLayout::options(layout),
+            &cancel.unwrap_or(&never).0,
+        )
+        .map(Box::new)
+        .map(Box::into_raw)
     }))
     .ok()
     .flatten()
@@ -935,10 +940,11 @@ extern "C" fn feuillet_relayout_near(
     doc: Option<&Document>,
     layout: Option<&FeuilletLayout>,
     near: FeuilletLocation,
-    pages: usize,
+    above: f64,
+    below: f64,
 ) -> *mut Document {
     catch_unwind(AssertUnwindSafe(|| {
-        doc?.relaid_near(&FeuilletLayout::options(layout), near.into(), pages)
+        doc?.relaid_near(&FeuilletLayout::options(layout), near.into(), above, below)
             .map(Box::new)
             .map(Box::into_raw)
     }))

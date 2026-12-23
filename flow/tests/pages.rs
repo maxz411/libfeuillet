@@ -5,8 +5,9 @@ mod common;
 use std::sync::Arc;
 
 use common::*;
-use feuillet_flow::tree::{Break, Display, Length, Marker, Style, Target, WhiteSpace};
-use feuillet_page::{Action, Location, Op};
+use feuillet_flow::tree::{Break, Display, Length, Marker, Node, Style, Target, WhiteSpace};
+use feuillet_page::kurbo::Vec2;
+use feuillet_page::{Action, LayoutOptions, Location, Op, Source};
 
 #[test]
 fn a_paragraph_wraps_inside_the_margins() {
@@ -1065,6 +1066,110 @@ fn a_continuous_layout_cuts_each_section_into_pieces_that_tile_it() {
     }
 }
 
+/// Whether pages counted from a place's own show the same in two layouts.
+fn same_parts(
+    whole: &dyn Source,
+    near: &dyn Source,
+    place: Location,
+    pages: std::ops::Range<usize>,
+) {
+    let (there, here) = (whole.resolve(place), near.resolve(place));
+    for page in pages {
+        let (a, b) = (whole.parts(there.page + page), near.parts(here.page + page));
+        assert!(a.len() > 5 && a.len() == b.len(), "{} {}", a.len(), b.len());
+        for (a, b) in a.iter().zip(&b) {
+            assert_eq!(a.key, b.key);
+            let off = (a.bounds.origin() - b.bounds.origin()).hypot()
+                + (a.bounds.size() - b.bounds.size()).to_vec2().hypot();
+            assert!(off < 1e-3, "{a:?} {b:?}");
+        }
+    }
+}
+
+/// Zooming lays the text out near one place at size after size.
+#[test]
+fn laying_out_near_a_place_at_many_sizes_matches_the_whole() {
+    let item = |i: usize, at: u32| {
+        let mut item = block(vec![
+            paragraph(&words(12, i), at),
+            paragraph(&words(30, i + 1), at + 500),
+        ]);
+        if let Node::Element(element) = &mut item {
+            element.display = Display::ListItem(Marker::Text(format!("{i}. ").into()));
+            element.source = at;
+        }
+        item
+    };
+    let list = |at: u32| -> Node {
+        let mut list = block((0..20).map(|i| item(i, at + i as u32 * 1000)).collect());
+        if let Node::Element(element) = &mut list {
+            element.source = at;
+        }
+        list
+    };
+    let nodes = (0..5)
+        .flat_map(|i| {
+            [
+                paragraph(&words(200, i), i as u32 * 30_000),
+                list(i as u32 * 30_000 + 5_000),
+            ]
+        })
+        .collect();
+    let source = lay_out(book(vec![nodes]), &options());
+    for offset in [0, 36_500, 60_300, 98_000] {
+        let place = Location { section: 0, offset };
+        for font_size in [9., 12.5, 16., 11.] {
+            for continuous in [false, true] {
+                let options = LayoutOptions {
+                    font_size,
+                    continuous,
+                    start: (!continuous).then_some(place),
+                    ..options()
+                };
+                let whole = source.relaid(&options).unwrap();
+                let height = options.page.height;
+                let near = source
+                    .relaid_near(&options, place, 100., 2. * height)
+                    .unwrap();
+                if !continuous {
+                    same_parts(&*whole, &*near, place, 0..2);
+                    continue;
+                }
+                // The pieces differ, but not where words are from the place. A
+                // line across two pieces is on both.
+                let column = |source: &dyn Source| -> std::collections::HashMap<_, _> {
+                    let mut y = 0.;
+                    let mut words = std::collections::HashMap::new();
+                    for page in 0..source.page_count() {
+                        for part in source.parts(page) {
+                            words.insert(part.key, part.bounds + Vec2::new(0., y));
+                        }
+                        y += source.page_size(page).height;
+                    }
+                    let at = source.resolve(place);
+                    let above: f64 = (0..at.page).map(|page| source.page_size(page).height).sum();
+                    let origin = above + at.point.unwrap().y;
+                    words.retain(|_, rect| {
+                        *rect = *rect - Vec2::new(0., origin);
+                        rect.y0 > if offset == 0 { -1. } else { -99. } && rect.y1 < 2. * height - 1.
+                    });
+                    words
+                };
+                let (a, b) = (column(&*whole), column(&*near));
+                assert!(
+                    a.len() > 50 && a.len() == b.len(),
+                    "{} {}",
+                    a.len(),
+                    b.len()
+                );
+                for (key, a) in &a {
+                    assert!((a.origin() - b[key].origin()).hypot() < 1e-3);
+                }
+            }
+        }
+    }
+}
+
 #[test]
 fn a_page_starts_where_asked_and_laying_out_near_it_matches() {
     let section = |at: u32| -> Vec<_> {
@@ -1085,16 +1190,13 @@ fn a_page_starts_where_asked_and_laying_out_near_it_matches() {
         ..options()
     };
     let whole = source.relaid(&options).unwrap();
-    let near = source.relaid_near(&options, start, 2).unwrap();
+    let near = source
+        .relaid_near(&options, start, 0., 2. * options.page.height)
+        .unwrap();
     let (there, here) = (whole.resolve(start), near.resolve(start));
     assert!(there.point.unwrap().y < 21., "{there:?}");
-    assert_eq!(there.point, here.point);
-    assert!(near.page_count() < whole.page_count());
-    for next in 0..2 {
-        let parts = whole.parts(there.page + next);
-        assert!(parts.len() > 50);
-        assert_eq!(parts, near.parts(here.page + next));
-    }
+    same_parts(&*whole, &*near, start, 0..2);
+    assert!(near.page_count() < 5 && whole.page_count() > 9);
     // A word keeps its key in another layout.
     let keys: Vec<_> = (0..source.page_count())
         .flat_map(|page| source.parts(page))

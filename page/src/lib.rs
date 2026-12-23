@@ -25,6 +25,7 @@
 
 use std::ops::Range;
 use std::sync::Arc;
+use std::sync::atomic::AtomicBool;
 
 pub use peniko;
 pub use peniko::kurbo;
@@ -155,19 +156,30 @@ pub trait Source: Send + Sync {
     /// parsed with this one. `None` exactly when [`Source::layout`] is.
     /// Locations from one resolve in the other; page indices, destinations
     /// and text offsets don't carry over.
-    fn relaid(&self, _options: &LayoutOptions) -> Option<Arc<dyn Source>> {
+    fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
+        self.relaid_unless(options, &AtomicBool::new(false))
+    }
+
+    /// As [`Source::relaid`], but gives up with `None` once `stop` is set.
+    fn relaid_unless(
+        &self,
+        _options: &LayoutOptions,
+        _stop: &AtomicBool,
+    ) -> Option<Arc<dyn Source>> {
         None
     }
 
-    /// As [`Source::relaid`], but only the sections from the one holding
-    /// `near`, as many as fill `pages` pages from there. The others have no
-    /// pages, and there is no table of contents. Fast enough to follow a
-    /// changing text size, and laid out exactly as in the whole document.
+    /// As [`Source::relaid`], but only the text around `near`: at least
+    /// `above` points of its section before it and `below` points from it on,
+    /// into the next sections. The rest has no pages, and there is no table
+    /// of contents. Fast enough to follow a changing text size, and laid out
+    /// as in the whole document.
     fn relaid_near(
         &self,
         options: &LayoutOptions,
         _near: Location,
-        _pages: usize,
+        _above: f64,
+        _below: f64,
     ) -> Option<Arc<dyn Source>> {
         self.relaid(options)
     }

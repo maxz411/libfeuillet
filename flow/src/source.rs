@@ -1,6 +1,7 @@
 //! A laid-out document as a [`Source`].
 
 use std::collections::HashMap;
+use std::sync::atomic::{AtomicBool, Ordering};
 use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, Point, Rect, Size, Vec2};
@@ -12,6 +13,7 @@ use feuillet_page::{
 
 use crate::flow::{Decoration, Flow, PageRange, translate};
 use crate::fonts::Fonts;
+use crate::layout::Shapes;
 use crate::tree::{Section, Target};
 use crate::{Content, Heading};
 
@@ -104,10 +106,24 @@ impl SectionPages {
     }
 
     /// A section left out of the layout, which has no pages.
-    fn empty() -> Self {
+    pub fn empty() -> Self {
         let flow = Flow::default();
         let pages = flow.paginate(0.);
         Self::new(flow, pages, Size::ZERO, Point::ZERO, false, false, 0.)
+    }
+
+    /// The height of the pages from a place in the source on, but for what
+    /// its own page has before it.
+    fn height_from(&self, offset: u32) -> f64 {
+        let (page, y) = match self.flow.anchor_at(&self.by_source, offset) {
+            Some(anchor) => (self.anchor_pages[anchor], self.flow.anchors[anchor].y),
+            None => (0, f64::NEG_INFINITY),
+        };
+        let height: f64 = (page..self.pages.len()).map(|p| self.size(p).height).sum();
+        match self.pages.get(page) {
+            Some(range) => height - (y - range.start).max(0.),
+            None => height,
+        }
     }
 
     /// How far down a page the column's share of it starts.
@@ -182,6 +198,7 @@ pub(crate) struct FlowSource {
     pub outline: Vec<OutlineEntry>,
     pub reflows: bool,
     near: Mutex<Near>,
+    shapes: Shapes,
 }
 
 /// What laying out near a place reads again each time.
@@ -265,6 +282,7 @@ impl FlowSource {
             outline: Vec::new(),
             reflows,
             near: Mutex::default(),
+            shapes: Shapes::default(),
         }
     }
 
@@ -651,26 +669,29 @@ impl Source for FlowSource {
         self.reflows.then_some(self.options)
     }
 
-    fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
-        self.reflows.then(|| {
+    fn relaid_unless(&self, options: &LayoutOptions, stop: &AtomicBool) -> Option<Arc<dyn Source>> {
+        let source = self.reflows.then(|| {
             crate::lay_out(
                 self.content.clone(),
                 options,
                 &self.host_fonts,
                 crate::fonts::Fonts::new(&self.content.fonts(), &self.host_fonts),
                 self.document,
+                stop,
             )
-        })
+        });
+        source.filter(|_| !stop.load(Ordering::Relaxed))
     }
 
     fn relaid_near(
         &self,
         options: &LayoutOptions,
         near: Location,
-        pages: usize,
+        above: f64,
+        below: f64,
     ) -> Option<Arc<dyn Source>> {
         let first = near.section as usize;
-        if !self.reflows || pages == 0 || first >= self.sections.len() {
+        if !self.reflows || first >= self.sections.len() {
             return None;
         }
         let fonts = {
@@ -683,13 +704,24 @@ impl Source for FlowSource {
             content: &*self.content,
             near: &self.near,
         };
+        self.shapes.turn();
         let mut state = (fonts, parley::LayoutContext::new());
-        let mut after = 0;
+        // Where a page ends depends on a few lines after it.
+        let spare = options.page.height / 4.;
+        // The first section laid out has at least a line before the place,
+        // where a page may have to end.
+        let above = above.max(0.) + 1.;
+        let mut below = below.max(0.);
         let sections: Vec<_> = (0..self.sections.len())
             .map(|index| {
-                if index < first || after >= pages {
+                if index < first || below <= 0. && index > first {
                     return SectionPages::empty();
                 }
+                let (offset, above) = if index == first {
+                    (near.offset, above)
+                } else {
+                    (0, 0.)
+                };
                 let section = crate::lay_out_section(
                     &self.content,
                     parsed.section(index),
@@ -698,13 +730,14 @@ impl Source for FlowSource {
                     &mut state.1,
                     index,
                     self.document,
+                    Some(crate::Near {
+                        offset,
+                        above,
+                        below: below + spare,
+                        shapes: &self.shapes,
+                    }),
                 );
-                after += section.pages.len();
-                if index == first
-                    && let Some(anchor) = section.flow.anchor_at(&section.by_source, near.offset)
-                {
-                    after -= section.anchor_pages[anchor];
-                }
+                below -= section.height_from(offset);
                 section
             })
             .collect();

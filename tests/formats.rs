@@ -1,5 +1,6 @@
 //! Documents from a `Source` other than a PDF, drawn, read and navigated like
 //! a PDF, and a PDF's own links and outline.
+use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, Mutex};
 
 use feuillet::kurbo::{Affine, BezPath, Cap, Point, Rect, Size, Stroke, Vec2};
@@ -277,7 +278,7 @@ impl Source for Pages {
     fn layout(&self) -> Option<LayoutOptions> {
         Some(self.options.normalized())
     }
-    fn relaid(&self, options: &LayoutOptions) -> Option<Arc<dyn Source>> {
+    fn relaid_unless(&self, options: &LayoutOptions, _: &AtomicBool) -> Option<Arc<dyn Source>> {
         Some(Arc::new(Pages {
             font: self.font.clone(),
             picture: self.picture.clone(),

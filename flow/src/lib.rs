@@ -117,7 +117,7 @@ pub fn layout(
     options: &LayoutOptions,
     fonts: &[FontData],
 ) -> Result<Arc<dyn Source>, OpenError> {
-    use std::sync::atomic::{AtomicU64, Ordering};
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     static DOCUMENTS: AtomicU64 = AtomicU64::new(0);
     let fonts_setup = fonts::Fonts::new(&content.fonts(), fonts);
     let faceless = fonts_setup.faceless.clone();
@@ -127,6 +127,7 @@ pub fn layout(
         fonts,
         fonts_setup,
         DOCUMENTS.fetch_add(1, Ordering::Relaxed),
+        &AtomicBool::new(false),
     );
     if faceless.load(Ordering::Relaxed) {
         return Err(OpenError::Unsupported(
@@ -138,17 +139,21 @@ pub fn layout(
 
 /// Lays a document out; `document` names it for as long as the process
 /// runs, the same for its relayouts, so its decoded pictures can be found
-/// again by their path.
+/// again by their path. Leaves sections out once `stop` is set.
 pub(crate) fn lay_out(
     content: Arc<dyn Content>,
     options: &LayoutOptions,
     fonts: &[FontData],
     fonts_setup: fonts::Fonts,
     document: u64,
+    stop: &std::sync::atomic::AtomicBool,
 ) -> Arc<dyn Source> {
     let options = options.normalized();
     let count = content.section_count().max(1);
     let lay_out = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>), index: usize| {
+        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+            return source::SectionPages::empty();
+        }
         let section = if index < content.section_count() {
             content.section(index)
         } else {
@@ -162,6 +167,7 @@ pub(crate) fn lay_out(
             &mut state.1,
             index,
             document,
+            None,
         )
     };
     let new_state = || (fonts_setup.clone(), parley::LayoutContext::new());
@@ -233,6 +239,7 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
                 glyphs: Default::default(),
                 canvas,
                 document,
+                shapes: None,
             };
             layout::Builder::chunk(&mut cx, &nodes[range], spine)
         };
@@ -253,6 +260,34 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
     flow
 }
 
+/// Which part of a section to lay out.
+#[derive(Clone, Copy)]
+pub(crate) struct Near<'a> {
+    /// A place in its source.
+    pub offset: u32,
+    /// How much of the column before and after the place.
+    pub above: f64,
+    pub below: f64,
+    pub shapes: &'a layout::Shapes,
+}
+
+/// Lays out the blocks near a place in a section, each as in the whole of it.
+fn lay_out_near(cx: &mut layout::Context, spine: &layout::Spine, near: Near) -> flow::Flow {
+    // How much source fills the space above can only be guessed.
+    let mut reach = 2_000;
+    loop {
+        let from = near.offset.saturating_sub(reach);
+        let window = layout::Window::new(from, near.offset, near.below);
+        let (chunk, window) = layout::Builder::stretch(cx, spine.nodes, spine, Some(window));
+        let y = window.and_then(|window| window.y).unwrap_or(f64::INFINITY);
+        if from == 0 || chunk.reaches(y, near.above) {
+            return layout::join(vec![chunk], spine);
+        }
+        reach = reach.saturating_mul(4);
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 pub(crate) fn lay_out_section(
     content: &Arc<dyn Content>,
     section: Arc<Section>,
@@ -261,6 +296,7 @@ pub(crate) fn lay_out_section(
     layout_context: &mut parley::LayoutContext<u32>,
     index: usize,
     document: u64,
+    near: Option<Near>,
 ) -> source::SectionPages {
     use feuillet_page::kurbo::{Point, Size};
     let fixed = section
@@ -293,13 +329,17 @@ pub(crate) fn lay_out_section(
         glyphs: Default::default(),
         canvas: 0,
         document,
+        shapes: near.map(|near| near.shapes),
     };
     let background = layout::canvas(&section.nodes).map(|(element, background)| {
         cx.canvas = std::ptr::from_ref(element) as usize;
         background
     });
     let spine = layout::Spine::find(&cx, &section.nodes, origin.x, width);
-    let mut flow = lay_out_chunks(&mut cx, &spine);
+    let mut flow = match near {
+        Some(near) if fixed.is_none() => lay_out_near(&mut cx, &spine, near),
+        _ => lay_out_chunks(&mut cx, &spine),
+    };
     if let Some(start) = options.start
         && start.section as usize == index
         && !options.continuous
