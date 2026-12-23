@@ -1,17 +1,18 @@
 //! A laid-out document as a [`Source`].
 
 use std::collections::HashMap;
-use std::sync::Arc;
+use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, Point, Rect, Size, Vec2};
 use feuillet_page::peniko::{Color, FontData};
 use feuillet_page::{
     Action, Destination, DisplayList, Format, LayoutOptions, Link, Location, Op, OutlineEntry,
-    Source, TextLayer,
+    Part, PartKey, PartKind, Source, TextLayer,
 };
 
-use crate::flow::{Flow, PageRange, translate};
-use crate::tree::Target;
+use crate::flow::{Decoration, Flow, PageRange, translate};
+use crate::fonts::Fonts;
+use crate::tree::{Section, Target};
 use crate::{Content, Heading};
 
 /// One section laid out and cut into pages.
@@ -66,8 +67,7 @@ impl SectionPages {
             .iter()
             .map(|anchor| page_of(anchor.slice, anchor.y))
             .collect();
-        let mut by_source: Vec<usize> = (0..flow.anchors.len()).collect();
-        by_source.sort_by_key(|&index| (flow.anchors[index].start, index));
+        let by_source = flow.by_source();
         let fragment_pages: Vec<usize> = flow
             .fragments
             .iter()
@@ -103,6 +103,13 @@ impl SectionPages {
         pages
     }
 
+    /// A section left out of the layout, which has no pages.
+    fn empty() -> Self {
+        let flow = Flow::default();
+        let pages = flow.paginate(0.);
+        Self::new(flow, pages, Size::ZERO, Point::ZERO, false, false, 0.)
+    }
+
     /// How far down a page the column's share of it starts.
     fn top(&self, page: usize) -> f64 {
         if self.continuous && page > 0 {
@@ -126,6 +133,36 @@ impl SectionPages {
         Size::new(self.size.width, height)
     }
 
+    /// Where a page shows a box, in the page's points, and its borders there.
+    fn placed(&self, page: usize, decoration: &Decoration) -> Option<(Rect, [(f64, Color); 4])> {
+        let range = &self.pages[page];
+        let dy = self.top(page) - range.start;
+        let rect = decoration.rect;
+        // Half of a collapsed table's border hangs past its first and last
+        // rows. A cut right at a row leaves its borders whole, on the row's
+        // page.
+        let [above, below] = if self.continuous {
+            [0.01; 2]
+        } else {
+            [0, 2].map(|side| decoration.borders[side].0 / 2. + 0.01)
+        };
+        if rect.y1 <= range.start + below || rect.y0 >= range.end - above || rect.is_zero_area() {
+            return None;
+        }
+        let cut_top = !self.continuous && rect.y0 < range.start - above;
+        let cut_bottom = !self.continuous && rect.y1 > range.end + below;
+        let top = if cut_top { range.start } else { rect.y0 };
+        let bottom = if cut_bottom { range.end } else { rect.y1 };
+        let mut borders = decoration.borders;
+        if cut_top {
+            borders[0].0 = 0.;
+        }
+        if cut_bottom {
+            borders[2].0 = 0.;
+        }
+        Some((Rect::new(rect.x0, top + dy, rect.x1, bottom + dy), borders))
+    }
+
     fn point(&self, page: usize, x: f64, y: f64) -> Point {
         Point::new(x, (y - self.pages[page].start).max(0.) + self.top(page))
     }
@@ -144,10 +181,55 @@ pub(crate) struct FlowSource {
     pub starts: Vec<usize>,
     pub outline: Vec<OutlineEntry>,
     pub reflows: bool,
+    near: Mutex<Near>,
+}
+
+/// What laying out near a place reads again each time.
+#[derive(Default)]
+struct Near {
+    fonts: Option<Fonts>,
+    sections: Vec<(usize, Arc<Section>)>,
+}
+
+/// Holds a few sections already parsed.
+struct Parsed<'a> {
+    content: &'a dyn Content,
+    near: &'a Mutex<Near>,
+}
+
+impl Parsed<'_> {
+    fn section(&self, index: usize) -> Arc<Section> {
+        const KEPT: usize = 4;
+        if let Ok(near) = self.near.lock()
+            && let Some((_, section)) = near.sections.iter().find(|(i, _)| *i == index)
+        {
+            return section.clone();
+        }
+        let section = self.content.section(index);
+        if let Ok(mut near) = self.near.lock() {
+            if near.sections.len() >= KEPT {
+                near.sections.remove(0);
+            }
+            near.sections.push((index, section.clone()));
+        }
+        section
+    }
 }
 
 impl FlowSource {
     pub fn new(
+        content: Arc<dyn Content>,
+        options: LayoutOptions,
+        host_fonts: Vec<FontData>,
+        sections: Vec<SectionPages>,
+        document: u64,
+    ) -> Self {
+        let mut source = Self::without_contents(content, options, host_fonts, sections, document);
+        source.outline = source.headings(&source.content.contents());
+        source
+    }
+
+    fn without_contents(
         content: Arc<dyn Content>,
         options: LayoutOptions,
         host_fonts: Vec<FontData>,
@@ -172,7 +254,7 @@ impl FlowSource {
             total += section.pages.len();
         }
         starts.push(total);
-        let mut source = Self {
+        Self {
             format: content.format(),
             content,
             options,
@@ -182,9 +264,97 @@ impl FlowSource {
             starts,
             outline: Vec::new(),
             reflows,
-        };
-        source.outline = source.headings(&source.content.contents());
-        source
+            near: Mutex::default(),
+        }
+    }
+
+    /// What a page draws, with or without its backgrounds and borders.
+    fn list(&self, page: usize, boxes: bool) -> DisplayList {
+        let (section, local) = self.section_of(page);
+        let pages = &self.sections[section];
+        let range = &pages.pages[local];
+        let top = pages.top(local);
+        let size = pages.size(local);
+        let dy = top - range.start;
+        let shift = Affine::translate((0., dy));
+        let mut ops = Vec::new();
+        // What carries on past a continuous piece is drawn past its edges, so
+        // it covers their pixels whole. Nothing shows off the page.
+        if boxes && let Some(color) = pages.background {
+            let past = if pages.continuous { 16. } else { 0. };
+            ops.push(Op::Rect {
+                rect: Rect::new(0., -past, size.width, size.height + past),
+                color,
+            });
+        }
+        let clip = pages.fixed || range.clip && !pages.continuous;
+        if clip {
+            let bottom = if pages.fixed {
+                size.height
+            } else {
+                top + range.end - range.start
+            };
+            ops.push(Op::PushClip(Rect::new(0., top, size.width, bottom)));
+        }
+        for decoration in &pages.flow.decorations {
+            let Some((rect, [t, r, b, l])) =
+                boxes.then(|| pages.placed(local, decoration)).flatten()
+            else {
+                continue;
+            };
+            if let Some(background) = decoration.background {
+                ops.push(Op::Rect {
+                    rect,
+                    color: background,
+                });
+            }
+            let mut side = |width: f64, color: Color, rect: Rect| {
+                if width > 0. && color.components[3] > 0. {
+                    ops.push(Op::Rect { rect, color });
+                }
+            };
+            side(
+                t.0,
+                t.1,
+                Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + t.0),
+            );
+            side(
+                b.0,
+                b.1,
+                Rect::new(rect.x0, rect.y1 - b.0, rect.x1, rect.y1),
+            );
+            side(
+                l.0,
+                l.1,
+                Rect::new(rect.x0, rect.y0, rect.x0 + l.0, rect.y1),
+            );
+            side(
+                r.0,
+                r.1,
+                Rect::new(rect.x1 - r.0, rect.y0, rect.x1, rect.y1),
+            );
+        }
+        for item in pages.flow.items_in(&range.slices) {
+            // What overhangs a cut in a continuous column is drawn on both
+            // sides of it.
+            let overhang = if pages.continuous {
+                item.overhang()
+            } else {
+                0.
+            };
+            if !range.reaches(item, overhang) {
+                continue;
+            }
+            for op in &item.ops {
+                let mut op = op.clone();
+                translate(&mut op, shift);
+                ops.push(op);
+            }
+        }
+        if clip {
+            ops.push(Op::PopClip);
+        }
+        DisplayList { ops }
     }
 
     fn section_of(&self, page: usize) -> (usize, usize) {
@@ -265,109 +435,56 @@ impl Source for FlowSource {
     }
 
     fn drawing(&self, page: usize) -> DisplayList {
+        self.list(page, true)
+    }
+
+    fn ink(&self, page: usize) -> DisplayList {
+        self.list(page, false)
+    }
+
+    fn parts(&self, page: usize) -> Vec<Part> {
         let (section, local) = self.section_of(page);
         let pages = &self.sections[section];
         let range = &pages.pages[local];
-        let top = pages.top(local);
-        let size = pages.size(local);
-        let dy = top - range.start;
-        let shift = Affine::translate((0., dy));
-        let mut ops = Vec::new();
-        // What carries on past a continuous piece is drawn past its edges, so
-        // it covers their pixels whole. Nothing shows off the page.
+        let dy = Vec2::new(0., pages.top(local) - range.start);
+        let part = |place, bounds, kind| Part {
+            key: PartKey {
+                section: section as u32,
+                place,
+            },
+            bounds,
+            kind,
+        };
+        let mut parts = Vec::new();
         if let Some(color) = pages.background {
-            let past = if pages.continuous { 16. } else { 0. };
-            ops.push(Op::Rect {
-                rect: Rect::new(0., -past, size.width, size.height + past),
-                color,
-            });
-        }
-        let clip = pages.fixed || range.clip && !pages.continuous;
-        if clip {
-            let bottom = if pages.fixed {
-                size.height
-            } else {
-                top + range.end - range.start
-            };
-            ops.push(Op::PushClip(Rect::new(0., top, size.width, bottom)));
+            parts.push(part(
+                u32::MAX,
+                pages.size(local).to_rect(),
+                PartKind::Box {
+                    background: Some(color),
+                    borders: [(0., Color::TRANSPARENT); 4],
+                },
+            ));
         }
         for decoration in &pages.flow.decorations {
-            let rect = decoration.rect;
-            // Half of a collapsed table's border hangs past its first and last
-            // rows. A cut right at a row leaves its borders whole, on the row's
-            // page.
-            let [above, below] = if pages.continuous {
-                [0.01; 2]
-            } else {
-                [0, 2].map(|side| decoration.borders[side].0 / 2. + 0.01)
-            };
-            if rect.y1 <= range.start + below || rect.y0 >= range.end - above || rect.is_zero_area()
-            {
-                continue;
+            if let Some((rect, borders)) = pages.placed(local, decoration) {
+                let kind = PartKind::Box {
+                    background: decoration.background,
+                    borders,
+                };
+                parts.push(part(decoration.source, rect, kind));
             }
-            let cut_top = !pages.continuous && rect.y0 < range.start - above;
-            let cut_bottom = !pages.continuous && rect.y1 > range.end + below;
-            let top = if cut_top { range.start } else { rect.y0 };
-            let bottom = if cut_bottom { range.end } else { rect.y1 };
-            let rect = Rect::new(rect.x0, top + dy, rect.x1, bottom + dy);
-            if let Some(background) = decoration.background {
-                ops.push(Op::Rect {
-                    rect,
-                    color: background,
-                });
-            }
-            let [t, r, b, l] = decoration.borders;
-            let mut side = |width: f64, color: Color, side: Rect| {
-                if width > 0. && color.components[3] > 0. {
-                    ops.push(Op::Rect { rect: side, color });
-                }
-            };
-            if !cut_top {
-                side(
-                    t.0,
-                    t.1,
-                    Rect::new(rect.x0, rect.y0, rect.x1, rect.y0 + t.0),
-                );
-            }
-            if !cut_bottom {
-                side(
-                    b.0,
-                    b.1,
-                    Rect::new(rect.x0, rect.y1 - b.0, rect.x1, rect.y1),
-                );
-            }
-            side(
-                l.0,
-                l.1,
-                Rect::new(rect.x0, rect.y0, rect.x0 + l.0, rect.y1),
-            );
-            side(
-                r.0,
-                r.1,
-                Rect::new(rect.x1 - r.0, rect.y0, rect.x1, rect.y1),
-            );
         }
         for item in pages.flow.items_in(&range.slices) {
-            // What overhangs a cut in a continuous column is drawn on both
-            // sides of it.
-            let overhang = if pages.continuous {
-                item.overhang()
-            } else {
-                0.
-            };
-            if !range.reaches(item, overhang) {
-                continue;
-            }
-            for op in &item.ops {
-                let mut op = op.clone();
-                translate(&mut op, shift);
-                ops.push(op);
+            if range.shows(item) {
+                parts.extend(
+                    item.parts
+                        .iter()
+                        .map(|&(place, rect)| part(place, rect + dy, PartKind::Ink)),
+                );
             }
         }
-        if clip {
-            ops.push(Op::PopClip);
-        }
-        DisplayList { ops }
+        parts
     }
 
     fn text(&self, page: usize) -> TextLayer {
@@ -509,18 +626,8 @@ impl Source for FlowSource {
                 point: None,
             };
         }
-        let offset = location.offset;
         let sorted = &pages.by_source;
-        // The anchor holding the offset, else the first after it.
-        let after = sorted.partition_point(|&i| anchors[i].start <= offset);
-        let holding = sorted[..after]
-            .iter()
-            .rev()
-            .take(64)
-            .find(|&&i| anchors[i].end > offset)
-            .copied();
-        let chosen = holding.or_else(|| sorted.get(after).copied());
-        let Some(chosen) = chosen else {
+        let Some(chosen) = pages.flow.anchor_at(sorted, location.offset) else {
             if index + 1 == self.sections.len() {
                 return self.end();
             }
@@ -554,5 +661,59 @@ impl Source for FlowSource {
                 self.document,
             )
         })
+    }
+
+    fn relaid_near(
+        &self,
+        options: &LayoutOptions,
+        near: Location,
+        pages: usize,
+    ) -> Option<Arc<dyn Source>> {
+        let first = near.section as usize;
+        if !self.reflows || first >= self.sections.len() {
+            return None;
+        }
+        let fonts = {
+            let mut kept = self.near.lock().ok()?;
+            kept.fonts
+                .get_or_insert_with(|| Fonts::new(&self.content.fonts(), &self.host_fonts))
+                .clone()
+        };
+        let parsed = Parsed {
+            content: &*self.content,
+            near: &self.near,
+        };
+        let mut state = (fonts, parley::LayoutContext::new());
+        let mut after = 0;
+        let sections = (0..self.sections.len())
+            .map(|index| {
+                if index < first || after >= pages {
+                    return SectionPages::empty();
+                }
+                let section = crate::lay_out_section(
+                    &self.content,
+                    parsed.section(index),
+                    options,
+                    &mut state.0,
+                    &mut state.1,
+                    index,
+                    self.document,
+                );
+                after += section.pages.len();
+                if index == first
+                    && let Some(anchor) = section.flow.anchor_at(&section.by_source, near.offset)
+                {
+                    after -= section.anchor_pages[anchor];
+                }
+                section
+            })
+            .collect();
+        Some(Arc::new(FlowSource::without_contents(
+            self.content.clone(),
+            *options,
+            self.host_fonts.clone(),
+            sections,
+            self.document,
+        )))
     }
 }

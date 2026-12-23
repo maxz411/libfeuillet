@@ -166,6 +166,28 @@ impl Document {
         )))
     }
 
+    /// As [`Document::relaid`], but only the sections from the one holding
+    /// `near`, as many as fill `pages` pages from there, without a table of
+    /// contents: fast enough to follow a changing text size.
+    pub fn relaid_near(
+        &self,
+        options: &LayoutOptions,
+        near: Location,
+        pages: usize,
+    ) -> Option<Self> {
+        let Content::Laid(laid) = &self.content else {
+            return None;
+        };
+        let source = laid
+            .source
+            .relaid_near(&options.normalized(), near, pages)?;
+        Some(Self::from_laid(Laid::new(
+            source,
+            laid.bytes.clone(),
+            laid.shared.clone(),
+        )))
+    }
+
     /// Where a location in this document is in `onto`, a later version of
     /// the same file opened afresh. For Markdown this follows the edit
     /// ([`Location::carried`] over the two files' bytes); for every other

@@ -133,7 +133,18 @@ impl Laid {
         paper: Rect,
         visible: Rect,
     ) {
-        let list = self.drawing(page);
+        self.paint_list(&self.drawing(page), canvas, to_device, paper, visible);
+    }
+
+    /// Draws a display list as [`Laid::paint`] does a page's.
+    pub(crate) fn paint_list(
+        &self,
+        list: &DisplayList,
+        canvas: &mut impl Canvas,
+        to_device: Affine,
+        paper: Rect,
+        visible: Rect,
+    ) {
         canvas.push_clip(paper, Affine::IDENTITY);
         // Clips the list opens, so that one it doesn't close, or closes
         // twice, can't undo the page's.

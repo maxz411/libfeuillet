@@ -1064,3 +1064,45 @@ fn a_continuous_layout_cuts_each_section_into_pieces_that_tile_it() {
         assert_eq!(there.page, page);
     }
 }
+
+#[test]
+fn a_page_starts_where_asked_and_laying_out_near_it_matches() {
+    let section = |at: u32| -> Vec<_> {
+        (0..30)
+            .map(|i| paragraph(&words(40, i), at + i as u32 * 1000))
+            .collect()
+    };
+    let source = lay_out(book(vec![section(0), section(0), section(0)]), &options());
+    // The line a third of the way down a page of the second section.
+    let page = (0..source.page_count())
+        .find(|&page| source.locate(page, 0.).section == 1)
+        .unwrap()
+        + 2;
+    let start = source.locate(page, 130.);
+    let options = feuillet_page::LayoutOptions {
+        font_size: 10.,
+        start: Some(start),
+        ..options()
+    };
+    let whole = source.relaid(&options).unwrap();
+    let near = source.relaid_near(&options, start, 2).unwrap();
+    let (there, here) = (whole.resolve(start), near.resolve(start));
+    assert!(there.point.unwrap().y < 21., "{there:?}");
+    assert_eq!(there.point, here.point);
+    assert!(near.page_count() < whole.page_count());
+    for next in 0..2 {
+        let parts = whole.parts(there.page + next);
+        assert!(parts.len() > 50);
+        assert_eq!(parts, near.parts(here.page + next));
+    }
+    // A word keeps its key in another layout.
+    let keys: Vec<_> = (0..source.page_count())
+        .flat_map(|page| source.parts(page))
+        .map(|part| part.key)
+        .collect();
+    assert!(
+        near.parts(here.page)
+            .iter()
+            .all(|part| keys.contains(&part.key))
+    );
+}
