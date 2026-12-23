@@ -124,7 +124,6 @@ pub fn layout(
     let source = lay_out(
         content,
         options,
-        fonts,
         fonts_setup,
         DOCUMENTS.fetch_add(1, Ordering::Relaxed),
         &AtomicBool::new(false),
@@ -144,7 +143,6 @@ pub fn layout(
 pub(crate) fn lay_out(
     content: Arc<dyn Content>,
     options: &LayoutOptions,
-    fonts: &[FontData],
     fonts_setup: fonts::Fonts,
     document: u64,
     stop: &AtomicBool,
@@ -192,7 +190,7 @@ pub(crate) fn lay_out(
     Some(Arc::new(source::FlowSource::new(
         content.clone(),
         options,
-        fonts.to_vec(),
+        fonts_setup.clone(),
         sections,
         document,
     )))
