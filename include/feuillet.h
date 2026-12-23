@@ -198,12 +198,18 @@ typedef enum {
 // each exactly as tall as their share of it, with the top margin only on a
 // section's first page and the bottom margin only on its last: stacked with
 // no gap they read as one column. Forced page breaks don't cut it, and pages
-// differ in height. It is off by default.
+// differ in height. It is off by default. With has_start, a page begins with
+// the line or block holding the location start, wherever the pages before it
+// end, so a new layout can keep what is at the top of a page there; a
+// continuous layout ignores it.
+typedef struct { uint32_t section, offset; } FeuilletLocation;
 typedef struct {
     double page_width, page_height;
     double margin_top, margin_right, margin_bottom, margin_left;
     double font_size;
     bool continuous;
+    bool has_start;
+    FeuilletLocation start;
 } FeuilletLayout;
 // Reads a file a Markdown document refers to: an image beside it. path is
 // UTF-8 without a terminator, as the document wrote it after percent-decoding,
@@ -259,9 +265,15 @@ bool feuillet_layout(const FeuilletDocument *document, FeuilletLayout *layout);
 // false for the document. A null layout is the default layout.
 FeuilletDocument *feuillet_relayout(const FeuilletDocument *document,
     const FeuilletLayout *layout);
-// A position in the content that survives a new layout, a restart and, for
-// Markdown, an edit of the file. Store both numbers; they are opaque.
-typedef struct { uint32_t section, offset; } FeuilletLocation;
+// As feuillet_relayout, but only the sections from the one holding near, as
+// many as fill pages pages from there. The others have no pages, and there is
+// no table of contents. What it lays out is exactly as in the whole document,
+// fast enough to follow a changing text size.
+FeuilletDocument *feuillet_relayout_near(const FeuilletDocument *document,
+    const FeuilletLayout *layout, FeuilletLocation near, size_t pages);
+// A FeuilletLocation is a position in the content that survives a new layout,
+// a restart and, for Markdown, an edit of the file. Store both numbers; they
+// are opaque.
 // A place in this document as it is laid out now: a zero-based page and, if
 // has_point, a point on it as fractions of its width and height from the top
 // left. Without a point it is the top of the page.
@@ -353,6 +365,32 @@ FeuilletRenderStatus feuillet_render_into(const FeuilletRenderer *renderer, size
     double left, double top, double right, double bottom, uint16_t longest_edge,
     uint8_t *pixels, size_t length, size_t stride, FeuilletPixelFormat format,
     const FeuilletCancelToken *cancel);
+// As feuillet_render_into for a page of a layout, but only what is in front of
+// its backgrounds and borders: words, pictures and rules, on transparent
+// pixels with premultiplied color. INVALID for a PDF.
+FeuilletRenderStatus feuillet_render_ink_into(const FeuilletRenderer *renderer, size_t page,
+    double left, double top, double right, double bottom, uint16_t longest_edge,
+    uint8_t *pixels, size_t length, size_t stride, FeuilletPixelFormat format,
+    const FeuilletCancelToken *cancel);
+// The parts of a page of a layout, back to front, to animate from one layout
+// to the next: section and place are the same for the same content in every
+// layout, and almost always unique. Bounds are fractions of the page. An ink
+// part is a word, picture or list marker, to cut out of
+// feuillet_render_ink_into's pixels. Any other is a box, with an RGBA
+// background and, inside its bounds, its top, right, bottom and left borders,
+// their widths in points. Calls visit once with them all, borrowed for the
+// call, and returns their number, 0 for a page that isn't laid out here.
+typedef struct { double width; uint8_t color[4]; } FeuilletBorder;
+typedef struct {
+    uint32_t section, place;
+    double left, top, right, bottom;
+    bool ink;
+    uint8_t background[4];
+    FeuilletBorder borders[4];
+} FeuilletPart;
+typedef void (*FeuilletPartVisitor)(void *context, const FeuilletPart *parts, size_t count);
+size_t feuillet_renderer_parts(const FeuilletRenderer *renderer, size_t page, void *context,
+    FeuilletPartVisitor visit);
 // Thread-safe, cancellable owning snapshot (same semantics as feuillet_snapshot).
 // cancel may be NULL. Returns NULL on invalid arguments or cancellation.
 FeuilletSnapshot *feuillet_renderer_snapshot(const FeuilletRenderer *renderer, size_t page,

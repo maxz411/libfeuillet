@@ -337,6 +337,7 @@ impl Builder {
         let decorated = background.is_some() || style.border.iter().any(|b| b.width > 0.);
         let decoration = decorated.then(|| {
             self.flow.decorations.push(Decoration {
+                source: element.source,
                 rect: Rect::ZERO,
                 borders: [0, 1, 2, 3].map(|side| {
                     let border = style.border[side];
@@ -557,7 +558,10 @@ impl Builder {
 
     fn draw_markers(&mut self, cx: &mut Context, item: &mut Item, baseline: f64) {
         for pending in std::mem::take(&mut self.markers) {
-            draw_marker(cx, &pending, baseline, &mut item.ops);
+            let (x0, x1) = draw_marker(cx, &pending, baseline, &mut item.ops);
+            let place = item.parts.first().map_or(0, |part| part.0) | SYNTHETIC;
+            let rect = Rect::new(x0, item.top, x1, item.bottom);
+            item.parts.push((place, rect));
             // A marker is drawn on the line, even one with nothing else.
             item.drawn_bottom = item.bottom;
         }
@@ -620,7 +624,7 @@ impl Builder {
                     let rect =
                         Rect::new(content_x + left, self.y, content_x + left + w, self.y + h);
                     let slice = self.push_slice(rect.y0, rect.y1);
-                    let mut item = image_item(raster, rect, &image.alt, slice);
+                    let mut item = image_item(raster, rect, &image.alt, slice, element.source);
                     item.links
                         .extend(self.link.iter().map(|link| (rect, (**link).clone())));
                     self.draw_markers(
@@ -680,6 +684,7 @@ impl Builder {
                         }],
                         links: Vec::new(),
                         image_area: 0.,
+                        parts: vec![(element.source, rect)],
                     };
                     item.lines.retain(|line| !line.text.is_empty());
                     item.links
@@ -889,6 +894,7 @@ impl Builder {
             row_slices.push(slice);
             if let Some(background) = row_style.background {
                 self.flow.decorations.push(Decoration {
+                    source: row.source,
                     rect: Rect::new(
                         table_x,
                         row_y[index],
@@ -954,6 +960,7 @@ impl Builder {
             };
             if cell_style.background.is_some() || borders.iter().any(|b| b.0 > 0.) {
                 self.flow.decorations.push(Decoration {
+                    source: cell.element.source,
                     rect,
                     borders,
                     background: cell_style.background.map(color),
@@ -1183,7 +1190,7 @@ fn horizontal(cx: &Context, style: &Style, available: f64) -> (f64, f64) {
     }
 }
 
-fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize) -> Item {
+fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize, source: u32) -> Item {
     let (pw, ph) = raster.size();
     let transform = Affine::translate((rect.x0, rect.y0))
         * Affine::scale_non_uniform(rect.width() / f64::from(pw), rect.height() / f64::from(ph));
@@ -1205,10 +1212,20 @@ fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize) -> Item {
         lines,
         links: Vec::new(),
         image_area: rect.area(),
+        parts: vec![(source, rect)],
     }
 }
 
-fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &mut Vec<Op>) {
+/// Set in the place of a part whose text isn't in the file.
+const SYNTHETIC: u32 = 1 << 31;
+
+/// Draws a list marker and returns its left and right.
+fn draw_marker(
+    cx: &mut Context,
+    pending: &PendingMarker,
+    baseline: f64,
+    ops: &mut Vec<Op>,
+) -> (f64, f64) {
     let size = f64::from(pending.style.font_size) * cx.scale;
     let ink = color(pending.style.color);
     let gap = size * 0.5;
@@ -1219,8 +1236,8 @@ fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &m
         pending.x - gap
     };
     let toward = |width: f64| if pending.rtl { edge } else { edge - width };
-    match &pending.marker {
-        Marker::None => {}
+    let width = match &pending.marker {
+        Marker::None => 0.,
         Marker::Disc | Marker::Circle => {
             let radius = size * 0.17;
             let center = (toward(radius * 2.) + radius, baseline - size * 0.3);
@@ -1237,6 +1254,7 @@ fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &m
                 color: ink,
                 paint,
             })));
+            radius * 2.
         }
         Marker::Square => {
             let side = size * 0.32;
@@ -1250,6 +1268,7 @@ fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &m
                 ),
                 color: ink,
             });
+            side
         }
         Marker::Task { checked } => {
             let side = size * 0.75;
@@ -1274,6 +1293,7 @@ fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &m
                     paint: PathPaint::Stroke(Stroke::new(size * 0.1)),
                 })));
             }
+            side
         }
         Marker::Text(text) => {
             let mut paragraph = Paragraph::new(pending.style.clone(), f64::MAX, None);
@@ -1286,17 +1306,21 @@ fn draw_marker(cx: &mut Context, pending: &PendingMarker, baseline: f64, ops: &m
             paragraph.spans[0].style = paragraph.style.clone();
             paragraph.push_text(text, 0..0, 0);
             let Some(layout) = paragraph.build(cx) else {
-                return;
+                return (edge, edge);
             };
             let Some(line) = layout.lines().next() else {
-                return;
+                return (edge, edge);
             };
             let width = f64::from(line.metrics().advance);
             let top = baseline - f64::from(line.metrics().baseline);
             let item = paragraph.line_item(cx, &line, toward(width), top, 0);
             ops.extend(item.ops);
+            width
         }
-    }
+    };
+    // Room for what is drawn past the marker's own width.
+    let past = size * 0.1;
+    (toward(width) - past, toward(width) + width + past)
 }
 
 /// What an inline box in a paragraph is.
@@ -1733,6 +1757,7 @@ impl Paragraph {
         let mut glyph_ops = Vec::new();
         let mut decorations = Vec::new();
         let mut image_area = 0.;
+        let mut parts = self.words(line, x, content_top, content_bottom);
         // How far up and down the line draws, for pages that cut it.
         let mut drawn = (f64::INFINITY, f64::NEG_INFINITY);
         let mut extend = |span: &Span, rect: Rect, link_rect: Rect| {
@@ -1827,6 +1852,7 @@ impl Paragraph {
                     let line_rect = Rect::new(rect.x0, line_top, rect.x1, line_bottom);
                     if !matches!(object.kind, InlineKind::Spacer) {
                         drawn = (drawn.0.min(rect.y0), drawn.1.max(rect.y1));
+                        parts.push((self.place(object.index), rect));
                     }
                     match &object.kind {
                         InlineKind::Spacer => extend(
@@ -1860,6 +1886,13 @@ impl Paragraph {
                 }
             }
         }
+        let marks = decorations.iter().filter_map(|op| match op {
+            Op::Rect { rect, .. } => Some(*rect),
+            _ => None,
+        });
+        for mark in backgrounds.iter().map(|&(_, _, rect)| rect).chain(marks) {
+            cover(&mut parts, mark);
+        }
         let mut ops: Vec<Op> = backgrounds
             .into_iter()
             .map(|(_, rgba, rect)| Op::Rect {
@@ -1891,7 +1924,90 @@ impl Paragraph {
                 .map(|(rect, target)| (rect, (*target).clone()))
                 .collect(),
             image_area,
+            parts,
         }
+    }
+
+    /// Where the text at a paragraph byte is in the source, marked
+    /// [`SYNTHETIC`] for text that isn't in the file.
+    fn place(&self, byte: usize) -> u32 {
+        let byte = byte as u32;
+        let entry = self
+            .map
+            .partition_point(|&(para, _, _)| para <= byte)
+            .saturating_sub(1);
+        let Some(&(para, source, end)) = self.map.get(entry) else {
+            return SYNTHETIC;
+        };
+        let at = source + byte.saturating_sub(para);
+        if source >= end {
+            at | SYNTHETIC
+        } else {
+            at.min(end - 1)
+        }
+    }
+
+    /// The line's words and where they start in the source. A word ends at
+    /// white space, an inline box, or a dash, after which a line can break.
+    /// Scripts without spaces have a part for each character.
+    fn words(
+        &self,
+        line: &parley::Line<'_, u32>,
+        x: f64,
+        top: f64,
+        bottom: f64,
+    ) -> Vec<(u32, Rect)> {
+        let metrics = line.metrics();
+        let mut position = x + f64::from(metrics.offset + metrics.inline_min_coord);
+        // Each with its first byte and the byte after it.
+        let mut words: Vec<(usize, usize, f64, f64)> = Vec::new();
+        for run in line.runs() {
+            for cluster in run.visual_clusters() {
+                let (x0, x1) = (position, position + f64::from(cluster.advance()));
+                position = x1;
+                let range = cluster.text_range();
+                let text = &self.text[range.clone()];
+                if text.chars().all(|c| c.is_whitespace() || c == '\u{FFFC}') {
+                    continue;
+                }
+                let joins = |byte: usize| {
+                    let (before, after) = self.text.split_at(byte);
+                    !before.ends_with(['-', '\u{2010}', '\u{2013}', '\u{2014}'])
+                        && !before.ends_with(unspaced)
+                        && !after.starts_with(unspaced)
+                };
+                match words.last_mut() {
+                    Some(word) if word.1 == range.start && joins(range.start) => {
+                        (word.1, word.3) = (range.end, x1);
+                    }
+                    // Right to left.
+                    Some(word) if word.0 == range.end && joins(range.end) => {
+                        (word.0, word.3) = (range.start, x1);
+                    }
+                    _ => words.push((range.start, range.end, x0, x1)),
+                }
+            }
+        }
+        // Slanted and swash glyphs reach past their advance, into the space
+        // around the word.
+        let reach = (bottom - top) * 0.2;
+        let edges: Vec<(f64, f64)> = words.iter().map(|word| (word.2, word.3)).collect();
+        words
+            .iter()
+            .enumerate()
+            .map(|(i, &(start, _, x0, x1))| {
+                let before = i
+                    .checked_sub(1)
+                    .map_or(reach, |i| ((x0 - edges[i].1) / 2.).clamp(0., reach));
+                let after = edges
+                    .get(i + 1)
+                    .map_or(reach, |next| ((next.0 - x1) / 2.).clamp(0., reach));
+                (
+                    self.place(start),
+                    Rect::new(x0 - before, top, x1 + after, bottom),
+                )
+            })
+            .collect()
     }
 
     /// The line's text layer: each cluster's text and box, in text order,
@@ -2422,5 +2538,35 @@ fn gather_inline<'a>(
             }
         }
         Node::Element(element) => blocks.push(element),
+    }
+}
+
+/// Whether a character is of a script that breaks lines without spaces:
+/// Chinese, Japanese, Thai, Lao, Burmese and Khmer.
+fn unspaced(c: char) -> bool {
+    matches!(c,
+        '\u{E00}'..='\u{EFF}' | '\u{1000}'..='\u{109F}' | '\u{1780}'..='\u{17FF}'
+        | '\u{3000}'..='\u{30FF}' | '\u{3400}'..='\u{4DBF}' | '\u{4E00}'..='\u{9FFF}'
+        | '\u{F900}'..='\u{FAFF}' | '\u{FF00}'..='\u{FFEF}' | '\u{20000}'..='\u{3FFFF}')
+}
+
+/// Widens a line's parts to take in all of a background or an underline
+/// behind them, with the spaces between words and the padding at its ends.
+fn cover(parts: &mut [(u32, Rect)], mark: Rect) {
+    let mut over: Vec<&mut Rect> = parts
+        .iter_mut()
+        .map(|(_, rect)| rect)
+        .filter(|rect| rect.x0 < mark.x1 && rect.x1 > mark.x0)
+        .collect();
+    over.sort_by(|a, b| a.x0.total_cmp(&b.x0));
+    let starts: Vec<f64> = over.iter().skip(1).map(|rect| rect.x0).collect();
+    let ends = starts.into_iter().chain([mark.x1]);
+    if let Some(first) = over.first_mut() {
+        first.x0 = first.x0.min(mark.x0);
+    }
+    for (rect, end) in over.into_iter().zip(ends) {
+        rect.x1 = rect.x1.max(end);
+        rect.y0 = rect.y0.min(mark.y0);
+        rect.y1 = rect.y1.max(mark.y1);
     }
 }

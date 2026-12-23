@@ -149,8 +149,14 @@ pub(crate) fn lay_out(
     let options = options.normalized();
     let count = content.section_count().max(1);
     let lay_out = |state: &mut (fonts::Fonts, parley::LayoutContext<u32>), index: usize| {
+        let section = if index < content.section_count() {
+            content.section(index)
+        } else {
+            Arc::default()
+        };
         lay_out_section(
             &content,
+            section,
             &options,
             &mut state.0,
             &mut state.1,
@@ -247,8 +253,9 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
     flow
 }
 
-fn lay_out_section(
+pub(crate) fn lay_out_section(
     content: &Arc<dyn Content>,
+    section: Arc<Section>,
     options: &LayoutOptions,
     fonts: &mut fonts::Fonts,
     layout_context: &mut parley::LayoutContext<u32>,
@@ -256,11 +263,6 @@ fn lay_out_section(
     document: u64,
 ) -> source::SectionPages {
     use feuillet_page::kurbo::{Point, Size};
-    let section = if index < content.section_count() {
-        content.section(index)
-    } else {
-        Arc::default()
-    };
     let fixed = section
         .page
         .filter(|(w, h)| w.is_finite() && h.is_finite() && *w > 0. && *h > 0.);
@@ -297,7 +299,13 @@ fn lay_out_section(
         background
     });
     let spine = layout::Spine::find(&cx, &section.nodes, origin.x, width);
-    let flow = lay_out_chunks(&mut cx, &spine);
+    let mut flow = lay_out_chunks(&mut cx, &spine);
+    if let Some(start) = options.start
+        && start.section as usize == index
+        && !options.continuous
+    {
+        flow.break_at(start.offset);
+    }
     let pages = match fixed {
         Some(_) => vec![flow::PageRange {
             start: 0.,

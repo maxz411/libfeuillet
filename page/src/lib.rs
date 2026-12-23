@@ -158,6 +158,61 @@ pub trait Source: Send + Sync {
     fn relaid(&self, _options: &LayoutOptions) -> Option<Arc<dyn Source>> {
         None
     }
+
+    /// As [`Source::relaid`], but only the sections from the one holding
+    /// `near`, as many as fill `pages` pages from there. The others have no
+    /// pages, and there is no table of contents. Fast enough to follow a
+    /// changing text size, and laid out exactly as in the whole document.
+    fn relaid_near(
+        &self,
+        options: &LayoutOptions,
+        _near: Location,
+        _pages: usize,
+    ) -> Option<Arc<dyn Source>> {
+        self.relaid(options)
+    }
+
+    /// What the page draws in front of its backgrounds and borders, which
+    /// [`Source::parts`] has.
+    fn ink(&self, page: usize) -> DisplayList {
+        self.drawing(page)
+    }
+
+    /// The parts of a page that a new layout moves, back to front, to
+    /// animate from one layout to the next. Empty for pages that aren't laid
+    /// out here.
+    fn parts(&self, _page: usize) -> Vec<Part> {
+        Vec::new()
+    }
+}
+
+/// A part of a page that moves as a whole between layouts.
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub struct Part {
+    /// The same for the same content in every layout. Almost always unique.
+    pub key: PartKey,
+    /// In points from the page's top left.
+    pub bounds: Rect,
+    pub kind: PartKind,
+}
+
+/// Opaque; its numbers are a section and a place in it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq, Hash)]
+pub struct PartKey {
+    pub section: u32,
+    pub place: u32,
+}
+
+#[derive(Clone, Copy, Debug, PartialEq)]
+pub enum PartKind {
+    /// A word, picture, formula or list marker: `bounds` of [`Source::ink`].
+    Ink,
+    /// A background and the borders inside its bounds: top, right, bottom,
+    /// left.
+    Box {
+        background: Option<Color>,
+        borders: [(f64, Color); 4],
+    },
 }
 
 /// A position in a document's content that survives a new layout, a restart
@@ -260,6 +315,10 @@ pub struct LayoutOptions {
     /// Pages of a section then differ in height. Fixed-layout pages don't
     /// change.
     pub continuous: bool,
+    /// A page begins with the line or block holding this location, wherever
+    /// the pages before it end, so a new layout can keep what a reader sees
+    /// at the top of a page there. Ignored by a continuous layout.
+    pub start: Option<Location>,
 }
 
 /// See [`LayoutOptions::margins`].
@@ -328,6 +387,7 @@ impl LayoutOptions {
                 Self::MAX_FONT_SIZE,
             ),
             continuous: self.continuous,
+            start: self.start,
         }
     }
 }
@@ -347,6 +407,7 @@ impl Default for LayoutOptions {
             },
             font_size: 12.,
             continuous: false,
+            start: None,
         }
     }
 }
@@ -682,6 +743,7 @@ mod tests {
             },
             font_size: 500.,
             continuous: true,
+            start: None,
         }
         .normalized();
         assert_eq!(odd.page, Size::new(612., 144.));

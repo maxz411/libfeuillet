@@ -7,7 +7,7 @@ use crate::cache::{BaseSnapshot, ContextGuard, CoverageGuard, MAX_SNAPSHOT_PAGES
 use crate::coverage::{Band, Coverage, GlyphCache, ROWS, Rasterizer, SOLID};
 use crate::document::{Content, PdfRenderer, RendererContent};
 use crate::laid::Laid;
-use crate::{Document, Link, OutlineEntry, Renderer, Viewport};
+use crate::{Document, Link, OutlineEntry, Part, Renderer, Viewport};
 use hayro::vello_cpu::{
     Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, TargetInit,
     peniko::{self, ImageAlphaType, ImageQuality, ImageSampler},
@@ -905,6 +905,73 @@ impl Renderer {
     }
 }
 
+impl Renderer {
+    /// The parts of a page that a new layout moves, back to front, in page
+    /// points. Empty for a page that isn't laid out here.
+    pub fn parts(&self, page: usize) -> Vec<Part> {
+        match &self.content {
+            RendererContent::Laid(laid) if page < laid.source.page_count() => {
+                laid.source.parts(page)
+            }
+            _ => Vec::new(),
+        }
+    }
+
+    /// As [`Renderer::render_into`], but only what the page draws in front
+    /// of its backgrounds and borders, on transparent pixels with their
+    /// colour premultiplied. Invalid for a PDF.
+    pub fn render_ink_into(
+        &self,
+        index: usize,
+        region: Rect,
+        edge: u16,
+        target: &mut RenderTarget<'_>,
+        cancel: Option<&CancelToken>,
+    ) -> Result<(u16, u16), SnapshotError> {
+        let RendererContent::Laid(laid) = &self.content else {
+            return Err(SnapshotError::Invalid);
+        };
+        if index >= laid.source.page_count() {
+            return Err(SnapshotError::Invalid);
+        }
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        let bounds = laid.source.page_size(index).to_rect();
+        let (width, height, scale) =
+            snapshot_size(bounds, region, edge).ok_or(SnapshotError::Invalid)?;
+        let required = validate_target(width, height, target).ok_or(SnapshotError::Invalid)?;
+        let mut guard = ContextGuard::checkout(width, height);
+        let (ctx, resources) = guard.parts();
+        let to_device = Affine::scale(scale) * Affine::translate(-region.origin().to_vec2());
+        let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
+        laid.new_frame();
+        laid.paint_list(
+            &laid.source.ink(index),
+            ctx,
+            to_device,
+            laid.paper(index, to_device),
+            visible,
+        );
+        ctx.flush();
+        if is_cancelled(cancel) {
+            return Err(SnapshotError::Cancelled);
+        }
+        render_vello_into(
+            ctx,
+            resources,
+            width,
+            height,
+            &mut target.pixels[..required],
+            target.stride,
+            target.format,
+            Color::TRANSPARENT,
+            cancel,
+        )?;
+        Ok((width, height))
+    }
+}
+
 fn laid_snapshot(
     laid: &Laid,
     index: usize,
@@ -1073,7 +1140,17 @@ fn laid_render_direct(
             if is_cancelled(cancel) {
                 return Err(SnapshotError::Cancelled);
             }
-            render_vello_into(ctx, resources, width, height, dst, stride, format, cancel)
+            render_vello_into(
+                ctx,
+                resources,
+                width,
+                height,
+                dst,
+                stride,
+                format,
+                Color::WHITE,
+                cancel,
+            )
         }
     }
 }
@@ -1133,6 +1210,7 @@ fn render_vello_into(
     dst: &mut [u8],
     stride: usize,
     format: PixelFormat,
+    clear: Color,
     cancel: Option<&CancelToken>,
 ) -> Result<(), SnapshotError> {
     let w = usize::from(width);
@@ -1156,7 +1234,7 @@ fn render_vello_into(
                 pixmap,
                 resources,
                 RasterizerSettings {
-                    target_init: TargetInit::Clear(Color::WHITE),
+                    target_init: TargetInit::Clear(clear),
                     ..Default::default()
                 },
             );
@@ -1175,7 +1253,7 @@ fn render_vello_into(
             pixmap,
             resources,
             RasterizerSettings {
-                target_init: TargetInit::Clear(Color::WHITE),
+                target_init: TargetInit::Clear(clear),
                 ..Default::default()
             },
         );
@@ -1438,6 +1516,7 @@ impl PdfRenderer {
             dst,
             stride,
             format,
+            Color::WHITE,
             cancel,
         )
     }
@@ -2123,6 +2202,7 @@ mod tests {
             &mut dst,
             stride,
             PixelFormat::Bgra8,
+            Color::WHITE,
             Some(&token),
         )
         .unwrap_err();

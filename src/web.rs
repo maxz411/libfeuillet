@@ -93,6 +93,7 @@ pub(crate) fn layout_options(layout: &JsValue) -> LayoutOptions {
         },
         font_size: number("fontSize"),
         continuous: get(layout, "continuous").and_then(|v| v.as_bool()) == Some(true),
+        start: None,
     }
     .normalized()
 }

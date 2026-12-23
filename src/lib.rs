@@ -46,7 +46,7 @@ pub use document::{Document, EditError, Renderer};
 pub use feuillet_page as page;
 pub use feuillet_page::{
     Action, Destination, Format, LayoutOptions, Link, Location, Margins, OpenError, OutlineEntry,
-    Resources,
+    Part, PartKey, PartKind, Resources,
 };
 pub use formats::OpenOptions;
 pub use hayro_edit::{Annotation, Edit, Found, Kind, flags};

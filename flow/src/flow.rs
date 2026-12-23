@@ -46,6 +46,8 @@ pub(crate) struct Item {
     pub lines: Vec<Line>,
     pub links: Vec<(Rect, Target)>,
     pub image_area: f64,
+    /// Its words, pictures and markers by [`place`](feuillet_page::PartKey).
+    pub parts: Vec<(u32, Rect)>,
 }
 
 /// A line of the text layer, in column coordinates.
@@ -56,6 +58,8 @@ pub(crate) struct Line {
 
 /// A box's background and borders.
 pub(crate) struct Decoration {
+    /// The offset of the element it belongs to.
+    pub source: u32,
     pub rect: Rect,
     /// Top, right, bottom, left.
     pub borders: [(f64, Color); 4],
@@ -138,6 +142,9 @@ impl Flow {
             for (rect, _) in &mut item.links {
                 *rect = *rect + Vec2::new(dx, dy);
             }
+            for (_, rect) in &mut item.parts {
+                *rect = *rect + Vec2::new(dx, dy);
+            }
             self.items.push(item);
         }
         for mut decoration in other.decorations {
@@ -185,6 +192,9 @@ impl Flow {
                 }
             }
             for (rect, _) in &mut item.links {
+                *rect = *rect + Vec2::new(0., dy);
+            }
+            for (_, rect) in &mut item.parts {
                 *rect = *rect + Vec2::new(0., dy);
             }
             self.items.push(item);
@@ -256,6 +266,36 @@ impl Flow {
                 return pieces;
             }
             start = cut;
+        }
+    }
+
+    /// The anchor holding a source offset, else the first after it.
+    pub fn anchor_at(&self, by_source: &[usize], offset: u32) -> Option<usize> {
+        let after = by_source.partition_point(|&i| self.anchors[i].start <= offset);
+        by_source[..after]
+            .iter()
+            .rev()
+            .take(64)
+            .find(|&&i| self.anchors[i].end > offset)
+            .or_else(|| by_source.get(after))
+            .copied()
+    }
+
+    /// Anchor indices sorted by source offset.
+    pub fn by_source(&self) -> Vec<usize> {
+        let mut by_source: Vec<usize> = (0..self.anchors.len()).collect();
+        by_source.sort_by_key(|&index| (self.anchors[index].start, index));
+        by_source
+    }
+
+    /// Starts a page with what holds a source offset.
+    pub fn break_at(&mut self, offset: u32) {
+        if let Some(index) = self.anchor_at(&self.by_source(), offset) {
+            let slice = self.anchors[index].slice;
+            // Not after only empty boxes, which would be a blank page.
+            if self.items.first().is_some_and(|item| item.slice < slice) {
+                self.slices[slice].gap = Gap::Page;
+            }
         }
     }
 

@@ -3,8 +3,8 @@ use crate::formats::FileKind;
 use crate::{
     Action, Annotation, CancelToken, DecryptionError, Destination, Document, Edit, EditError,
     Format, HitTester, Kind, LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier,
-    OpenError, OpenOptions, OutlineEntry, PixelFormat, RenderTarget, Renderer, Resources, Snapshot,
-    SnapshotError, TextLine,
+    OpenError, OpenOptions, OutlineEntry, PartKind, PixelFormat, RenderTarget, Renderer, Resources,
+    Snapshot, SnapshotError, TextLine,
     kurbo::{Point, Rect, Size},
 };
 use std::{
@@ -724,6 +724,8 @@ struct FeuilletLayout {
     margin_left: f64,
     font_size: f64,
     continuous: bool,
+    has_start: bool,
+    start: FeuilletLocation,
 }
 
 impl FeuilletLayout {
@@ -739,6 +741,7 @@ impl FeuilletLayout {
                 },
                 font_size: layout.font_size,
                 continuous: layout.continuous,
+                start: layout.has_start.then(|| layout.start.into()),
             })
             .normalized()
     }
@@ -755,6 +758,8 @@ impl From<LayoutOptions> for FeuilletLayout {
             margin_left: options.margins.left,
             font_size: options.font_size,
             continuous: options.continuous,
+            has_start: options.start.is_some(),
+            start: options.start.unwrap_or_default().into(),
         }
     }
 }
@@ -917,6 +922,23 @@ extern "C" fn feuillet_relayout(
 ) -> *mut Document {
     catch_unwind(AssertUnwindSafe(|| {
         doc?.relaid(&FeuilletLayout::options(layout))
+            .map(Box::new)
+            .map(Box::into_raw)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(null_mut())
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_relayout_near(
+    doc: Option<&Document>,
+    layout: Option<&FeuilletLayout>,
+    near: FeuilletLocation,
+    pages: usize,
+) -> *mut Document {
+    catch_unwind(AssertUnwindSafe(|| {
+        doc?.relaid_near(&FeuilletLayout::options(layout), near.into(), pages)
             .map(Box::new)
             .map(Box::into_raw)
     }))
@@ -1209,8 +1231,9 @@ extern "C" fn feuillet_snapshot_size(
     .unwrap_or_default()
 }
 
-#[unsafe(no_mangle)]
-unsafe extern "C" fn feuillet_render_into(
+#[allow(clippy::too_many_arguments)]
+unsafe fn render_into(
+    ink: bool,
     renderer: Option<&Renderer>,
     page: usize,
     left: f64,
@@ -1250,13 +1273,136 @@ unsafe extern "C" fn feuillet_render_into(
             stride,
             format: pixel_format,
         };
-        match renderer.render_into(page, region, edge, &mut target, cancel) {
+        let result = if ink {
+            renderer.render_ink_into(page, region, edge, &mut target, cancel)
+        } else {
+            renderer.render_into(page, region, edge, &mut target, cancel)
+        };
+        match result {
             Ok(_) => RENDER_OK,
             Err(SnapshotError::Invalid) => RENDER_INVALID,
             Err(SnapshotError::Cancelled) => RENDER_CANCELLED,
         }
     }))
     .unwrap_or(RENDER_INVALID)
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_render_into(
+    renderer: Option<&Renderer>,
+    page: usize,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    edge: u16,
+    pixels: *mut u8,
+    length: usize,
+    stride: usize,
+    format: c_int,
+    cancel: Option<&CancelToken>,
+) -> c_int {
+    // SAFETY: as the header asks of the caller.
+    unsafe {
+        render_into(
+            false, renderer, page, left, top, right, bottom, edge, pixels, length, stride, format,
+            cancel,
+        )
+    }
+}
+
+#[unsafe(no_mangle)]
+unsafe extern "C" fn feuillet_render_ink_into(
+    renderer: Option<&Renderer>,
+    page: usize,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    edge: u16,
+    pixels: *mut u8,
+    length: usize,
+    stride: usize,
+    format: c_int,
+    cancel: Option<&CancelToken>,
+) -> c_int {
+    // SAFETY: as the header asks of the caller.
+    unsafe {
+        render_into(
+            true, renderer, page, left, top, right, bottom, edge, pixels, length, stride, format,
+            cancel,
+        )
+    }
+}
+
+#[repr(C)]
+#[derive(Clone, Copy, Default)]
+struct FeuilletBorder {
+    width: f64,
+    color: [u8; 4],
+}
+
+#[repr(C)]
+struct FeuilletPart {
+    section: u32,
+    place: u32,
+    left: f64,
+    top: f64,
+    right: f64,
+    bottom: f64,
+    ink: bool,
+    background: [u8; 4],
+    borders: [FeuilletBorder; 4],
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_renderer_parts(
+    renderer: Option<&Renderer>,
+    page: usize,
+    context: *mut c_void,
+    visit: Option<extern "C" fn(*mut c_void, *const FeuilletPart, usize)>,
+) -> usize {
+    catch_unwind(AssertUnwindSafe(|| {
+        let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
+        let size = renderer.page_size(page);
+        let rgba = |color: vello::peniko::Color| color.to_rgba8().to_u8_array();
+        let parts: Vec<FeuilletPart> = renderer
+            .parts(page)
+            .into_iter()
+            .map(|part| {
+                let (ink, background, borders) = match part.kind {
+                    PartKind::Ink => (true, [0; 4], Default::default()),
+                    PartKind::Box {
+                        background,
+                        borders,
+                    } => (
+                        false,
+                        background.map_or([0; 4], rgba),
+                        borders.map(|(width, color)| FeuilletBorder {
+                            width,
+                            color: rgba(color),
+                        }),
+                    ),
+                };
+                FeuilletPart {
+                    section: part.key.section,
+                    place: part.key.place,
+                    left: part.bounds.x0 / size.width,
+                    top: part.bounds.y0 / size.height,
+                    right: part.bounds.x1 / size.width,
+                    bottom: part.bounds.y1 / size.height,
+                    ink,
+                    background,
+                    borders,
+                }
+            })
+            .collect();
+        visit(context, parts.as_ptr(), parts.len());
+        Some(parts.len())
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(0)
 }
 
 #[unsafe(no_mangle)]
