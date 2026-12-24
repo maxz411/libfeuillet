@@ -945,7 +945,7 @@ impl Renderer {
         let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
         laid.new_frame();
         laid.paint_list(
-            &laid.ink(index),
+            &laid.ink(index).ops,
             ctx,
             to_device,
             laid.paper(index, to_device),

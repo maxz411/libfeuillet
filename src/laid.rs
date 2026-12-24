@@ -116,15 +116,6 @@ impl Laid {
         list
     }
 
-    /// What a page draws, without the paper a theme gives it.
-    pub(crate) fn unpapered(&self, page: usize) -> DisplayList {
-        let list = self.source.drawing(page);
-        match self.theme {
-            Some(theme) => theme.list(list),
-            None => list,
-        }
-    }
-
     /// What a page draws in front of its backgrounds and borders.
     pub(crate) fn ink(&self, page: usize) -> DisplayList {
         let list = self.source.ink(page);
@@ -174,13 +165,13 @@ impl Laid {
         paper: Rect,
         visible: Rect,
     ) {
-        self.paint_list(&self.drawing(page), canvas, to_device, paper, visible);
+        self.paint_list(&self.drawing(page).ops, canvas, to_device, paper, visible);
     }
 
-    /// Draws a display list as [`Laid::paint`] does a page's.
+    /// Draws a display list's ops as [`Laid::paint`] does a page's.
     pub(crate) fn paint_list(
         &self,
-        list: &DisplayList,
+        ops: &[Op],
         canvas: &mut impl Canvas,
         to_device: Affine,
         paper: Rect,
@@ -190,7 +181,7 @@ impl Laid {
         // Clips the list opens, so that one it doesn't close, or closes
         // twice, can't undo the page's.
         let mut depth = 0usize;
-        for op in &list.ops {
+        for op in ops {
             match op {
                 Op::Glyphs(run) => self.paint_run(run, canvas, to_device),
                 Op::Rect { rect, color } => {

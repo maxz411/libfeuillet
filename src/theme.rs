@@ -5,7 +5,6 @@ use std::sync::{Arc, Mutex};
 use feuillet_page::kurbo::Rect;
 use feuillet_page::peniko::Color;
 use feuillet_page::{DisplayList, Op, Part, PartKind, PixelRect, Raster};
-use rustc_hash::FxHashMap;
 
 /// The colors that take the place of black on white in an EPUB or Markdown
 /// document. The document's own colors move with them: each keeps its hue and
@@ -37,7 +36,9 @@ impl Theme {
         let place = (depth(light) - black) / (white - black);
         let mix = |text: f32, paper: f32| text + (paper - text) * place;
         let light = (mix(depth(text[0]), depth(paper[0])).exp() - 0.05).cbrt();
-        let (tint_a, tint_b) = (mix(text[1], paper[1]), mix(text[2], paper[2]));
+        // Greys take the theme's own tint. A color keeps its hue.
+        let tint = (1. - a.hypot(b) / 0.05).max(0.);
+        let (tint_a, tint_b) = (tint * mix(text[1], paper[1]), tint * mix(text[2], paper[2]));
         // As much of the color as the screen can show that light or dark.
         let tinted = |share: f32| srgb([light, tint_a + a * share, tint_b + b * share]);
         let shows = |rgb: [f32; 3]| rgb.iter().all(|c| (-0.001..=1.001).contains(c));
@@ -61,7 +62,7 @@ impl Theme {
         // Past the page's edges, where the renderer cuts it off, so that it
         // covers their pixels whole.
         let paper = Op::Rect {
-            rect: page.inflate(16., 16.),
+            rect: page.inflate(page.width(), page.height()),
             color: Color::from_rgb8(r, g, b),
         };
         let mut list = self.list(list);
@@ -175,13 +176,14 @@ impl Raster for Picture {
         let size = self.raster.render(region, reduction, out)?;
         let pixels = out.as_chunks_mut::<4>().0;
         if drawing {
-            let mut themed = FxHashMap::default();
+            let table = Table::of(self.theme);
+            let mut last = ([0; 3], table.color([0; 3]));
             for [r, g, b, _] in pixels {
-                [*r, *g, *b] = *themed.entry([*r, *g, *b]).or_insert_with(|| {
-                    let color = self.theme.color(Color::from_rgb8(*r, *g, *b));
-                    let [r, g, b, _] = color.to_rgba8().to_u8_array();
-                    [r, g, b]
-                });
+                let color = [*r, *g, *b];
+                if color != last.0 {
+                    last = (color, table.color(color));
+                }
+                [*r, *g, *b] = last.1;
             }
         } else if self.theme.is_dark() {
             for pixel in pixels.iter_mut().filter(|p| p[3] < 255) {
@@ -190,6 +192,66 @@ impl Raster for Picture {
             }
         }
         Some(size)
+    }
+}
+
+/// A theme's colors for a grid of colors, to look up a picture's between them:
+/// a picture can have a million.
+struct Table {
+    theme: Theme,
+    colors: Vec<[f32; 3]>,
+}
+
+/// Grid points along each of red, green and blue.
+const GRID: usize = 33;
+static TABLE: Mutex<Option<Arc<Table>>> = Mutex::new(None);
+
+impl Table {
+    /// The table of the theme used last is kept.
+    fn of(theme: Theme) -> Arc<Self> {
+        if let Ok(kept) = TABLE.lock()
+            && let Some(table) = &*kept
+            && table.theme == theme
+        {
+            return table.clone();
+        }
+        let at = |i: usize| i as f32 / (GRID - 1) as f32;
+        let mut colors = Vec::with_capacity(GRID.pow(3));
+        for r in 0..GRID {
+            for g in 0..GRID {
+                for b in 0..GRID {
+                    let color = theme.color(Color::new([at(r), at(g), at(b), 1.]));
+                    let [r, g, b, _] = color.components;
+                    colors.push([r * 255., g * 255., b * 255.]);
+                }
+            }
+        }
+        let table = Arc::new(Self { theme, colors });
+        if let Ok(mut kept) = TABLE.lock() {
+            *kept = Some(table.clone());
+        }
+        table
+    }
+
+    fn color(&self, rgb: [u8; 3]) -> [u8; 3] {
+        let place = rgb.map(|c| {
+            let place = channel(c) * (GRID - 1) as f32;
+            let low = (place as usize).min(GRID - 2);
+            (low, place - low as f32)
+        });
+        let mut sum = [0.; 3];
+        for corner in 0..8 {
+            let (mut index, mut weight) = (0, 1.);
+            for (i, (low, part)) in place.iter().enumerate() {
+                let high = corner >> i & 1;
+                index = index * GRID + low + high;
+                weight *= if high == 1 { *part } else { 1. - part };
+            }
+            for (sum, c) in sum.iter_mut().zip(self.colors[index]) {
+                *sum += c * weight;
+            }
+        }
+        sum.map(|c| c.round() as u8)
     }
 }
 
@@ -273,6 +335,23 @@ mod tests {
         // Dark grey text is nearly as easy to read as black text.
         let [r, ..] = to(dark, [51; 3]);
         assert!((170..220).contains(&r), "{r}");
+        let table = Table::of(dark);
+        assert_eq!(table.color([0; 3]), dark.text);
+        assert_eq!(table.color([255; 3]), dark.paper);
+        for color in [[51; 3], [200, 30, 40], [90, 140, 220], [245, 240, 200]] {
+            let (exact, near) = (to(dark, color), table.color(color));
+            assert!(
+                exact.iter().zip(near).all(|(a, b)| a.abs_diff(b) <= 6),
+                "{color:?} became {near:?}, not {exact:?}"
+            );
+        }
+        // Whatever the theme's tint, a slate blue stays blue.
+        let gold = Theme {
+            paper: [0, 27, 68],
+            text: [255, 208, 52],
+        };
+        let [r, g, b] = to(gold, [32, 64, 80]);
+        assert!(r < g && g < b, "{r} {g} {b}");
         // A link stays blue and gets light enough to read.
         let [r, _, b] = to(dark, [0, 0, 238]);
         assert!(b > 200 && r < b);

@@ -9,6 +9,7 @@ use crate::{
 };
 use std::{
     ffi::{c_int, c_void},
+    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
 };
@@ -923,16 +924,19 @@ struct FeuilletTheme {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn feuillet_theme(doc: Option<&Document>, theme: Option<&mut FeuilletTheme>) -> bool {
+extern "C" fn feuillet_theme(
+    doc: Option<&Document>,
+    theme: Option<&mut MaybeUninit<FeuilletTheme>>,
+) -> bool {
     let Some(shown) = doc.and_then(Document::theme) else {
         return false;
     };
     let rgb = |[r, g, b]: [u8; 3]| u32::from_be_bytes([0, r, g, b]);
     if let Some(theme) = theme {
-        *theme = FeuilletTheme {
+        theme.write(FeuilletTheme {
             paper: rgb(shown.paper),
             text: rgb(shown.text),
-        };
+        });
     }
     true
 }

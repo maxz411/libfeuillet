@@ -245,8 +245,10 @@ impl Document {
                 let to_device = Affine::scale(scale);
                 let visible = to_device.transform_rect_bbox(laid.source.page_size(page).to_rect());
                 laid.new_frame();
+                // After the paper, which a theme draws first.
+                let list = laid.drawing(page);
                 laid.paint_list(
-                    &laid.unpapered(page),
+                    &list.ops[usize::from(laid.theme.is_some())..],
                     &mut drawn,
                     to_device,
                     laid.paper(page, to_device),
