@@ -259,6 +259,22 @@ FeuilletFormat feuillet_format(const FeuilletDocument *document);
 // fixed-layout EPUB), and if so, sets *layout to it with every default and
 // limit applied. layout may be null.
 bool feuillet_layout(const FeuilletDocument *document, FeuilletLayout *layout);
+// The colors, 0xRRGGBB, that take the place of black text on white paper in a
+// document feuillet_layout is true for. The document's own colors keep their
+// hue and their place between text and paper, as do those of pictures drawn on
+// white, such as diagrams. Photos keep theirs, and stand on white where they
+// are transparent if the paper is the darker.
+typedef struct { uint32_t paper, text; } FeuilletTheme;
+// The same document drawn in a theme, or as it is for null, on the same pages
+// without a new layout: a new handle to release with feuillet_close,
+// independent of the first, which stays valid and unchanged. Documents laid
+// out again from it have its theme. Null if feuillet_layout is false for the
+// document.
+FeuilletDocument *feuillet_themed(const FeuilletDocument *document,
+    const FeuilletTheme *theme);
+// Whether the document has a theme, and if so, sets *theme to it. theme may be
+// null.
+bool feuillet_theme(const FeuilletDocument *document, FeuilletTheme *theme);
 // The same document laid out again, sharing what was parsed: a new handle to
 // release with feuillet_close, independent of the first, which stays valid and
 // unchanged. Its page count, page sizes, text and destinations are its own;

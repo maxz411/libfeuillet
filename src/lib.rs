@@ -35,6 +35,7 @@ mod hits;
 mod laid;
 mod navigation;
 mod text;
+mod theme;
 mod viewer;
 #[cfg(target_arch = "wasm32")]
 mod web;
@@ -54,6 +55,7 @@ pub use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 pub use hayro_interpret::hayro_syntax::{DecryptionError, Encryption, LoadPdfError};
 pub use hits::{Hit, HitTester};
 pub use text::{TextGlyph, TextLayer, TextLine};
+pub use theme::Theme;
 pub use vello;
 pub use vello::{kurbo, wgpu};
 pub use viewer::{Gpu, MAX_ZOOM, MIN_ZOOM, Viewer, Viewport};

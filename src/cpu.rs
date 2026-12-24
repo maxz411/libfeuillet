@@ -910,9 +910,7 @@ impl Renderer {
     /// points. Empty for a page that isn't laid out here.
     pub fn parts(&self, page: usize) -> Vec<Part> {
         match &self.content {
-            RendererContent::Laid(laid) if page < laid.source.page_count() => {
-                laid.source.parts(page)
-            }
+            RendererContent::Laid(laid) if page < laid.source.page_count() => laid.parts(page),
             _ => Vec::new(),
         }
     }
@@ -947,7 +945,7 @@ impl Renderer {
         let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
         laid.new_frame();
         laid.paint_list(
-            &laid.source.ink(index),
+            &laid.ink(index),
             ctx,
             to_device,
             laid.paper(index, to_device),
