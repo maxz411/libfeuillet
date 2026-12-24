@@ -99,47 +99,19 @@ impl Raster for Image {
         self.key
     }
 
-    fn max_reduction(&self) -> u32 {
-        8
-    }
-
-    fn render(&self, region: PixelRect, reduction: u32, out: &mut Vec<u8>) -> Option<(u32, u32)> {
+    fn render(&self, region: PixelRect, _: u32, out: &mut Vec<u8>) -> Option<(u32, u32)> {
         let pixels = self.decode()?;
-        let reduction = reduction.max(1);
         let right = (region.x + region.width).min(self.width);
         let bottom = (region.y + region.height).min(self.height);
         if region.x >= right || region.y >= bottom {
             return None;
         }
-        let width = (right - region.x).div_ceil(reduction);
-        let height = (bottom - region.y).div_ceil(reduction);
+        let (width, height) = (right - region.x, bottom - region.y);
         out.clear();
         out.reserve(width as usize * height as usize * 4);
-        let stride = self.width as usize * 4;
-        for j in 0..height {
-            let y0 = region.y + j * reduction;
-            let y1 = (y0 + reduction).min(bottom);
-            for i in 0..width {
-                let x0 = region.x + i * reduction;
-                let x1 = (x0 + reduction).min(right);
-                if reduction == 1 {
-                    let at = y0 as usize * stride + x0 as usize * 4;
-                    out.extend_from_slice(&pixels[at..at + 4]);
-                    continue;
-                }
-                let mut sum = [0u32; 4];
-                for y in y0..y1 {
-                    let row = y as usize * stride;
-                    for x in x0..x1 {
-                        let at = row + x as usize * 4;
-                        for (total, value) in sum.iter_mut().zip(&pixels[at..at + 4]) {
-                            *total += u32::from(*value);
-                        }
-                    }
-                }
-                let count = (y1 - y0) * (x1 - x0);
-                out.extend(sum.iter().map(|total| (total / count) as u8));
-            }
+        for y in region.y..bottom {
+            let row = &pixels[y as usize * self.width as usize * 4..];
+            out.extend_from_slice(&row[region.x as usize * 4..right as usize * 4]);
         }
         Some((width, height))
     }

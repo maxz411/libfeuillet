@@ -522,8 +522,11 @@ impl Rasters {
         // The cap decides only which older pieces stay: never the ones this
         // frame draws.
         if let Ok(mut lru) = self.0.lock() {
-            lru.pieces
-                .extend(decoded.into_iter().map(|(key, piece)| (key, piece, true)));
+            for (key, piece) in decoded {
+                // Another renderer may have decoded it meanwhile.
+                lru.pieces.retain(|(kept, ..)| *kept != key);
+                lru.pieces.push_back((key, piece, true));
+            }
             lru.trim();
         }
         pieces
