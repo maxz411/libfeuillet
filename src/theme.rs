@@ -24,8 +24,8 @@ impl Theme {
     }
 
     fn color(&self, color: Color) -> Color {
-        let [r, g, b, alpha] = color.components;
-        let [light, a, b] = oklab([r, g, b]);
+        let [r, green, blue, alpha] = color.components;
+        let [light, a, b] = oklab([r, green, blue]);
         let paper = oklab(self.paper.map(channel));
         let text = oklab(self.text.map(channel));
         // By contrast, since the same steps of lightness fade text much more
@@ -37,7 +37,8 @@ impl Theme {
         let mix = |text: f32, paper: f32| text + (paper - text) * place;
         let light = (mix(depth(text[0]), depth(paper[0])).exp() - 0.05).cbrt();
         // Greys take the theme's own tint. A color keeps its hue.
-        let tint = (1. - a.hypot(b) / 0.05).max(0.);
+        let spread = r.max(green).max(blue) - r.min(green).min(blue);
+        let tint = (1. - spread / COLORED).max(0.);
         let (tint_a, tint_b) = (tint * mix(text[1], paper[1]), tint * mix(text[2], paper[2]));
         // As much of the color as the screen can show that light or dark.
         let tinted = |share: f32| srgb([light, tint_a + a * share, tint_b + b * share]);
@@ -200,8 +201,13 @@ impl Raster for Picture {
 struct Table {
     theme: Theme,
     colors: Vec<[f32; 3]>,
+    /// How far each grey, which most drawings are in, is from its place
+    /// between the grid's.
+    greys: Vec<[f32; 3]>,
 }
 
+/// How far apart red, green and blue are in a color that isn't a grey at all.
+const COLORED: f32 = 0.15;
 /// Grid points along each of red, green and blue.
 const GRID: usize = 33;
 static TABLE: Mutex<Option<Arc<Table>>> = Mutex::new(None);
@@ -226,7 +232,19 @@ impl Table {
                 }
             }
         }
-        let table = Arc::new(Self { theme, colors });
+        let mut table = Self {
+            theme,
+            colors,
+            greys: Vec::new(),
+        };
+        table.greys = (0..=255)
+            .map(|v| {
+                let [r, g, b, _] = theme.color(Color::from_rgb8(v, v, v)).components;
+                let near = table.between([v; 3]);
+                [r * 255. - near[0], g * 255. - near[1], b * 255. - near[2]]
+            })
+            .collect();
+        let table = Arc::new(table);
         if let Ok(mut kept) = TABLE.lock() {
             *kept = Some(table.clone());
         }
@@ -234,6 +252,15 @@ impl Table {
     }
 
     fn color(&self, rgb: [u8; 3]) -> [u8; 3] {
+        let [r, g, b] = rgb;
+        let (most, least) = (r.max(g).max(b), r.min(g).min(b));
+        let grey = (1. - channel(most - least) / COLORED).max(0.);
+        let off = self.greys[usize::from(least.midpoint(most))];
+        let near = self.between(rgb);
+        [0, 1, 2].map(|i| (near[i] + off[i] * grey).round() as u8)
+    }
+
+    fn between(&self, rgb: [u8; 3]) -> [f32; 3] {
         let place = rgb.map(|c| {
             let place = channel(c) * (GRID - 1) as f32;
             let low = (place as usize).min(GRID - 2);
@@ -251,7 +278,7 @@ impl Table {
                 *sum += c * weight;
             }
         }
-        sum.map(|c| c.round() as u8)
+        sum
     }
 }
 
@@ -350,6 +377,15 @@ mod tests {
             paper: [0, 27, 68],
             text: [255, 208, 52],
         };
+        // Greys in a picture are exact, and strokes that aren't quite black take
+        // its text color.
+        let table = Table::of(gold);
+        for grey in [4, 20, 120, 250].map(|v| [v; 3]) {
+            assert_eq!(table.color(grey), to(gold, grey));
+        }
+        for (c, text) in table.color([5, 3, 8]).iter().zip(gold.text) {
+            assert!(c.abs_diff(text) <= 32);
+        }
         let [r, g, b] = to(gold, [32, 64, 80]);
         assert!(r < g && g < b, "{r} {g} {b}");
         // A link stays blue and gets light enough to read.
