@@ -127,18 +127,23 @@ impl Raster for Image {
                     out.extend_from_slice(&pixels[at..at + 4]);
                     continue;
                 }
+                // Colors count by their alpha: a clear pixel has none.
                 let mut sum = [0u32; 4];
                 for y in y0..y1 {
                     let row = y as usize * stride;
                     for x in x0..x1 {
                         let at = row + x as usize * 4;
-                        for (total, value) in sum.iter_mut().zip(&pixels[at..at + 4]) {
-                            *total += u32::from(*value);
+                        let alpha = u32::from(pixels[at + 3]);
+                        for (total, value) in sum.iter_mut().zip(&pixels[at..at + 3]) {
+                            *total += u32::from(*value) * alpha;
                         }
+                        sum[3] += alpha;
                     }
                 }
                 let count = (y1 - y0) * (x1 - x0);
-                out.extend(sum.iter().map(|total| (total / count) as u8));
+                let alpha = sum[3];
+                out.extend(sum[..3].iter().map(|total| (total / alpha.max(1)) as u8));
+                out.push((alpha / count) as u8);
             }
         }
         Some((width, height))

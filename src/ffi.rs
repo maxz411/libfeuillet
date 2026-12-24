@@ -906,12 +906,15 @@ extern "C" fn feuillet_format(doc: Option<&Document>) -> c_int {
 }
 
 #[unsafe(no_mangle)]
-extern "C" fn feuillet_layout(doc: Option<&Document>, layout: Option<&mut FeuilletLayout>) -> bool {
+extern "C" fn feuillet_layout(
+    doc: Option<&Document>,
+    layout: Option<&mut MaybeUninit<FeuilletLayout>>,
+) -> bool {
     let Some(options) = doc.and_then(Document::layout) else {
         return false;
     };
     if let Some(layout) = layout {
-        *layout = options.into();
+        layout.write(options.into());
     }
     true
 }
