@@ -524,8 +524,11 @@ impl Rasters {
         if let Ok(mut lru) = self.0.lock() {
             for (key, piece) in decoded {
                 // Another renderer may have decoded it meanwhile.
-                lru.pieces.retain(|(kept, ..)| *kept != key);
-                lru.pieces.push_back((key, piece, true));
+                if let Some(kept) = lru.pieces.iter_mut().find(|(kept, ..)| *kept == key) {
+                    kept.2 = true;
+                } else {
+                    lru.pieces.push_back((key, piece, true));
+                }
             }
             lru.trim();
         }
