@@ -229,6 +229,14 @@ impl Document {
         }
     }
 
+    /// What the pages are drawn on.
+    pub(crate) fn paper(&self) -> vello::peniko::Color {
+        match &self.content {
+            Content::Pdf(_) => vello::peniko::Color::WHITE,
+            Content::Laid(laid) => laid.color(),
+        }
+    }
+
     /// Draws a page into a scene measured in points, with the page's top left corner at the
     /// origin and y pointing down. The paper itself is not drawn.
     ///

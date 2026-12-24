@@ -59,10 +59,12 @@ pub(crate) struct Coverage {
     spare_bands: Vec<Band>,
     previous: Option<(u32, f64, f64, Option<usize>)>,
     pub white: bool,
+    /// The RGBA pixels pages are drawn on.
+    pub paper: [u8; 4],
 }
 
 impl Coverage {
-    /// Whether the viewport background should clear to paper white (only valid
+    /// Whether the viewport background should clear to `paper` (only valid
     /// when a single simple page covers more than half the viewport and its
     /// coverage paints the surrounding gray margins).
     pub fn white_clear(&self) -> bool {
@@ -78,11 +80,12 @@ impl Coverage {
         }
     }
 
-    /// Prepare fresh, uncached bands covering `(0, 0)..(w, h)` on white paper
+    /// Prepare fresh, uncached bands covering `(0, 0)..(w, h)` on `color` paper
     /// for a standalone snapshot, reusing existing band allocations across tall
     /// and short renders without dropping warmed bands.
-    pub fn reset_snapshot(&mut self, w: u32, h: u32) {
+    pub fn reset_snapshot(&mut self, w: u32, h: u32, color: Color) {
         self.size = (w, h);
+        self.paper = color.to_rgba8().to_u8_array();
         self.complex.clear();
         self.white = true;
         self.previous = None;
@@ -109,6 +112,7 @@ impl Coverage {
     pub fn reset(&mut self, request: &crate::build::Request) {
         let (w, h) = request.size;
         self.size = (w, h);
+        self.paper = request.paper.to_rgba8().to_u8_array();
         self.complex.clear();
         let viewport = Rect::new(0., 0., w.into(), h.into());
         // When paper is the clear color, a simple page paints the gap itself.
@@ -1009,6 +1013,7 @@ impl Rasterizer {
         let (w, _h) = out.size;
         let onto = Affine::translate(paper.origin().to_vec2()) * Affine::scale(zoom);
         let white = out.white;
+        let [r, g, b, _] = out.paper;
         let needs_drawing = |band: &Band| {
             !band.cached
                 && (white
@@ -1389,7 +1394,7 @@ impl Rasterizer {
             let sheet = shift.transform_rect_bbox(paper);
 
             if white {
-                // Clear to paper white and shade just the exposed margins.
+                // Clear to the paper and shade just the exposed margins.
                 let rect = Rect::new(0., 0., f64::from(w), f64::from(band.size.1));
                 if !sheet.contains_rect(rect) {
                     let cutout = rect.path_elements(0.).chain(sheet.path_elements(0.));
@@ -1406,7 +1411,7 @@ impl Rasterizer {
             } else {
                 band.generator
                     .generate_filled_rect_fast(&sheet, &mut band.storage, None);
-                band.emit(Color::WHITE);
+                band.emit(Color::from_rgb8(r, g, b));
             }
             let first = band.runs.len();
             let mut clips = Vec::new();
@@ -1683,7 +1688,7 @@ mod tests {
         // `glyphs.hinted` (not `glyphs.unhinted`). Then also insert ONLY the
         // first glyph into `glyphs.unhinted` so a buggy fast path that only
         // checks `page.glyph_keys.first()` would skip refitting after eviction.
-        cov.reset_snapshot(400, 800);
+        cov.reset_snapshot(400, 800, Color::WHITE);
         p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, 2.0);
         assert!(cov.bands.iter().any(|b| !b.runs.is_empty()));
         glyphs.ensure_outline(&p0.0, 0, 0);
@@ -1704,7 +1709,7 @@ mod tests {
 
         // Revisiting page 0 at its previously fitted zoom must re-populate any
         // evicted hinted outlines instead of panicking in `get_outline`.
-        cov.reset_snapshot(400, 800);
+        cov.reset_snapshot(400, 800, Color::WHITE);
         p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, 2.0);
         assert!(cov.bands.iter().any(|b| !b.runs.is_empty()));
     }
@@ -1758,7 +1763,7 @@ mod tests {
         for step in 0..40 {
             let zoom = 1.0 + step as f64 * 0.015;
             let paper = Rect::new(0., 0., 900. * zoom, 800. * zoom);
-            cov.reset_snapshot(1024, 1024);
+            cov.reset_snapshot(1024, 1024, Color::WHITE);
             p0.1.page(&mut cov, &p0.0, &mut glyphs, paper, zoom);
             let actual: usize = glyphs
                 .base_table

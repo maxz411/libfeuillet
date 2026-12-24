@@ -262,6 +262,7 @@ impl<T> Viewport<T> {
             origin: self.origin(),
             size: self.size,
             zoom: self.zoom,
+            paper: self.document.paper(),
             visible: visible.map(|i| (i, self.place(&self.pages[i]))).collect(),
         };
         let document = &self.document;
@@ -473,7 +474,7 @@ impl Viewer {
                     scene.fill(
                         Fill::NonZero,
                         Affine::IDENTITY,
-                        Color::WHITE,
+                        self.document.paper(),
                         None,
                         &shifted,
                     );
@@ -584,7 +585,8 @@ impl Viewer {
         if !complex.is_empty() {
             let mut scene = Scene::new();
             for &(index, paper) in complex {
-                scene.fill(Fill::NonZero, Affine::IDENTITY, Color::WHITE, None, &paper);
+                let color = self.document.paper();
+                scene.fill(Fill::NonZero, Affine::IDENTITY, color, None, &paper);
                 let onto = Affine::translate(paper.origin().to_vec2()) * Affine::scale(zoom);
                 if let Content::Laid(laid) = &self.document.content {
                     let visible =

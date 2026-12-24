@@ -4,11 +4,12 @@ use crate::{
     Action, Annotation, CancelToken, DecryptionError, Destination, Document, Edit, EditError,
     Format, HitTester, Kind, LayoutOptions, LoadPdfError, Location, Margins, ObjectIdentifier,
     OpenError, OpenOptions, OutlineEntry, PartKind, PixelFormat, RenderTarget, Renderer, Resources,
-    Snapshot, SnapshotError, TextLine,
+    Snapshot, SnapshotError, TextLine, Theme,
     kurbo::{Point, Rect, Size},
 };
 use std::{
     ffi::{c_int, c_void},
+    mem::MaybeUninit,
     panic::{AssertUnwindSafe, catch_unwind},
     ptr::null_mut,
 };
@@ -913,6 +914,53 @@ extern "C" fn feuillet_layout(doc: Option<&Document>, layout: Option<&mut Feuill
         *layout = options.into();
     }
     true
+}
+
+#[repr(C)]
+#[derive(Clone, Copy)]
+struct FeuilletTheme {
+    paper: u32,
+    text: u32,
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_theme(
+    doc: Option<&Document>,
+    theme: Option<&mut MaybeUninit<FeuilletTheme>>,
+) -> bool {
+    let Some(shown) = doc.and_then(Document::theme) else {
+        return false;
+    };
+    let rgb = |[r, g, b]: [u8; 3]| u32::from_be_bytes([0, r, g, b]);
+    if let Some(theme) = theme {
+        theme.write(FeuilletTheme {
+            paper: rgb(shown.paper),
+            text: rgb(shown.text),
+        });
+    }
+    true
+}
+
+#[unsafe(no_mangle)]
+extern "C" fn feuillet_themed(
+    doc: Option<&Document>,
+    theme: Option<&FeuilletTheme>,
+) -> *mut Document {
+    let rgb = |color: u32| {
+        let [_, r, g, b] = color.to_be_bytes();
+        [r, g, b]
+    };
+    catch_unwind(AssertUnwindSafe(|| {
+        doc?.themed(theme.map(|theme| Theme {
+            paper: rgb(theme.paper),
+            text: rgb(theme.text),
+        }))
+        .map(Box::new)
+        .map(Box::into_raw)
+    }))
+    .ok()
+    .flatten()
+    .unwrap_or(null_mut())
 }
 
 #[unsafe(no_mangle)]

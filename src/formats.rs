@@ -13,6 +13,7 @@ use feuillet_page::{
 
 use crate::document::Content;
 use crate::laid::Laid;
+use crate::theme::Theme;
 use crate::{DecryptionError, Document, LoadPdfError};
 
 /// How to open a file. The default detects the format, gives no password and
@@ -76,7 +77,7 @@ impl Document {
     /// doesn't read itself. `bytes` is the file it was opened from, which
     /// [`Document::carry`] compares for Markdown.
     pub fn from_source(source: Arc<dyn Source>, bytes: Arc<[u8]>) -> Self {
-        Self::from_laid(Laid::new(source, bytes, Arc::default()))
+        Self::from_laid(Laid::new(source, bytes, Arc::default(), None))
     }
 
     /// The file's format.
@@ -152,6 +153,32 @@ impl Document {
         }
     }
 
+    /// The colors an EPUB or Markdown document is drawn in, or `None` for
+    /// black on white with the document's own colors.
+    pub fn theme(&self) -> Option<Theme> {
+        match &self.content {
+            Content::Pdf(_) => None,
+            Content::Laid(laid) => laid.theme,
+        }
+    }
+
+    /// The same EPUB or Markdown document drawn in other colors, on the same
+    /// pages: nothing is laid out again. Documents
+    /// [relaid](Document::relaid) from it have them too. `None` exactly when
+    /// [`Document::layout`] is. This document stays as it is.
+    pub fn themed(&self, theme: Option<Theme>) -> Option<Self> {
+        self.layout()?;
+        let Content::Laid(laid) = &self.content else {
+            return None;
+        };
+        Some(Self::from_laid(Laid::new(
+            laid.source.clone(),
+            laid.bytes.clone(),
+            laid.shared.clone(),
+            theme,
+        )))
+    }
+
     /// The same EPUB or Markdown document on other pages, sharing what was
     /// parsed. `None` exactly when [`Document::layout`] is. The new document
     /// is independent of this one, which stays as it is.
@@ -169,6 +196,7 @@ impl Document {
             source,
             laid.bytes.clone(),
             laid.shared.clone(),
+            laid.theme,
         )))
     }
 
@@ -193,6 +221,7 @@ impl Document {
             source,
             laid.bytes.clone(),
             laid.shared.clone(),
+            laid.theme,
         )))
     }
 

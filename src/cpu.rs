@@ -209,7 +209,7 @@ impl CpuViewer {
                                 );
                                 ctx.take_current_state();
                                 ctx.reset_mask();
-                                ctx.set_paint(Color::WHITE);
+                                ctx.set_paint(laid.color());
                                 ctx.fill_rect(&shifted_paper);
                                 let to_device = Affine::translate(shifted_paper.origin().to_vec2())
                                     * Affine::scale(zoom);
@@ -243,7 +243,11 @@ impl CpuViewer {
             #[cfg(not(target_arch = "wasm32"))]
             use rayon::prelude::*;
             let bands = &self.coverage.bands;
-            let white = self.coverage.white_clear();
+            let background = if self.coverage.white_clear() {
+                self.coverage.paper
+            } else {
+                [82, 82, 82, 255]
+            };
             let paint = |(i, pixels): (usize, &mut [[u8; 4]])| {
                 let first = i * ROWS;
                 let start = first.max(dirty.start);
@@ -253,11 +257,7 @@ impl CpuViewer {
                 }
                 let pixels = &mut pixels[(start - first) * w..(end - first) * w];
                 if clear {
-                    if white {
-                        bytemuck::cast_slice_mut::<_, u8>(pixels).fill(255);
-                    } else {
-                        pixels.fill([82, 82, 82, 255]);
-                    }
+                    fill(pixels, background);
                 }
                 let y = start as i32;
                 for band in bands[i..].iter().take(2) {
@@ -631,13 +631,21 @@ fn blit_rgba_to_strided(
     }
 }
 
-fn fill_white_rows(chunk: &mut [[u8; 4]], width: usize, stride_px: usize) {
+fn fill_rows(chunk: &mut [[u8; 4]], color: [u8; 4], width: usize, stride_px: usize) {
     if stride_px == width {
-        bytemuck::cast_slice_mut::<_, u8>(chunk).fill(255);
+        fill(chunk, color);
     } else {
         for row in chunk.chunks_mut(stride_px) {
-            row[..width].fill([255, 255, 255, 255]);
+            fill(&mut row[..width], color);
         }
+    }
+}
+
+fn fill(pixels: &mut [[u8; 4]], color: [u8; 4]) {
+    if color == [255; 4] {
+        bytemuck::cast_slice_mut::<_, u8>(pixels).fill(255);
+    } else {
+        pixels.fill(color);
     }
 }
 
@@ -650,7 +658,7 @@ fn compose_simple_into(
         &mut Coverage,
     ),
     (width, height): (u16, u16),
-    paper: Rect,
+    (paper, color): (Rect, Color),
     scale: f64,
     dst: &mut [u8],
     stride: usize,
@@ -658,7 +666,7 @@ fn compose_simple_into(
     cancel: Option<&CancelToken>,
 ) -> Result<(), SnapshotError> {
     let cancel_ref = cancel.map(|c| c.0.as_ref());
-    coverage.reset_snapshot(u32::from(width), u32::from(height));
+    coverage.reset_snapshot(u32::from(width), u32::from(height), color);
     if !rasterizer.page_with_hinting_cancellable(
         coverage, built_page, glyphs, paper, scale, false, cancel_ref,
     ) {
@@ -667,6 +675,10 @@ fn compose_simple_into(
     let w = usize::from(width);
     let stride_px = stride / 4;
     let bgra = format == PixelFormat::Bgra8;
+    let mut color = coverage.paper;
+    if bgra {
+        color.swap(0, 2);
+    }
     let bands = &coverage.bands;
     let chunk_elems = stride_px * ROWS;
     let dst_pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst);
@@ -684,7 +696,7 @@ fn compose_simple_into(
                         if is_cancelled(cancel) {
                             return;
                         }
-                        fill_white_rows(chunk, w, stride_px);
+                        fill_rows(chunk, color, w, stride_px);
                         compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
                     });
             });
@@ -693,7 +705,7 @@ fn compose_simple_into(
                 if is_cancelled(cancel) {
                     return Err(SnapshotError::Cancelled);
                 }
-                fill_white_rows(chunk, w, stride_px);
+                fill_rows(chunk, color, w, stride_px);
                 compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
             }
         }
@@ -704,7 +716,7 @@ fn compose_simple_into(
             if is_cancelled(cancel) {
                 return Err(SnapshotError::Cancelled);
             }
-            fill_white_rows(chunk, w, stride_px);
+            fill_rows(chunk, color, w, stride_px);
             compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
         }
     }
@@ -910,9 +922,7 @@ impl Renderer {
     /// points. Empty for a page that isn't laid out here.
     pub fn parts(&self, page: usize) -> Vec<Part> {
         match &self.content {
-            RendererContent::Laid(laid) if page < laid.source.page_count() => {
-                laid.source.parts(page)
-            }
+            RendererContent::Laid(laid) if page < laid.source.page_count() => laid.parts(page),
             _ => Vec::new(),
         }
     }
@@ -947,7 +957,7 @@ impl Renderer {
         let visible = Rect::new(0., 0., f64::from(width), f64::from(height));
         laid.new_frame();
         laid.paint_list(
-            &laid.source.ink(index),
+            &laid.ink(index).ops,
             ctx,
             to_device,
             laid.paper(index, to_device),
@@ -1117,7 +1127,7 @@ fn laid_render_direct(
             compose_simple_into(
                 (page, rasterizer, &mut state.glyphs, &mut coverage),
                 (width, height),
-                paper,
+                (paper, laid.color()),
                 scale,
                 dst,
                 stride,
@@ -1148,7 +1158,7 @@ fn laid_render_direct(
                 dst,
                 stride,
                 format,
-                Color::WHITE,
+                laid.color(),
                 cancel,
             )
         }
@@ -1466,7 +1476,7 @@ impl PdfRenderer {
             return compose_simple_into(
                 (built_page, rasterizer, glyphs, &mut coverage),
                 (geom.width, geom.height),
-                paper,
+                (paper, Color::WHITE),
                 geom.scale,
                 dst,
                 stride,

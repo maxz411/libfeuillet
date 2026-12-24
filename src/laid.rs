@@ -4,7 +4,7 @@ use std::collections::VecDeque;
 use std::sync::{Arc, Mutex, OnceLock};
 
 use feuillet_page::{
-    DisplayList, GlyphRun, ImageOp, Op, PathPaint, PixelRect, Raster, RunGlyph, Source,
+    DisplayList, GlyphRun, ImageOp, Op, Part, PathPaint, PixelRect, Raster, RunGlyph, Source,
 };
 use hayro::vello_cpu::{
     Image as CpuImage, ImageSource, PixelMetadata, Pixmap, RenderContext,
@@ -22,6 +22,7 @@ use crate::cache::SnapshotCache;
 use crate::coverage::GlyphCache;
 use crate::device::{HINTED_SIZES, UNITS_PER_EM};
 use crate::fonts::{Faces, FontGlyph};
+use crate::theme::Theme;
 
 /// What documents relaid from one file share: opened fonts and decoded
 /// pixels.
@@ -39,6 +40,7 @@ pub(crate) struct Laid {
     /// The file as opened.
     pub bytes: Arc<[u8]>,
     pub shared: Arc<Shared>,
+    pub theme: Option<Theme>,
     drawings: Mutex<VecDeque<(usize, Arc<DisplayList>)>>,
     outlines: Mutex<OutlineMap>,
     pub snapshots: SnapshotCache,
@@ -72,11 +74,17 @@ pub(crate) fn whole(paper: Rect) -> Rect {
 }
 
 impl Laid {
-    pub(crate) fn new(source: Arc<dyn Source>, bytes: Arc<[u8]>, shared: Arc<Shared>) -> Self {
+    pub(crate) fn new(
+        source: Arc<dyn Source>,
+        bytes: Arc<[u8]>,
+        shared: Arc<Shared>,
+        theme: Option<Theme>,
+    ) -> Self {
         Self {
             source,
             bytes,
             shared,
+            theme,
             drawings: Mutex::default(),
             outlines: Mutex::default(),
             snapshots: SnapshotCache::default(),
@@ -94,7 +102,11 @@ impl Laid {
             drawings.push_back(entry);
             return list;
         }
-        let list = Arc::new(self.source.drawing(page));
+        let list = self.source.drawing(page);
+        let list = Arc::new(match self.theme {
+            Some(theme) => theme.list(list),
+            None => list,
+        });
         if let Ok(mut drawings) = self.drawings.lock() {
             if drawings.len() >= MAX_DRAWINGS {
                 drawings.pop_front();
@@ -102,6 +114,34 @@ impl Laid {
             drawings.push_back((page, list.clone()));
         }
         list
+    }
+
+    /// What pages are drawn on.
+    pub(crate) fn color(&self) -> Color {
+        self.theme.map_or(Color::WHITE, |theme| {
+            let [r, g, b] = theme.paper;
+            Color::from_rgb8(r, g, b)
+        })
+    }
+
+    /// What a page draws in front of its backgrounds and borders.
+    pub(crate) fn ink(&self, page: usize) -> DisplayList {
+        let list = self.source.ink(page);
+        match self.theme {
+            Some(theme) => theme.list(list),
+            None => list,
+        }
+    }
+
+    /// The parts of a page that a new layout moves.
+    pub(crate) fn parts(&self, page: usize) -> Vec<Part> {
+        let mut parts = self.source.parts(page);
+        if let Some(theme) = self.theme {
+            for part in &mut parts {
+                *part = theme.part(*part);
+            }
+        }
+        parts
     }
 
     /// Starts drawing a frame, or a snapshot or scene of one page.
@@ -133,13 +173,13 @@ impl Laid {
         paper: Rect,
         visible: Rect,
     ) {
-        self.paint_list(&self.drawing(page), canvas, to_device, paper, visible);
+        self.paint_list(&self.drawing(page).ops, canvas, to_device, paper, visible);
     }
 
-    /// Draws a display list as [`Laid::paint`] does a page's.
+    /// Draws a display list's ops as [`Laid::paint`] does a page's.
     pub(crate) fn paint_list(
         &self,
-        list: &DisplayList,
+        ops: &[Op],
         canvas: &mut impl Canvas,
         to_device: Affine,
         paper: Rect,
@@ -149,7 +189,7 @@ impl Laid {
         // Clips the list opens, so that one it doesn't close, or closes
         // twice, can't undo the page's.
         let mut depth = 0usize;
-        for op in &list.ops {
+        for op in ops {
             match op {
                 Op::Glyphs(run) => self.paint_run(run, canvas, to_device),
                 Op::Rect { rect, color } => {
@@ -633,7 +673,12 @@ mod tests {
     /// `page_scene` do, nothing shows past the page's edge.
     #[test]
     fn paints_only_the_page() {
-        let laid = Laid::new(Arc::new(Spill), Arc::from([].as_slice()), Arc::default());
+        let laid = Laid::new(
+            Arc::new(Spill),
+            Arc::from([].as_slice()),
+            Arc::default(),
+            None,
+        );
         let mut guard = ContextGuard::checkout(200, 100);
         let (ctx, resources) = guard.parts();
         let paper = laid.paper(0, Affine::IDENTITY);

@@ -352,6 +352,7 @@ pub(crate) struct Request {
     pub visible: Vec<(usize, Rect)>,
     pub zoom: f64,
     pub origin: vello::kurbo::Vec2,
+    pub paper: Color,
 }
 
 pub(crate) enum Drawing {
