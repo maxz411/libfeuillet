@@ -116,6 +116,15 @@ impl Laid {
         list
     }
 
+    /// What a page draws, without the paper a theme gives it.
+    pub(crate) fn unpapered(&self, page: usize) -> DisplayList {
+        let list = self.source.drawing(page);
+        match self.theme {
+            Some(theme) => theme.list(list),
+            None => list,
+        }
+    }
+
     /// What a page draws in front of its backgrounds and borders.
     pub(crate) fn ink(&self, page: usize) -> DisplayList {
         let list = self.source.ink(page);

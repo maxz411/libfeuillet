@@ -164,12 +164,14 @@ impl Raster for Picture {
         self.raster.key() ^ (paper << 32 | text).wrapping_mul(0x5bd1_e995_9e37_79b9_85eb_ca87)
     }
 
+    /// Colors change before pixels are averaged: thin dark lines averaged
+    /// with white first would be fainter than ones in the theme's colors.
     fn max_reduction(&self) -> u32 {
-        self.raster.max_reduction()
+        1
     }
 
     fn render(&self, region: PixelRect, reduction: u32, out: &mut Vec<u8>) -> Option<(u32, u32)> {
-        let drawing = self.is_drawing()?;
+        let drawing = self.is_drawing().unwrap_or(false);
         let size = self.raster.render(region, reduction, out)?;
         let pixels = out.as_chunks_mut::<4>().0;
         if drawing {
