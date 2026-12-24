@@ -229,6 +229,14 @@ impl Document {
         }
     }
 
+    /// What the pages are drawn on.
+    pub(crate) fn paper(&self) -> vello::peniko::Color {
+        match &self.content {
+            Content::Pdf(_) => vello::peniko::Color::WHITE,
+            Content::Laid(laid) => laid.color(),
+        }
+    }
+
     /// Draws a page into a scene measured in points, with the page's top left corner at the
     /// origin and y pointing down. The paper itself is not drawn.
     ///
@@ -245,10 +253,8 @@ impl Document {
                 let to_device = Affine::scale(scale);
                 let visible = to_device.transform_rect_bbox(laid.source.page_size(page).to_rect());
                 laid.new_frame();
-                // After the paper, which a theme draws first.
-                let list = laid.drawing(page);
-                laid.paint_list(
-                    &list.ops[usize::from(laid.theme.is_some())..],
+                laid.paint(
+                    page,
                     &mut drawn,
                     to_device,
                     laid.paper(page, to_device),

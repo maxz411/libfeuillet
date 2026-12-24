@@ -104,7 +104,7 @@ impl Laid {
         }
         let list = self.source.drawing(page);
         let list = Arc::new(match self.theme {
-            Some(theme) => theme.page(list, self.source.page_size(page).to_rect()),
+            Some(theme) => theme.list(list),
             None => list,
         });
         if let Ok(mut drawings) = self.drawings.lock() {
@@ -114,6 +114,14 @@ impl Laid {
             drawings.push_back((page, list.clone()));
         }
         list
+    }
+
+    /// What pages are drawn on.
+    pub(crate) fn color(&self) -> Color {
+        self.theme.map_or(Color::WHITE, |theme| {
+            let [r, g, b] = theme.paper;
+            Color::from_rgb8(r, g, b)
+        })
     }
 
     /// What a page draws in front of its backgrounds and borders.

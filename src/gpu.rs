@@ -198,14 +198,14 @@ impl Compositor {
         }
         self.upload_buffers(device, queue, data.size)?;
         let mut encoder = device.create_command_encoder(&Default::default());
-        let gray = if white { 1. } else { 82. / 255. };
+        let [r, g, b] = if white {
+            let [r, g, b, _] = data.paper;
+            [r, g, b].map(|c| f64::from(c) / 255.)
+        } else {
+            [82. / 255.; 3]
+        };
         let load = if clear {
-            LoadOp::Clear(Color {
-                r: gray,
-                g: gray,
-                b: gray,
-                a: 1.,
-            })
+            LoadOp::Clear(Color { r, g, b, a: 1. })
         } else {
             LoadOp::Load
         };
@@ -266,7 +266,7 @@ impl Compositor {
         self.alpha.clear();
         if strip.is_none() {
             let bg = if white {
-                u32::from_le_bytes([255, 255, 255, 255])
+                u32::from_le_bytes(data.paper)
             } else {
                 u32::from_le_bytes([82, 82, 82, 255])
             };

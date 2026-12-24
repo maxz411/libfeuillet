@@ -2,7 +2,6 @@
 use std::collections::BTreeMap;
 use std::sync::{Arc, Mutex};
 
-use feuillet_page::kurbo::Rect;
 use feuillet_page::peniko::Color;
 use feuillet_page::{DisplayList, Op, Part, PartKind, PixelRect, Raster};
 
@@ -55,20 +54,6 @@ impl Theme {
         }
         let [r, g, b] = tinted(share).map(|c| c.clamp(0., 1.));
         Color::new([r, g, b, alpha])
-    }
-
-    /// A page's drawing on its paper, which is `page`.
-    pub(crate) fn page(&self, list: DisplayList, page: Rect) -> DisplayList {
-        let [r, g, b] = self.paper;
-        // Past the page's edges, where the renderer cuts it off, so that it
-        // covers their pixels whole.
-        let paper = Op::Rect {
-            rect: page.inflate(page.width(), page.height()),
-            color: Color::from_rgb8(r, g, b),
-        };
-        let mut list = self.list(list);
-        list.ops.insert(0, paper);
-        list
     }
 
     pub(crate) fn list(&self, mut list: DisplayList) -> DisplayList {
@@ -210,14 +195,14 @@ struct Table {
 const COLORED: f32 = 0.15;
 /// Grid points along each of red, green and blue.
 const GRID: usize = 33;
-static TABLE: Mutex<Option<Arc<Table>>> = Mutex::new(None);
+/// The tables of the themes used last.
+static TABLES: Mutex<Vec<Arc<Table>>> = Mutex::new(Vec::new());
+const MAX_TABLES: usize = 4;
 
 impl Table {
-    /// The table of the theme used last is kept.
     fn of(theme: Theme) -> Arc<Self> {
-        if let Ok(kept) = TABLE.lock()
-            && let Some(table) = &*kept
-            && table.theme == theme
+        if let Ok(kept) = TABLES.lock()
+            && let Some(table) = kept.iter().find(|table| table.theme == theme)
         {
             return table.clone();
         }
@@ -245,8 +230,11 @@ impl Table {
             })
             .collect();
         let table = Arc::new(table);
-        if let Ok(mut kept) = TABLE.lock() {
-            *kept = Some(table.clone());
+        if let Ok(mut kept) = TABLES.lock() {
+            if kept.len() >= MAX_TABLES {
+                kept.remove(0);
+            }
+            kept.push(table.clone());
         }
         table
     }

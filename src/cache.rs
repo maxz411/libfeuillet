@@ -922,7 +922,7 @@ mod tests {
         // Warm all 16 bands with heap allocations.
         {
             let mut cov = CoverageGuard::checkout();
-            cov.reset_snapshot(1024, tall_h);
+            cov.reset_snapshot(1024, tall_h, vello::peniko::Color::WHITE);
             assert_eq!(cov.bands.len(), tall_bands);
             for band in &mut cov.bands {
                 band.runs.push([0, 10, crate::coverage::SOLID, 0xFF0000FF]);
@@ -931,13 +931,13 @@ mod tests {
         // Short render (1 band) must not destroy the other 15 warmed bands.
         {
             let mut cov = CoverageGuard::checkout();
-            cov.reset_snapshot(1024, short_h);
+            cov.reset_snapshot(1024, short_h, vello::peniko::Color::WHITE);
             assert_eq!(cov.bands.len(), 1);
         }
         // Subsequent tall render gets all 16 warmed bands back with capacity intact.
         {
             let mut cov = CoverageGuard::checkout();
-            cov.reset_snapshot(1024, tall_h);
+            cov.reset_snapshot(1024, tall_h, vello::peniko::Color::WHITE);
             assert_eq!(cov.bands.len(), tall_bands);
             for (i, band) in cov.bands.iter().enumerate() {
                 assert!(
