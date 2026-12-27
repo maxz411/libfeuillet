@@ -185,6 +185,44 @@ fn a_block_picture_with_a_percentage_width_is_that_wide_and_centred() {
 }
 
 #[test]
+fn a_picture_with_a_percentage_width_leaves_its_table_s_other_columns_room() {
+    let half = |display: &Display| {
+        Node::Element(Element {
+            display: display.clone(),
+            style: style(|s| s.width = Length::Percent(50.)),
+            body: Body::Image(feuillet_flow::tree::Image {
+                source: "a.png".into(),
+                alt: String::new(),
+            }),
+            id: None,
+            link: None,
+            source: 0,
+        })
+    };
+    for display in [Display::Inline, Display::Block] {
+        let mut book = book(vec![vec![table(vec![row(vec![
+            cell(1, 1, vec![half(&display)]),
+            cell(1, 1, vec![half(&display)]),
+            cell(1, 1, vec![text("beside", 100)]),
+        ])])]]);
+        book.resources.insert("a.png".into(), png(1000, 100).into());
+        let source = lay_out(book, &options());
+        let [first, second] = pictures(&*source, 0)[..] else {
+            panic!("two pictures");
+        };
+        let layer = source.text(0);
+        let line = layer.lines.iter().find(|line| line.text == "beside");
+        let beside = line.expect("the text on one line").bounds;
+        // Each picture fills half of its column, and the text has the rest.
+        let column = second.x0 - first.x0;
+        assert!((first.width() - column / 2.).abs() < 0.5, "{first:?}");
+        assert!((second.width() - column / 2.).abs() < 0.5, "{second:?}");
+        assert!((beside.x0 - (second.x0 + column)).abs() < 0.5, "{beside:?}");
+        assert!(column > 80. && beside.x1 <= 280.5, "{column} {beside:?}");
+    }
+}
+
+#[test]
 fn locating_in_a_table_finds_the_highest_line_of_any_cell() {
     // The short cell sits in the middle of its row, below the long cell's
     // first line.
