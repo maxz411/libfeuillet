@@ -666,7 +666,7 @@ impl Builder {
             return;
         }
         self.flush_margin();
-        let Some(shaped) = paragraph.build(cx) else {
+        let Some(shaped) = paragraph.build(cx, true) else {
             paragraph.clear();
             return;
         };
@@ -909,46 +909,7 @@ impl Builder {
         // Collapsed borders: each grid edge drawn once, the wider winning.
         let edges = collapse.then(|| Edges::new(&grid, cx, style));
 
-        // Column widths from the cells' minimum and maximum content widths.
-        let mut min = vec![0f64; grid.columns];
-        let mut max = vec![0f64; grid.columns];
-        let mut measured = Vec::with_capacity(grid.cells.len());
-        for cell in &grid.cells {
-            if cx.stop.load(Ordering::Relaxed) {
-                return;
-            }
-            let insets = cell_insets(cx, cell, edges.as_ref(), space);
-            let (mut low, mut high) = intrinsic_cell(cx, cell.element, space);
-            if let Length::Px(_) | Length::Percent(_) = cell.element.style.width {
-                let width = cx.length(cell.element.style.width, space);
-                low = low.max(width);
-                high = high.max(width).max(low);
-            }
-            low += insets[1] + insets[3];
-            high += insets[1] + insets[3];
-            measured.push((low, high.max(low)));
-        }
-        let mut order: Vec<usize> = (0..grid.cells.len()).collect();
-        order.sort_by_key(|&index| grid.cells[index].columns);
-        for index in order {
-            let cell = &grid.cells[index];
-            let (low, high) = measured[index];
-            let columns = cell.column..cell.column + cell.columns;
-            let have_min: f64 = min[columns.clone()].iter().sum();
-            let have_max: f64 = max[columns.clone()].iter().sum();
-            let count = cell.columns as f64;
-            if low > have_min {
-                let extra = (low - have_min) / count;
-                min[columns.clone()].iter_mut().for_each(|w| *w += extra);
-            }
-            if high > have_max {
-                let extra = (high - have_max) / count;
-                max[columns.clone()].iter_mut().for_each(|w| *w += extra);
-            }
-        }
-        for (low, high) in min.iter().zip(max.iter_mut()) {
-            *high = high.max(*low);
-        }
+        let (min, max) = column_widths(cx, &grid, edges.as_ref(), space, space);
         let sum_min: f64 = min.iter().sum();
         let sum_max: f64 = max.iter().sum();
         let target = if explicit {
@@ -1490,7 +1451,7 @@ fn draw_marker(
             side
         }
         Marker::Text(text) => {
-            let mut paragraph = Paragraph::new(pending.style.clone(), f64::MAX, None);
+            let mut paragraph = Paragraph::new(pending.style.clone(), 0., None);
             let style = Style {
                 white_space: WhiteSpace::Pre,
                 text_indent: Length::Px(0.),
@@ -1499,7 +1460,7 @@ fn draw_marker(
             paragraph.style = Arc::new(style);
             paragraph.spans[0].style = paragraph.style.clone();
             paragraph.push_text(text, 0..0, 0);
-            let Some(shaped) = paragraph.build(cx) else {
+            let Some(shaped) = paragraph.build(cx, false) else {
                 return (edge, edge);
             };
             let Some(line) = shaped.layout.lines().next() else {
@@ -1548,6 +1509,7 @@ struct Span {
 /// A run of inline content gathered for parley.
 struct Paragraph {
     style: Arc<Style>,
+    /// The width available, which its lines wrap at and percentages are of.
     width: f64,
     text: String,
     /// `(paragraph byte, source byte, end of that text's source)` where the
@@ -1839,9 +1801,10 @@ impl Paragraph {
         found
     }
 
-    /// Shapes the paragraph and breaks its lines, in CSS pixels: the shapes
-    /// stay the same at every text size.
-    fn build(&mut self, cx: &mut Context) -> Option<Shaped> {
+    /// Shapes the paragraph and breaks its lines, only where it says so
+    /// unless they `wrap`, in CSS pixels: the shapes stay the same at every
+    /// text size.
+    fn build(&mut self, cx: &mut Context, wrap: bool) -> Option<Shaped> {
         if self.text.ends_with('\n')
             && self.text.len() > 1
             && !self.text[..self.text.len() - 1].ends_with('\n')
@@ -1894,7 +1857,7 @@ impl Paragraph {
             },
             AlignmentOptions::default(),
         );
-        let width = (self.width < f64::MAX / 2.).then_some((self.width / scale + FIT) as f32);
+        let width = wrap.then_some((self.width / scale + FIT) as f32);
         layout.break_all_lines(width);
         // Text shaped in the placeholder has no face; U+FFFC holds an
         // inline box's place.
@@ -1915,6 +1878,31 @@ impl Paragraph {
                 .store(true, std::sync::atomic::Ordering::Relaxed);
         }
         Some(Shaped { layout, shape })
+    }
+
+    /// The narrowest and widest its lines can be, in points; clears it.
+    fn measure(&mut self, cx: &mut Context) -> (f64, f64) {
+        let Some(mut shaped) = self.build(cx, false) else {
+            return (0., 0.);
+        };
+        let (mut min, max) = shaped.widths(cx.scale);
+        let shrinking = |object: &InlineObject| {
+            matches!(object.kind, InlineKind::Image(..))
+                && shrinks(&self.spans[object.span as usize].style)
+        };
+        if self.objects.iter().any(shrinking) {
+            for index in 0..self.objects.len() {
+                shaped.layout.edit_inline_box(index, |placed| {
+                    if shrinking(&self.objects[placed.id as usize]) {
+                        placed.width = 0.;
+                    }
+                });
+            }
+            min = shaped.widths(cx.scale).0;
+        }
+        shaped.keep(cx);
+        self.clear();
+        (min, max)
     }
 
     fn shape(&self, cx: &mut Context) -> Layout<u32> {
@@ -2622,114 +2610,86 @@ fn cell_insets(cx: &Context, cell: &GridCell, edges: Option<&Edges>, space: f64)
     [0, 1, 2, 3].map(|side| borders[side] + cx.length(style.padding[side], space))
 }
 
-/// A cell's minimum and maximum content widths, without its insets.
-fn intrinsic_cell(cx: &mut Context, element: &Element, space: f64) -> (f64, f64) {
-    match &element.body {
-        Body::Children(nodes) => intrinsic(cx, nodes, &element.style, space),
-        _ => (0., 0.),
-    }
-}
-
-/// The minimum and maximum content widths of a block's children.
-fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -> (f64, f64) {
-    let mut result = (0f64, 0f64);
-    let mut paragraph = Paragraph::new(style.clone(), f64::MAX, None);
-    let mut blocks = Vec::new();
-    for node in nodes {
-        gather_inline(cx, node, &mut paragraph, 0, &mut blocks);
-    }
-    if let Some(mut shaped) = paragraph.build(cx) {
-        let (mut min, max) = shaped.widths(cx.scale);
-        // A picture with a percentage width shrinks with its column.
-        let shrinks = |object: &InlineObject| {
-            let style = &paragraph.spans[object.span as usize].style;
-            matches!(object.kind, InlineKind::Image(..))
-                && matches!(style.width, Length::Percent(_))
-        };
-        if paragraph.objects.iter().any(shrinks) {
-            for index in 0..paragraph.objects.len() {
-                shaped.layout.edit_inline_box(index, |placed| {
-                    if shrinks(&paragraph.objects[placed.id as usize]) {
-                        placed.width = 0.;
-                    }
-                });
-            }
-            min = shaped.widths(cx.scale).0;
-        }
-        shaped.keep(cx);
-        let indent = cx.length(style.text_indent, space).max(0.);
-        result.0 = result.0.max(min + indent);
-        result.1 = result.1.max(max + indent);
-    }
-    for element in blocks {
-        let child = &element.style;
-        let extra = cx.length(child.margin[1], 0.)
-            + cx.length(child.margin[3], 0.)
-            + cx.px(child.border[1].width)
-            + cx.px(child.border[3].width)
-            + cx.length(child.padding[1], 0.)
-            + cx.length(child.padding[3], 0.);
-        let (low, high) = match (&element.body, &element.display) {
-            (Body::Image(image), _) => match cx.image(&image.source) {
-                Some(raster) => {
-                    let (w, _) = cx.image_size(child, raster.size(), f64::MAX, false);
-                    let low = if matches!(child.width, Length::Percent(_)) {
-                        0.
-                    } else {
-                        w
-                    };
-                    (low, w)
-                }
-                None => (0., 0.),
-            },
-            (Body::Children(children), Display::Table { .. }) => {
-                let grid = Grid::new(children);
-                let mut row_widths: HashMap<usize, (f64, f64)> = HashMap::new();
-                for cell in &grid.cells {
-                    let (low, high) = intrinsic_cell(cx, cell.element, space);
-                    let entry = row_widths.entry(cell.row).or_default();
-                    entry.0 += low;
-                    entry.1 += high;
-                }
-                row_widths
-                    .values()
-                    .fold((0f64, 0f64), |a, b| (a.0.max(b.0), a.1.max(b.1)))
-            }
-            (Body::Children(children), _) => intrinsic(cx, children, child, space),
-            (Body::Math(math), _)
-                if let Some(laid) = formula(cx, &math.tex, math.display, child) =>
-            {
-                (laid.width, laid.width)
-            }
-            (Body::Math(math), _) => {
-                let mut paragraph = Paragraph::new(child.clone(), f64::MAX, None);
-                let span = paragraph.open_source_span(0);
-                paragraph.push_text(&math.tex, 0..0, span);
-                paragraph
-                    .build(cx)
-                    .map_or((0., 0.), |shaped| shaped.widths(cx.scale))
-            }
-        };
-        let (low, high) = match child.width {
-            Length::Px(px) => {
-                let width = cx.px(px);
-                (width.max(low), width.max(low))
-            }
-            _ => (low, high),
-        };
-        result.0 = result.0.max(low + extra);
-        result.1 = result.1.max(high + extra);
-    }
-    result
-}
-
-/// Gathers inline content for measuring, setting block-level elements aside.
-fn gather_inline<'a>(
+/// The minimum and maximum widths of a table's columns, from its cells'.
+/// Percentages of the table's width are of `table`, or of 0 before that is
+/// known; `space` is the most it can be.
+fn column_widths(
     cx: &mut Context,
-    node: &'a Node,
+    grid: &Grid,
+    edges: Option<&Edges>,
+    space: f64,
+    table: f64,
+) -> (Vec<f64>, Vec<f64>) {
+    let mut min = vec![0f64; grid.columns];
+    let mut max = vec![0f64; grid.columns];
+    let mut measured = Vec::with_capacity(grid.cells.len());
+    for cell in &grid.cells {
+        if cx.stop.load(Ordering::Relaxed) {
+            return (min, max);
+        }
+        let insets = cell_insets(cx, cell, edges, table);
+        let (mut low, mut high) = match &cell.element.body {
+            Body::Children(nodes) => intrinsic(cx, nodes, &cell.element.style, space),
+            _ => (0., 0.),
+        };
+        if let Length::Px(_) | Length::Percent(_) = cell.element.style.width {
+            let width = cx.length(cell.element.style.width, table);
+            low = low.max(width);
+            high = high.max(width).max(low);
+        }
+        low += insets[1] + insets[3];
+        high += insets[1] + insets[3];
+        measured.push((low, high.max(low)));
+    }
+    let mut order: Vec<usize> = (0..grid.cells.len()).collect();
+    order.sort_by_key(|&index| grid.cells[index].columns);
+    for index in order {
+        let cell = &grid.cells[index];
+        let (low, high) = measured[index];
+        let columns = cell.column..cell.column + cell.columns;
+        let have_min: f64 = min[columns.clone()].iter().sum();
+        let have_max: f64 = max[columns.clone()].iter().sum();
+        let count = cell.columns as f64;
+        if low > have_min {
+            let extra = (low - have_min) / count;
+            min[columns.clone()].iter_mut().for_each(|w| *w += extra);
+        }
+        if high > have_max {
+            let extra = (high - have_max) / count;
+            max[columns.clone()].iter_mut().for_each(|w| *w += extra);
+        }
+    }
+    for (low, high) in min.iter().zip(max.iter_mut()) {
+        *high = high.max(*low);
+    }
+    (min, max)
+}
+
+/// The minimum and maximum content widths of a block's children, which have
+/// `space` at most.
+fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -> (f64, f64) {
+    let mut widths = (0., 0.);
+    let mut paragraph = Paragraph::new(style.clone(), space, None);
+    for node in nodes {
+        measure(cx, node, &mut paragraph, 0, &mut widths);
+    }
+    widen(&mut widths, paragraph.measure(cx));
+    widths
+}
+
+fn widen(widths: &mut (f64, f64), (low, high): (f64, f64)) {
+    widths.0 = widths.0.max(low);
+    widths.1 = widths.1.max(high);
+}
+
+/// Measures a node: a block ends the paragraph, which resumes after it, as
+/// when they are laid out.
+fn measure(
+    cx: &mut Context,
+    node: &Node,
     paragraph: &mut Paragraph,
     span: u32,
-    blocks: &mut Vec<&'a Element>,
+    widths: &mut (f64, f64),
 ) {
     match node {
         Node::Text(text) => paragraph.push_text(&text.text, text.source.clone(), span),
@@ -2739,7 +2699,7 @@ fn gather_inline<'a>(
             match &element.body {
                 Body::Children(children) => {
                     for child in children {
-                        gather_inline(cx, child, paragraph, span, blocks);
+                        measure(cx, child, paragraph, span, widths);
                     }
                 }
                 Body::Image(image) => match cx.image(&image.source) {
@@ -2772,8 +2732,71 @@ fn gather_inline<'a>(
                 },
             }
         }
-        Node::Element(element) => blocks.push(element),
+        Node::Element(element) => {
+            widen(widths, paragraph.measure(cx));
+            widen(widths, block_widths(cx, element, paragraph.width));
+        }
     }
+}
+
+/// A block's minimum and maximum widths, with its margins.
+fn block_widths(cx: &mut Context, element: &Element, space: f64) -> (f64, f64) {
+    let style = &element.style;
+    let mut shrinkable = false;
+    let (mut low, mut high) = match (&element.body, &element.display) {
+        (Body::Image(image), _) => match cx.image(&image.source) {
+            Some(raster) => {
+                shrinkable = shrinks(style);
+                let (w, _) = cx.image_size(style, raster.size(), f64::MAX, false);
+                (w, w)
+            }
+            None => {
+                let mut paragraph = Paragraph::new(style.clone(), space, None);
+                paragraph.push_text(&image.alt, 0..0, 0);
+                paragraph.measure(cx)
+            }
+        },
+        (Body::Children(children), Display::Table { collapse }) => {
+            let grid = Grid::new(children);
+            let edges = collapse.then(|| Edges::new(&grid, cx, style));
+            let (min, max) = column_widths(cx, &grid, edges.as_ref(), space, 0.);
+            (min.iter().sum(), max.iter().sum())
+        }
+        (Body::Children(children), _) => intrinsic(cx, children, style, space),
+        (Body::Math(math), _) => match formula(cx, &math.tex, math.display, style) {
+            Some(laid) => (laid.width, laid.width),
+            None => {
+                let mut paragraph = Paragraph::new(style.clone(), space, None);
+                let span = paragraph.open_source_span(0);
+                paragraph.push_text(&math.tex, 0..0, span);
+                paragraph.measure(cx)
+            }
+        },
+    };
+    if let Length::Px(px) = style.width {
+        low = low.max(cx.px(px));
+        high = low;
+    }
+    if let Length::Px(px) = style.max_width {
+        low = low.min(cx.px(px));
+        high = high.min(cx.px(px));
+    }
+    if shrinkable {
+        low = 0.;
+    }
+    let extra = cx.length(style.margin[1], 0.)
+        + cx.length(style.margin[3], 0.)
+        + cx.px(style.border[1].width)
+        + cx.px(style.border[3].width)
+        + cx.length(style.padding[1], 0.)
+        + cx.length(style.padding[3], 0.);
+    (low + extra, high + extra)
+}
+
+/// Whether a picture shrinks with its column: its width, or the most that
+/// can be, is a percentage.
+fn shrinks(style: &Style) -> bool {
+    matches!(style.width, Length::Percent(_)) || matches!(style.max_width, Length::Percent(_))
 }
 
 /// Whether a character is of a script that breaks lines without spaces:
