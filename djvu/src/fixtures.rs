@@ -487,11 +487,11 @@ pub fn build_sjbz(
 /// Builds a flat-color progressive IW44 layer (1 or 2 chunks) by coding ONLY the DC coefficient
 /// (`band 0, bucket 0, ci 0`) in every 32x32 block!
 ///
-/// With DC step = `0x1000` (4096) in slice 0, activating the DC coefficient sets it to
-/// `±(step + step/2) = ±6144` -> after `/64` precision reduction, `V = ±96`!
-/// - `y_sign = Some(false)` -> `V = +96` -> `Y = 224` (bright!)
-/// - `y_sign = Some(true)`  -> `V = -96` -> `Y = 32`  (dark!)
-/// - `y_sign = None`        -> `V = 0`   -> `Y = 128` (mid-gray!)
+/// With DC step = `0x4000` (16384) in slice 0, activating the DC coefficient sets it to
+/// `±(step + step/2) = ±24576` -> after `/64` precision reduction, `±384`, clamped to `-128..=127`!
+/// - `y_sign = Some(false)` -> `V = +127` -> `Y = 255` (bright!)
+/// - `y_sign = Some(true)`  -> `V = -128` -> `Y = 0`   (dark!)
+/// - `y_sign = None`        -> `V = 0`    -> `Y = 128` (mid-gray!)
 /// - Optional second progressive chunk (serial 1, 10 more slices -> next band 0 slice is slice 10)
 ///   refines the active DC coefficient by `±step/2`!
 pub fn build_dc_iw44_chunks(

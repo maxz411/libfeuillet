@@ -1,13 +1,21 @@
-//! Stylesheets, values and computed styles. simplecss parses selectors and
-//! declarations; the at-rules it skips, the values and the cascade are here.
+//! Stylesheets, values and computed styles. simplecss parses selectors; the
+//! at-rules, declarations, values and the cascade are here.
 
+use std::borrow::Cow;
 use std::sync::Arc;
 
 use feuillet_flow::tree::{
     Break, BreakInside, CellAlign, Direction, Family, FontStyle, Generic, Length, LineHeight,
     Marker, Rgba, Style, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
-use simplecss::Declaration;
+
+/// A property and its value, without comments and `!important`.
+#[derive(Clone)]
+pub struct Declaration<'a> {
+    pub name: Cow<'a, str>,
+    pub value: Cow<'a, str>,
+    pub important: bool,
+}
 
 /// A top-level piece of a stylesheet.
 pub enum Item<'a> {
@@ -187,8 +195,7 @@ pub fn media_applies(query: &str) -> bool {
 
 fn import_url(prelude: &str) -> Option<String> {
     let (url, rest) = if let Some(rest) = prelude.strip_prefix("url(") {
-        let end = rest.find(')')?;
-        (unquote(&rest[..end]), &rest[end + 1..])
+        url_token(rest)?
     } else if prelude.starts_with(['"', '\'']) {
         let end = string_end(prelude.as_bytes(), 0);
         (unquote(&prelude[..end]), &prelude[end..])
@@ -209,15 +216,28 @@ pub fn unquote(s: &str) -> &str {
     s
 }
 
+/// The URL, without its quotes, after a `url(`, and what follows its `)`.
+fn url_token(after: &str) -> Option<(&str, &str)> {
+    let start = after.len() - after.trim_start().len();
+    let from = if after[start..].starts_with(['"', '\'']) {
+        string_end(after.as_bytes(), start)
+    } else {
+        start
+    };
+    let end = from + after[from..].find(')')?;
+    Some((unquote(&after[..end]), &after[end + 1..]))
+}
+
 /// The URLs in a value, as written (`url(a.woff2) format("woff2")`).
 pub fn urls(value: &str) -> Vec<String> {
     let mut out = Vec::new();
     let mut rest = value;
     while let Some(at) = rest.to_ascii_lowercase().find("url(") {
-        let after = &rest[at + 4..];
-        let Some(end) = after.find(')') else { break };
-        out.push(unquote(&after[..end]).to_string());
-        rest = &after[end + 1..];
+        let Some((url, after)) = url_token(&rest[at + 4..]) else {
+            break;
+        };
+        out.push(url.to_string());
+        rest = after;
     }
     out
 }
@@ -228,26 +248,65 @@ pub fn declarations(text: &str) -> Vec<Declaration<'_>> {
     split_top(text, b';')
         .into_iter()
         .filter_map(|part| {
-            let mut part = part.trim();
-            while let Some(rest) = part.strip_prefix("/*") {
-                part = rest.find("*/").map_or("", |end| rest[end + 2..].trim());
-            }
-            let (name, value) = part.split_once(':')?;
-            let (name, mut value) = (name.trim(), value.trim());
-            let mut important = false;
-            if let Some(bang) = value.rfind('!')
-                && value[bang + 1..].trim().eq_ignore_ascii_case("important")
-            {
-                important = true;
-                value = value[..bang].trim();
-            }
-            (!name.is_empty() && !value.is_empty()).then_some(Declaration {
-                name,
-                value,
-                important,
+            Some(match without_comments(part) {
+                Cow::Borrowed(part) => {
+                    let (name, value, important) = declaration(part)?;
+                    Declaration {
+                        name: name.into(),
+                        value: value.into(),
+                        important,
+                    }
+                }
+                Cow::Owned(part) => {
+                    let (name, value, important) = declaration(&part)?;
+                    Declaration {
+                        name: name.to_string().into(),
+                        value: value.to_string().into(),
+                        important,
+                    }
+                }
             })
         })
         .collect()
+}
+
+/// The name and value of a declaration, and whether it is `!important`.
+fn declaration(text: &str) -> Option<(&str, &str, bool)> {
+    let (name, value) = text.split_once(':')?;
+    let (name, mut value) = (name.trim(), value.trim());
+    let mut important = false;
+    if let Some(bang) = value.rfind('!')
+        && value[bang + 1..].trim().eq_ignore_ascii_case("important")
+    {
+        important = true;
+        value = value[..bang].trim();
+    }
+    (!name.is_empty() && !value.is_empty()).then_some((name, value, important))
+}
+
+/// `text` with a space in place of each comment.
+fn without_comments(text: &str) -> Cow<'_, str> {
+    if !text.contains("/*") {
+        return text.into();
+    }
+    let bytes = text.as_bytes();
+    let mut out = String::new();
+    let mut start = 0;
+    let mut i = 0;
+    while i < bytes.len() {
+        let Some(end) = opaque_end(bytes, i) else {
+            i += 1;
+            continue;
+        };
+        if bytes[i] == b'/' {
+            out.push_str(&text[start..i]);
+            out.push(' ');
+            start = end;
+        }
+        i = end;
+    }
+    out.push_str(&text[start..]);
+    out.into()
 }
 
 /// The selectors and declarations of an ordinary rule.
@@ -465,7 +524,15 @@ pub fn color(value: &str, current: Rgba) -> Option<Rgba> {
         .or_else(|| lower.strip_prefix("hsl("))
     {
         let (args, alpha) = color_args(args)?;
-        let h = dimension(args[0])?.0.rem_euclid(360.) / 360.;
+        let (hue, unit) = dimension(args[0])?;
+        let turns = match unit.as_str() {
+            "" | "deg" => hue / 360.,
+            "grad" => hue / 400.,
+            "rad" => hue / std::f32::consts::TAU,
+            "turn" => hue,
+            _ => return None,
+        };
+        let h = turns.rem_euclid(1.);
         let s = (dimension(args[1])?.0 / 100.).clamp(0., 1.);
         let l = (dimension(args[2])?.0 / 100.).clamp(0., 1.);
         let q = if l < 0.5 { l * (1. + s) } else { l + s - l * s };
@@ -683,10 +750,10 @@ impl Computed {
             border_color: [None; 4],
         };
         for d in declarations.clone() {
-            c.apply(d.name, d.value, parent, true);
+            c.apply(&d.name, &d.value, parent, true);
         }
         for d in declarations {
-            c.apply(d.name, d.value, parent, false);
+            c.apply(&d.name, &d.value, parent, false);
         }
         c.finish(parent);
         c
