@@ -186,35 +186,18 @@ pub fn render_region(
     let x = Axis::new(r, info.width as usize, reversed_x);
     let y = Axis::new(r, info.height as usize, reversed_y);
     let gamma = Gamma::for_page(info);
-    if info.rotation == Rotation::Rot0 {
-        composite_raw_region(
-            mask,
-            background,
-            foreground,
-            &gamma,
-            x,
-            y,
-            raw_x0,
-            raw_y0,
-            raw_w_out,
-            raw_h_out,
-            &mut out[..needed],
-        );
+    let turned = info.rotation != Rotation::Rot0;
+    let mut raw_rgba = Vec::new();
+    let target = if turned {
+        raw_rgba.resize(raw_w_out * raw_h_out * 4, 255);
+        &mut raw_rgba[..]
     } else {
-        let mut raw_rgba = vec![255u8; raw_w_out * raw_h_out * 4];
-        composite_raw_region(
-            mask,
-            background,
-            foreground,
-            &gamma,
-            x,
-            y,
-            raw_x0,
-            raw_y0,
-            raw_w_out,
-            raw_h_out,
-            &mut raw_rgba,
-        );
+        &mut out[..needed]
+    };
+    composite_raw_region(
+        mask, background, foreground, &gamma, x, y, raw_x0, raw_y0, raw_w_out, raw_h_out, target,
+    );
+    if turned {
         rotate_rgba_into(
             &raw_rgba,
             raw_w_out,
@@ -274,45 +257,21 @@ fn rotate_rgba_into(
     dw: usize,
     dh: usize,
 ) {
-    match rot {
-        Rotation::Rot0 => dst[..dw * dh * 4].copy_from_slice(&src[..dw * dh * 4]),
-        Rotation::Rot180 => {
-            for dy in 0..dh {
-                let sy = sh - 1 - dy;
-                for dx in 0..dw {
-                    let sx = sw - 1 - dx;
-                    let si = (sy * sw + sx) * 4;
-                    let di = (dy * dw + dx) * 4;
-                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                }
-            }
-        }
-        Rotation::Rot90Cw => {
-            for dy in 0..dh {
-                let sx = dy;
-                for dx in 0..dw {
-                    let sy = sh - 1 - dx;
-                    let si = (sy * sw + sx) * 4;
-                    let di = (dy * dw + dx) * 4;
-                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                }
-            }
-        }
-        Rotation::Rot90Ccw => {
-            for dy in 0..dh {
-                let sx = sw - 1 - dy;
-                for dx in 0..dw {
-                    let sy = dx;
-                    let si = (sy * sw + sx) * 4;
-                    let di = (dy * dw + dx) * 4;
-                    dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
-                }
-            }
+    for dy in 0..dh {
+        for dx in 0..dw {
+            let (sx, sy) = match rot {
+                Rotation::Rot0 => (dx, dy),
+                Rotation::Rot180 => (sw - 1 - dx, sh - 1 - dy),
+                Rotation::Rot90Cw => (dy, sh - 1 - dx),
+                Rotation::Rot90Ccw => (sw - 1 - dy, dx),
+            };
+            let si = (sy * sw + sx) * 4;
+            let di = (dy * dw + dx) * 4;
+            dst[di..di + 4].copy_from_slice(&src[si..si + 4]);
         }
     }
 }
 
-/// Decoded regional RGB slice of an IW44 layer with its effective scale relative to full page pixels.
 /// The cells of one raw axis: output pixel `k` covers raw pixels `bounds(k)`. Cells are
 /// `r` pixels wide and line up with the page's display edge, which is the raw edge at
 /// `len` when the rotation reverses this axis: then `off` shifts them so the partial cell
@@ -712,38 +671,6 @@ fn solid(c: [u8; 3], n: u32) -> [u64; 3] {
     c.map(|v| (u64::from(v) * u64::from(n)) << 16)
 }
 
-/// Calls `f` with the column (relative to the window) of every set bit of row `sy` in
-/// `[sx0, sx1)`.
-#[inline]
-fn for_each_set(
-    bits: &[u64],
-    row_words: usize,
-    sx0: usize,
-    sx1: usize,
-    sy: usize,
-    mut f: impl FnMut(usize),
-) {
-    let row = &bits[sy * row_words..(sy + 1) * row_words];
-    let mut word_index = sx0 >> 6;
-    while word_index << 6 < sx1 {
-        let base = word_index << 6;
-        let mut word = row[word_index];
-        // Keep only the bits in [sx0, sx1).
-        if base < sx0 {
-            word &= u64::MAX >> (sx0 - base);
-        }
-        if sx1 < base + 64 {
-            word &= !(u64::MAX >> (sx1 - base));
-        }
-        while word != 0 {
-            let bit = word.leading_zeros() as usize;
-            word &= !(1u64 << (63 - bit));
-            f(base + bit);
-        }
-        word_index += 1;
-    }
-}
-
 /// Calls `f` with each run `[a, b)` of set bits (or of clear ones, with `clear`) of row
 /// `sy` in `[sx0, sx1)`, columns relative to the window. A run across a word boundary
 /// comes in two parts.
@@ -846,7 +773,11 @@ fn composite_raw_region(
         if x.r == 1 {
             // Cells are pixels: paint each set bit.
             for j in 0..out_h {
-                for_each_set(&bits, row_words, 0, out_w, j, |i| put(out, i, j, ink));
+                for_each_run(&bits, row_words, (0, out_w), j, false, |a, b| {
+                    for i in a..b {
+                        put(out, i, j, ink)
+                    }
+                });
             }
             return;
         }

@@ -166,10 +166,6 @@ fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize, nodes: &mut usize) -> 
         return None;
     }
     *nodes -= 1;
-    skip_ws(bytes, pos);
-    if *pos >= bytes.len() {
-        return None;
-    }
     match bytes[*pos] {
         b'(' => {
             *pos += 1;
@@ -190,10 +186,6 @@ fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize, nodes: &mut usize) -> 
                 }
             }
             Some(SExpr::List(items))
-        }
-        b')' => {
-            *pos += 1;
-            None
         }
         b'"' => {
             *pos += 1;
@@ -236,14 +228,7 @@ fn parse_one(bytes: &[u8], pos: &mut usize, depth: usize, nodes: &mut usize) -> 
         }
         _ => {
             let start = *pos;
-            while *pos < bytes.len()
-                && !bytes[*pos].is_ascii_whitespace()
-                && bytes[*pos] != b'('
-                && bytes[*pos] != b')'
-                && bytes[*pos] != b'"'
-            {
-                *pos += 1;
-            }
+            skip_atom(bytes, pos);
             Some(SExpr::Symbol(
                 String::from_utf8_lossy(&bytes[start..*pos]).into_owned(),
             ))
@@ -366,9 +351,7 @@ where
                     hilite_color,
                 });
             }
-            _ => {
-                // Spec §8.3.4.2: unrecognized constructs are silently ignored.
-            }
+            _ => {}
         }
     }
 

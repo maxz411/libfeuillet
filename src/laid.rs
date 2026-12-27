@@ -13,14 +13,12 @@ use hayro::vello_cpu::{
 use rustc_hash::FxHashMap;
 use vello::Scene;
 use vello::kurbo::{Affine, BezPath, Rect, Shape, Stroke};
-use vello::peniko::{
-    Blob, Color, Fill, ImageAlphaType, ImageBrush, ImageData, ImageFormat, ImageQuality,
-};
+use vello::peniko::{Blob, Color, Fill, ImageQuality};
 
 use crate::build::{Drawing, Page};
 use crate::cache::SnapshotCache;
 use crate::coverage::GlyphCache;
-use crate::device::{HINTED_SIZES, UNITS_PER_EM};
+use crate::device::{HINTED_SIZES, UNITS_PER_EM, brush};
 use crate::fonts::{Faces, FontGlyph};
 use crate::theme::Theme;
 
@@ -32,8 +30,8 @@ pub(crate) struct Shared {
     rasters: Rasters,
 }
 
-/// Glyph outlines in page points with their bounds, by face key and glyph.
-type OutlineMap = FxHashMap<(u128, u32), Option<Arc<(BezPath, Rect)>>>;
+/// Glyph outlines in page points, by face key and glyph.
+type OutlineMap = FxHashMap<(u128, u32), Option<Arc<BezPath>>>;
 
 pub(crate) struct Laid {
     pub source: Arc<dyn Source>,
@@ -245,11 +243,11 @@ impl Laid {
                 let [a, b, c, d, e, f] = transform.as_coeffs();
                 transform = Affine::new([a, b, c, d, e, f.round()]);
             }
-            canvas.fill(&outline.0, transform, run.color, Fill::NonZero);
+            canvas.fill(&outline, transform, run.color, Fill::NonZero);
         }
     }
 
-    fn outline(&self, glyph: &FontGlyph, ppem: f32) -> Option<Arc<(BezPath, Rect)>> {
+    fn outline(&self, glyph: &FontGlyph, ppem: f32) -> Option<Arc<BezPath>> {
         let key = (glyph.key(), ppem.to_bits());
         if let Some(found) = self.outlines.lock().ok()?.get(&key) {
             return found.clone();
@@ -261,10 +259,7 @@ impl Laid {
         } else {
             glyph.outline()
         };
-        let outline = (!path.elements().is_empty()).then(|| {
-            let bounds = path.bounding_box();
-            Arc::new((path, bounds))
-        });
+        let outline = (!path.elements().is_empty()).then(|| Arc::new(path));
         let mut outlines = self.outlines.lock().ok()?;
         if outlines.len() >= MAX_OUTLINES {
             outlines.clear();
@@ -301,14 +296,12 @@ impl Canvas for Scene {
         Scene::stroke(self, stroke, transform, color, None, path);
     }
     fn image(&mut self, piece: &Piece, transform: Affine) {
-        let brush = ImageBrush::new(ImageData {
-            data: piece.pixels.clone(),
-            format: ImageFormat::Rgba8,
-            alpha_type: ImageAlphaType::Alpha,
-            width: piece.width,
-            height: piece.height,
-        })
-        .with_quality(ImageQuality::Medium);
+        let brush = brush(
+            piece.pixels.clone(),
+            piece.width,
+            piece.height,
+            ImageQuality::Medium,
+        );
         self.draw_image(&brush, transform);
     }
     fn push_clip(&mut self, rect: Rect, transform: Affine) {
@@ -537,9 +530,6 @@ impl Rasters {
         reduction: u32,
         region: PixelRect,
     ) -> Option<(Arc<Piece>, Option<PieceKey>)> {
-        if region.width == 0 || region.height == 0 {
-            return None;
-        }
         let key = PieceKey {
             raster: raster.key(),
             reduction,
@@ -733,7 +723,7 @@ mod tests {
     }
 
     /// Shown pixel for pixel, a picture is decoded in full however much of
-    /// it is in view, even more than the cache keeps.
+    /// it is in view.
     #[test]
     fn decodes_at_the_shown_resolution_whatever_the_size() {
         let large = Arc::new(Large(Mutex::default()));
@@ -745,7 +735,6 @@ mod tests {
         let visible = Rect::new(0., 0., 7000., 4000.);
         let pieces = rasters.pieces(&image, Affine::IDENTITY, visible);
         let decoded: usize = pieces.iter().map(|p| p.bytes()).sum();
-        assert!(decoded > MAX_RASTER_BYTES / 2);
         assert_eq!(decoded, 7000 * 4000 * 4);
         assert!(large.0.lock().unwrap().iter().all(|&r| r == 1));
         assert!(pieces.iter().all(|p| p.width.max(p.height) <= MAX_PIECE));

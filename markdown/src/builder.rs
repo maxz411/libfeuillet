@@ -11,7 +11,7 @@ use feuillet_flow::tree::{
     Body, Display, Element, Image, Length, Marker, Math, Node, Section, Style, Target, Text,
     TextAlign, VerticalAlign,
 };
-use feuillet_page::Resources;
+use feuillet_page::{Resources, scheme};
 use pulldown_cmark::{Alignment, BlockQuoteKind, Event, LinkType, Options, Parser, Tag, TagEnd};
 
 use crate::html::{self, Token, Tokenizer};
@@ -64,7 +64,6 @@ enum Kind {
     /// end of the Markdown element around it.
     Html {
         tag: String,
-        header: bool,
     },
 }
 
@@ -326,7 +325,7 @@ impl<'a> Builder<'a> {
                 self.push(Kind::Markdown, Display::ListItem(marker), style, start);
             }
             Tag::FootnoteDefinition(label) => {
-                let style = self.sheet.footnotes(&self.stack[0].style.clone());
+                let style = self.sheet.footnotes(&self.stack[0].style);
                 let style = self.sheet.plain(&style);
                 self.push(
                     Kind::Footnote {
@@ -409,15 +408,6 @@ impl<'a> Builder<'a> {
                 let style = self.sheet.strikethrough(&parent);
                 self.inline(style, start);
             }
-            Tag::Superscript | Tag::Subscript => {
-                let align = if matches!(tag, Tag::Superscript) {
-                    VerticalAlign::Super
-                } else {
-                    VerticalAlign::Sub
-                };
-                let style = self.sheet.shifted(&parent, align);
-                self.inline(style, start);
-            }
             Tag::Link {
                 link_type,
                 dest_url,
@@ -443,9 +433,12 @@ impl<'a> Builder<'a> {
             Tag::MetadataBlock(_) => self.in_metadata = true,
             // HTML blocks open nothing: their tags do.
             Tag::HtmlBlock => {}
-            Tag::DefinitionList | Tag::DefinitionListTitle | Tag::DefinitionListDefinition => {
-                let style = self.sheet.paragraph(&parent);
-                self.push(Kind::Markdown, Display::Block, style, start);
+            Tag::Superscript
+            | Tag::Subscript
+            | Tag::DefinitionList
+            | Tag::DefinitionListTitle
+            | Tag::DefinitionListDefinition => {
+                unreachable!("extensions build() doesn't enable")
             }
         }
     }
@@ -468,9 +461,6 @@ impl<'a> Builder<'a> {
 
     /// Closes the top element into its parent.
     fn close(&mut self) {
-        if self.stack.len() == 1 {
-            return;
-        }
         let mut frame = self.stack.pop().expect("more than the body");
         let caption = matches!(&frame.kind, Kind::Html { tag, .. } if tag == "caption");
         match frame.kind {
@@ -509,7 +499,6 @@ impl<'a> Builder<'a> {
                 });
                 return;
             }
-            Kind::Html { header: true, .. } => frame.display = Display::TableRow { header: true },
             _ => {}
         }
         if frame.flat {
@@ -517,7 +506,6 @@ impl<'a> Builder<'a> {
             self.top().children.extend(frame.captions);
             return;
         }
-        let captions = std::mem::take(&mut frame.captions);
         let element = Element {
             display: frame.display,
             style: frame.style,
@@ -531,7 +519,7 @@ impl<'a> Builder<'a> {
             self.top().captions.push(Node::Element(element));
             return;
         }
-        for node in captions {
+        for node in frame.captions {
             self.push_node(node);
         }
         self.push_node(Node::Element(element));
@@ -803,10 +791,10 @@ impl<'a> Builder<'a> {
                 let header = tag.name == "th";
                 if header
                     && let Some(Frame {
-                        kind: Kind::Html { tag, header },
+                        kind: Kind::Html { .. },
+                        display: Display::TableRow { header },
                         ..
                     }) = self.stack.last_mut()
-                    && tag == "tr"
                 {
                     *header = true;
                 }
@@ -845,7 +833,6 @@ impl<'a> Builder<'a> {
         self.push(
             Kind::Html {
                 tag: tag.name.clone(),
-                header: false,
             },
             display,
             style,
@@ -966,7 +953,7 @@ impl<'a> Builder<'a> {
             Node::Element(element) => element.source,
             _ => 0,
         };
-        let footnotes = self.sheet.footnotes(&self.stack[0].style.clone());
+        let footnotes = self.sheet.footnotes(&self.stack[0].style);
         let list = self.sheet.list(&footnotes, true);
         let list = Node::Element(Element {
             display: Display::Block,
@@ -1005,22 +992,8 @@ fn local_path(destination: &str) -> Option<String> {
     let end = destination.find(['?', '#']).unwrap_or(destination.len());
     // Checked once decoded: `%2F` is a slash to the host.
     let path = html::percent_decode(&destination[..end]);
-    if path.is_empty() || path.starts_with(['/', '\\']) {
+    if path.is_empty() || path.starts_with(['/', '\\']) || scheme(&path).is_some() {
         return None;
-    }
-    if let Some(colon) = path.find(':') {
-        // A scheme, or a drive letter.
-        let scheme = &path[..colon];
-        let is_scheme = scheme
-            .chars()
-            .next()
-            .is_some_and(|c| c.is_ascii_alphabetic())
-            && scheme
-                .chars()
-                .all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.'));
-        if is_scheme {
-            return None;
-        }
     }
     Some(path)
 }

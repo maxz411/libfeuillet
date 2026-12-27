@@ -318,13 +318,6 @@ impl<'a> ZpDecoder<'a> {
         self.overrun > 16
     }
 
-    /// Returns the number of bytes read from the input slice (clamped to `data.len()`).
-    #[inline]
-    #[allow(dead_code)]
-    pub fn bytes_consumed(&self) -> usize {
-        self.pos
-    }
-
     #[inline(always)]
     fn next_byte(&mut self) -> u8 {
         if let Some(&b) = self.data.get(self.pos) {
@@ -360,7 +353,7 @@ impl<'a> ZpDecoder<'a> {
     #[inline(always)]
     pub fn decode(&mut self, ctx: &mut u8) -> u8 {
         let k = *ctx as usize;
-        // All transitions in ZP_TABLE remain in 0..251, but clamp defensively if ever needed.
+        // Every transition in ZP_TABLE stays below 251.
         let st = ZP_TABLE[k];
         let z = self.a + st.delta as u32;
         if z <= self.fence {
@@ -466,38 +459,9 @@ impl ExactZpEncoder {
     }
 
     fn renorm(&mut self) {
-        // Invariant: decoder interval is [A, 0x10000) scaled into [lo, lo + (0x10000 - A)).
-        // Actually in ZpDecoder:
-        //   MPS: A' = Z, C' = C           => subinterval is [Z, 0x10000) => lo' = lo + (Z - A)
-        //   LPS: A' = A + (0x10000 - Z), C' = C + (0x10000 - Z)
-        //        => subinterval [A, Z) shifted up by (0x10000 - Z), width Z - A => lo' = lo
-        //   Renorm (while A >= 0x8000):
-        //     A' = 2A - 0x10000, C' = 2C - 0x10000 + next_bit
-        //     Notice C = lo + A (Wait: when C >= A, C - A is the offset inside [0, 0x10000 - A)!).
-        //     In renorm: C' - A' = 2(C - A) + next_bit!
-        //     And C = 0x10000 * (emitted prefix) + lo_rem + A!
-        //     Wait: at renorm, `lo` is the exact lower bound of `C` in [0, 0x10000), wait:
-        //     If C starts at `lo + A` (where `lo` in [0, 0x10000 - A)):
-        //       Wait: on MPS: `C >= Z` => `lo_new = lo + (Z - A)`, since `C = (lo + A) = (lo + Z - A) + A_old`?
-        //       Let's check directly: let `C_real = prefix + (lo + A) * 2^(-16 - emitted)`.
-        //       When MPS: `A_new = Z`, `C` unchanged => `lo_new = lo` (WAIT: `lo_new + A_new = lo + Z`!
-        //         Wait: `C` is unchanged, so `C_low` moves UP from `A` to `Z`!
-        //         If `lo` stores `C_min` (with `A <= C_min < 0x10000`):
-        //           Initially `A = 0, C_min = 0, C_max = 0x10000`.
-        //           MPS: `C_min` increases by `Z - A` (`C_min += Z - A`), `A = Z`.
-        //           LPS: `C_min` unchanged, `A = A + 0x10000 - Z`, wait: in decoder `C' = C + (0x10000 - Z)`,
-        //                so `C_min' = C_min + (0x10000 - Z)`? NO! `C_min` is the ACTUAL code stream value!
-        //                In decoder: `C_actual` is shifted: `C_new = C + 0x10000 - Z`, so
-        //                if `C` was in `[C_base, C_base + Z - A)`, then `C_new` is in `[C_base + 0x10000 - Z, C_base + 0x10000 - A)`.
-        //                Wait: `C_base` starts at `A`!
-        //                Let `base = 0` represent `C - A` (the offset of `C` above `A`, in `[0, 0x10000 - A)`).
-        //                Check MPS: `C >= Z` <=> `C - A >= Z - A`. New `C' - A' = C - Z = (C - A) - (Z - A)`!
-        //                  So `C - A` is in `[Z - A, 0x10000 - A)` -> `lo` increases by `Z - A`!
-        //                Check LPS: `C < Z` <=> `C - A < Z - A`. New `C' - A' = (C + 0x10000 - Z) - (A + 0x10000 - Z) = C - A`!
-        //                  So `C - A` is in `[0, Z - A)` -> `lo` is UNCHANGED!
-        //                Check Renorm (`A >= 0x8000`):
-        //                  `C' - A' = (2C - 0x10000 + bit) - (2A - 0x10000) = 2(C - A) + bit`!
-        //                  SO `lo` SIMPLY SHIFTS LEFT BY 1, EMITTING BIT 15 (WITH CARRY FROM BIT 16)!!
+        // `lo` is the code value's offset above `a`. Coding the more probable symbol raises it
+        // by `z - a` and the other leaves it. Renormalizing doubles it, emitting bit 15 with
+        // the carry from bit 16.
         while self.a >= 0x8000 {
             let carry = (self.lo >> 16) != 0;
             let bit = ((self.lo >> 15) & 1) as u8;
@@ -542,9 +506,8 @@ impl ExactZpEncoder {
     }
 
     pub fn finish(mut self) -> Vec<u8> {
-        // Choose a point strictly inside [lo, lo + (0x10000 - a)):
-        // Adding 0x8000 - (a / 2) is guaranteed < 0x10000 - a since a < 0x8000.
-        // Even simpler: flush 16 bits of `lo + ((0x10000 - a) >> 1)`!
+        // Flush the midpoint of the remaining interval [lo, lo + (0x10000 - a)): strictly
+        // inside it, since a < 0x8000.
         self.lo += ((0x10000 - self.a) >> 1) as u64;
         for _ in 0..16 {
             let carry = (self.lo >> 16) != 0;

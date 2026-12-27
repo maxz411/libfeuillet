@@ -87,7 +87,7 @@ pub fn page(
             } else {
                 read(&source)?
             };
-            let (w, h) = image_size(&bytes)?;
+            let (w, h) = feuillet_flow::image_size(&bytes)?;
             Some((w as f32, h as f32))
         })?;
     Some(FixedPage {
@@ -157,51 +157,4 @@ fn svg_size(dom: &Dom, svg: Id) -> Option<(f32, f32)> {
             .filter(|v| *v > 0.)
     };
     Some((number("width")?, number("height")?))
-}
-
-/// An encoded image's size in pixels, from its header: JPEG, PNG, GIF or
-/// WebP.
-pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
-    let be16 = |i: usize| Some(u16::from_be_bytes(bytes.get(i..i + 2)?.try_into().ok()?) as u32);
-    let le16 = |i: usize| Some(u16::from_le_bytes(bytes.get(i..i + 2)?.try_into().ok()?) as u32);
-    let be32 = |i: usize| Some(u32::from_be_bytes(bytes.get(i..i + 4)?.try_into().ok()?));
-    let le24 = |i: usize| {
-        let b = bytes.get(i..i + 3)?;
-        Some(u32::from(b[0]) | u32::from(b[1]) << 8 | u32::from(b[2]) << 16)
-    };
-    let size = if bytes.starts_with(b"\x89PNG\r\n\x1a\n") {
-        (be32(16)?, be32(20)?)
-    } else if bytes.starts_with(b"GIF8") {
-        (le16(6)?, le16(8)?)
-    } else if bytes.starts_with(b"RIFF") && bytes.get(8..12) == Some(b"WEBP") {
-        match bytes.get(12..16)? {
-            b"VP8 " => (le16(26)? & 0x3fff, le16(28)? & 0x3fff),
-            b"VP8L" => {
-                let b = bytes.get(21..25)?;
-                let bits = u32::from_le_bytes(b.try_into().ok()?);
-                ((bits & 0x3fff) + 1, ((bits >> 14) & 0x3fff) + 1)
-            }
-            b"VP8X" => (le24(24)? + 1, le24(27)? + 1),
-            _ => return None,
-        }
-    } else if bytes.starts_with(&[0xff, 0xd8]) {
-        let mut i = 2;
-        loop {
-            while bytes.get(i) == Some(&0xff) && bytes.get(i + 1) == Some(&0xff) {
-                i += 1;
-            }
-            if *bytes.get(i)? != 0xff {
-                return None;
-            }
-            let marker = *bytes.get(i + 1)?;
-            let length = be16(i + 2)? as usize;
-            if matches!(marker, 0xc0..=0xcf) && !matches!(marker, 0xc4 | 0xc8 | 0xcc) {
-                break (be16(i + 7)?, be16(i + 5)?);
-            }
-            i += 2 + length;
-        }
-    } else {
-        return None;
-    };
-    (size.0 > 0 && size.1 > 0).then_some(size)
 }

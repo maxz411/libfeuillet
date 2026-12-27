@@ -32,58 +32,46 @@ pub(crate) struct GlyphArena {
 }
 
 impl GlyphArena {
-    pub fn push_from_bytes(&mut self, width: u32, height: u32, pixels: &[u8], trim: bool) -> u32 {
-        if width == 0 || height == 0 {
-            let idx = self.glyphs.len() as u32;
+    /// Stores a bitmap without its empty edge rows and columns, and returns
+    /// `(dx, dy, glyph_index)`, where `(dx, dy)` is the top left of what is stored inside
+    /// the original `(width, height)` box.
+    pub fn push_from_bytes(&mut self, width: u32, height: u32, pixels: &[u8]) -> (i32, i32, u32) {
+        let w = width as usize;
+        let h = height as usize;
+        let idx = self.glyphs.len() as u32;
+
+        let mut x0 = w;
+        let mut y0 = h;
+        let mut x1 = 0usize;
+        let mut y1 = 0usize;
+        for y in 0..h {
+            let row = &pixels[y * w..(y + 1) * w];
+            for (x, &p) in row.iter().enumerate() {
+                if p != 0 {
+                    if x < x0 {
+                        x0 = x;
+                    }
+                    if x + 1 > x1 {
+                        x1 = x + 1;
+                    }
+                    if y < y0 {
+                        y0 = y;
+                    }
+                    if y + 1 > y1 {
+                        y1 = y + 1;
+                    }
+                }
+            }
+        }
+        if x0 >= x1 || y0 >= y1 {
             self.glyphs.push(GlyphEntry {
                 width: 0,
                 height: 0,
                 stride: 0,
                 offset: self.bits.len(),
             });
-            return idx;
+            return (0, 0, idx);
         }
-        let w = width as usize;
-        let h = height as usize;
-
-        let (x0, y0, x1, y1) = if trim {
-            let mut min_x = w;
-            let mut min_y = h;
-            let mut max_x = 0usize;
-            let mut max_y = 0usize;
-            for y in 0..h {
-                let row = &pixels[y * w..(y + 1) * w];
-                for (x, &p) in row.iter().enumerate() {
-                    if p != 0 {
-                        if x < min_x {
-                            min_x = x;
-                        }
-                        if x + 1 > max_x {
-                            max_x = x + 1;
-                        }
-                        if y < min_y {
-                            min_y = y;
-                        }
-                        if y + 1 > max_y {
-                            max_y = y + 1;
-                        }
-                    }
-                }
-            }
-            if min_x >= max_x || min_y >= max_y {
-                let idx = self.glyphs.len() as u32;
-                self.glyphs.push(GlyphEntry {
-                    width: 0,
-                    height: 0,
-                    stride: 0,
-                    offset: self.bits.len(),
-                });
-                return idx;
-            }
-            (min_x, min_y, max_x, max_y)
-        } else {
-            (0, 0, w, h)
-        };
 
         let tw = x1 - x0;
         let th = y1 - y0;
@@ -101,26 +89,13 @@ impl GlyphArena {
             }
         }
 
-        let idx = self.glyphs.len() as u32;
         self.glyphs.push(GlyphEntry {
             width: tw as u32,
             height: th as u32,
             stride: stride as u32,
             offset,
         });
-        idx
-    }
-
-    #[allow(dead_code)]
-    #[inline]
-    pub fn get_pixel(&self, entry: GlyphEntry, x: i32, y: i32) -> u8 {
-        if x < 0 || y < 0 || x >= entry.width as i32 || y >= entry.height as i32 {
-            return 0;
-        }
-        let ux = x as usize;
-        let uy = y as usize;
-        let byte = self.bits[entry.offset + uy * entry.stride as usize + (ux >> 3)];
-        (byte >> (7 - (ux & 7))) & 1
+        (x0 as i32, y0 as i32, idx)
     }
 }
 
@@ -173,18 +148,34 @@ pub(crate) struct Jb2Blit {
     pub y: i32,
     /// Index into either the shared dictionary (if `< shared_count`) or local arena.
     pub glyph_index: u32,
-    /// If true, `glyph_index` indexes `Jb2Mask::non_lib_arena` rather than the symbol library.
+    /// If true, `glyph_index` indexes `Jb2Mask::non_lib` rather than the symbol library.
     pub is_non_lib: bool,
     /// Whether this blit copies a symbol decoded earlier rather than one its own record
     /// decoded.
     pub copy: bool,
 }
 
+/// The part of a blit inside a region being rasterized.
+struct ClippedBlit<'a> {
+    /// The blit's place in the mask's order.
+    index: usize,
+    glyph: GlyphEntry,
+    arena: &'a GlyphArena,
+    /// Where the part starts in the glyph.
+    src_x0: usize,
+    src_y0: usize,
+    /// Where it goes in the region.
+    dst_x0: usize,
+    dst_y0: usize,
+    copy_w: usize,
+    copy_h: usize,
+}
+
 /// Decoded JB2 bitonal foreground mask (`Sjbz`).
 ///
 /// Designed to be compact and cacheable in a caller-owned LRU: stores the glyph
 /// bitmaps and blit list rather than a full uncompressed 600 dpi raster, and
-/// rasterizes arbitrary regions at any reduction factor on demand.
+/// rasterizes arbitrary regions on demand.
 #[derive(Debug, Clone)]
 pub struct Jb2Mask {
     width: u32,
@@ -267,6 +258,39 @@ impl Jb2Mask {
         }
     }
 
+    /// The blits that cover part of the region `[rx0..rx0+rw, ry0..ry0+rh)`, in order.
+    fn blits_in(
+        &self,
+        rx0: i32,
+        ry0: i32,
+        rw: usize,
+        rh: usize,
+    ) -> impl Iterator<Item = ClippedBlit<'_>> {
+        let rx1 = rx0 + rw as i32;
+        let ry1 = ry0 + rh as i32;
+        self.blits
+            .iter()
+            .enumerate()
+            .filter_map(move |(index, &blit)| {
+                let (arena, glyph) = self.resolve_glyph(blit)?;
+                let ix0 = blit.x.max(rx0);
+                let iy0 = blit.y.max(ry0);
+                let ix1 = (blit.x + glyph.width as i32).min(rx1);
+                let iy1 = (blit.y + glyph.height as i32).min(ry1);
+                (ix0 < ix1 && iy0 < iy1).then(|| ClippedBlit {
+                    index,
+                    glyph,
+                    arena,
+                    src_x0: (ix0 - blit.x) as usize,
+                    src_y0: (iy0 - blit.y) as usize,
+                    dst_x0: (ix0 - rx0) as usize,
+                    dst_y0: (iy0 - ry0) as usize,
+                    copy_w: (ix1 - ix0) as usize,
+                    copy_h: (iy1 - iy0) as usize,
+                })
+            })
+    }
+
     /// Rasterizes a raw-coordinate sub-rectangle `[rx0..rx1, ry0..ry1)` (top-left origin)
     /// into a tightly packed 1-bit-per-pixel mask (`u64` words per row, MSB-first bit 63..0).
     /// Returns `(row_words, bits)`.
@@ -279,38 +303,18 @@ impl Jb2Mask {
     ) -> (usize, Vec<u64>) {
         let row_words = rw.div_ceil(64);
         let mut bits = vec![0u64; row_words * rh];
-        if rw == 0 || rh == 0 {
-            return (row_words, bits);
-        }
-        let rx1 = rx0 + rw as i32;
-        let ry1 = ry0 + rh as i32;
-
-        for &blit in &self.blits {
-            let Some((arena, g)) = self.resolve_glyph(blit) else {
-                continue;
-            };
-            if g.width == 0 || g.height == 0 {
-                continue;
-            }
-            let gx0 = blit.x;
-            let gy0 = blit.y;
-            let gx1 = gx0 + g.width as i32;
-            let gy1 = gy0 + g.height as i32;
-            if gx1 <= rx0 || gx0 >= rx1 || gy1 <= ry0 || gy0 >= ry1 {
-                continue;
-            }
-
-            let ix0 = gx0.max(rx0);
-            let iy0 = gy0.max(ry0);
-            let ix1 = gx1.min(rx1);
-            let iy1 = gy1.min(ry1);
-
-            let src_x0 = (ix0 - gx0) as usize;
-            let src_y0 = (iy0 - gy0) as usize;
-            let dst_x0 = (ix0 - rx0) as usize;
-            let dst_y0 = (iy0 - ry0) as usize;
-            let copy_w = (ix1 - ix0) as usize;
-            let copy_h = (iy1 - iy0) as usize;
+        for ClippedBlit {
+            glyph: g,
+            arena,
+            src_x0,
+            src_y0,
+            dst_x0,
+            dst_y0,
+            copy_w,
+            copy_h,
+            ..
+        } in self.blits_in(rx0, ry0, rw, rh)
+        {
             let stride = g.stride as usize;
 
             for row in 0..copy_h {
@@ -375,39 +379,20 @@ impl Jb2Mask {
     ) {
         let len = rw * rh;
         ids[..len].fill(0);
-        if rw == 0 || rh == 0 {
-            return;
-        }
-        let rx1 = rx0 + rw as i32;
-        let ry1 = ry0 + rh as i32;
-
-        for (blit_idx, &blit) in self.blits.iter().enumerate() {
-            let Some((arena, g)) = self.resolve_glyph(blit) else {
-                continue;
-            };
-            if g.width == 0 || g.height == 0 {
-                continue;
-            }
-            let gx0 = blit.x;
-            let gy0 = blit.y;
-            let gx1 = gx0 + g.width as i32;
-            let gy1 = gy0 + g.height as i32;
-            if gx1 <= rx0 || gx0 >= rx1 || gy1 <= ry0 || gy0 >= ry1 {
-                continue;
-            }
-            let ix0 = gx0.max(rx0);
-            let iy0 = gy0.max(ry0);
-            let ix1 = gx1.min(rx1);
-            let iy1 = gy1.min(ry1);
-
-            let src_x0 = (ix0 - gx0) as usize;
-            let src_y0 = (iy0 - gy0) as usize;
-            let dst_x0 = (ix0 - rx0) as usize;
-            let dst_y0 = (iy0 - ry0) as usize;
-            let copy_w = (ix1 - ix0) as usize;
-            let copy_h = (iy1 - iy0) as usize;
+        for ClippedBlit {
+            index,
+            glyph: g,
+            arena,
+            src_x0,
+            src_y0,
+            dst_x0,
+            dst_y0,
+            copy_w,
+            copy_h,
+        } in self.blits_in(rx0, ry0, rw, rh)
+        {
             let stride = g.stride as usize;
-            let tag = (blit_idx as u32).saturating_add(1);
+            let tag = (index as u32).saturating_add(1);
 
             for row in 0..copy_h {
                 let src_row = &arena.bits
@@ -449,9 +434,9 @@ const CTX_SAME_LINE_COL: usize = 9;
 const CTX_SAME_LINE_ROW: usize = 10;
 const CTX_NEW_LINE_COL: usize = 11;
 const CTX_NEW_LINE_ROW: usize = 12;
-const CTX_COMMENT_LEN: usize = 13;
-const CTX_COMMENT_OCTET: usize = 14;
-const CTX_DICT_SIZE: usize = 15;
+pub(crate) const CTX_COMMENT_LEN: usize = 13;
+pub(crate) const CTX_COMMENT_OCTET: usize = 14;
+pub(crate) const CTX_DICT_SIZE: usize = 15;
 
 struct NumCoder {
     /// 1-based node indices (`0` = not yet allocated).
@@ -630,21 +615,7 @@ pub(crate) fn decode_sjbz(
 
 #[inline]
 fn median3(a: i32, b: i32, c: i32) -> i32 {
-    if a >= b {
-        if b >= c {
-            b
-        } else if a <= c {
-            a
-        } else {
-            c
-        }
-    } else if a >= c {
-        a
-    } else if b <= c {
-        b
-    } else {
-        c
-    }
+    a.clamp(b.min(c), b.max(c))
 }
 
 fn decode_direct_bitmap(
@@ -726,8 +697,7 @@ fn decode_refinement_bitmap(
     let dx_ref = ref_cx - cur_cx;
     let dy_ref = ref_cy - cur_cy;
 
-    // Unpack aligned reference window `(w + 2) x (h + 2)` with 1-pixel border once,
-    // replacing 7 `get_pixel` calls per pixel with 3 sliding shift registers.
+    // Unpack aligned reference window `(w + 2) x (h + 2)` with 1-pixel border once.
     let rstride = w + 2;
     ref_padded.clear();
     ref_padded.resize((h + 2) * rstride, 0);
@@ -859,7 +829,6 @@ fn decode_jb2_inner(
     let mut last_right: i32 = 1;
     let mut baseline = [img_h as i32; 3];
     let mut baseline_slot: usize = 0;
-    let mut line_sym_count: usize = 0;
 
     // Positions are worked out in `i64` and kept within `POSITION_LIMIT` of the image, far
     // outside any page, so the arithmetic on them and on the glyph rectangles they
@@ -869,7 +838,7 @@ fn decode_jb2_inner(
         |zp: &mut ZpDecoder<'_>, num: &mut NumCoder, w: i32, h: i32| -> Result<(i32, i32)> {
             let offset_type = zp.decode(&mut offset_type_ctx);
             let (w, h) = (i64::from(w), i64::from(h));
-            let (left, top, bottom, right) = if offset_type != 0 {
+            let (left, top) = if offset_type != 0 {
                 // FIRST (new line): relative to (first_left, first_bottom).
                 let dx = num.decode(zp, CTX_NEW_LINE_COL, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
                 let dy = num.decode(zp, CTX_NEW_LINE_ROW, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
@@ -882,17 +851,12 @@ fn decode_jb2_inner(
                 last_right = right;
                 baseline = [bottom, bottom, bottom];
                 baseline_slot = 1;
-                line_sym_count = 1;
-                (left, top, bottom, right)
+                (left, top)
             } else {
                 // PREVIOUS (same line): x relative to last_right, y relative to baseline median.
                 let dx = num.decode(zp, CTX_SAME_LINE_COL, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
                 let dy = num.decode(zp, CTX_SAME_LINE_ROW, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
-                let base_y = if line_sym_count < 3 {
-                    first_bottom
-                } else {
-                    median3(baseline[0], baseline[1], baseline[2])
-                };
+                let base_y = median3(baseline[0], baseline[1], baseline[2]);
                 let left = place(i64::from(last_right) + i64::from(dx));
                 let bottom = place(i64::from(base_y) + i64::from(dy));
                 let top = place(i64::from(bottom) + h - 1);
@@ -900,10 +864,8 @@ fn decode_jb2_inner(
                 last_right = right;
                 baseline[baseline_slot] = bottom;
                 baseline_slot = (baseline_slot + 1) % 3;
-                line_sym_count = line_sym_count.saturating_add(1);
-                (left, top, bottom, right)
+                (left, top)
             };
-            let _ = (bottom, right);
             // Convert 1-based bottom-up (left, top) to 0-based top-down (x, y).
             let x0 = left - 1;
             let y0 = img_h as i32 - top;
@@ -950,11 +912,8 @@ fn decode_jb2_inner(
                 if add_img {
                     let (x, y) = decode_relative_pos(&mut zp, &mut num, sw as i32, sh as i32)?;
                     if add_lib {
-                        // Store untrimmed for blit if empty borders exist, or store trimmed in lib.
-                        // Wait: if borders are trimmed, adjusting (x, y) by the trim offset lets
-                        // the blit reuse the exact same trimmed glyph in the library with zero duplication!
-                        let (trim_dx, trim_dy, gidx) =
-                            push_trimmed_with_offset(&mut local_lib, sw, sh, &scratch);
+                        // Moving the blit by the trim offset lets it share the library's trimmed glyph.
+                        let (trim_dx, trim_dy, gidx) = local_lib.push_from_bytes(sw, sh, &scratch);
                         blits.push(Jb2Blit {
                             x: x + trim_dx,
                             y: y + trim_dy,
@@ -963,8 +922,7 @@ fn decode_jb2_inner(
                             copy: false,
                         });
                     } else {
-                        let (trim_dx, trim_dy, gidx) =
-                            push_trimmed_with_offset(&mut non_lib, sw, sh, &scratch);
+                        let (trim_dx, trim_dy, gidx) = non_lib.push_from_bytes(sw, sh, &scratch);
                         blits.push(Jb2Blit {
                             x: x + trim_dx,
                             y: y + trim_dy,
@@ -974,7 +932,7 @@ fn decode_jb2_inner(
                         });
                     }
                 } else if add_lib {
-                    local_lib.push_from_bytes(sw, sh, &scratch, true);
+                    local_lib.push_from_bytes(sw, sh, &scratch);
                 }
             }
 
@@ -998,14 +956,13 @@ fn decode_jb2_inner(
                 let dw = num.decode(&mut zp, CTX_SYM_WIDTH_DIFF, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
                 let dh = num.decode(&mut zp, CTX_SYM_HEIGHT_DIFF, MIN_NUM_VALUE, MAX_NUM_VALUE)?;
 
-                let (ref_entry, shared_arena) = if match_idx < shared_count {
-                    let (arena, entry) = used_shared
+                let (ref_arena, ref_entry) = if match_idx < shared_count {
+                    used_shared
                         .as_ref()
                         .and_then(|dict| dict.glyph(match_idx))
-                        .ok_or_else(|| Error::InvalidJb2("missing shared symbol".into()))?;
-                    (entry, Some(arena))
+                        .ok_or_else(|| Error::InvalidJb2("missing shared symbol".into()))?
                 } else {
-                    (local_lib.glyphs[match_idx - shared_count], None)
+                    (&local_lib, local_lib.glyphs[match_idx - shared_count])
                 };
 
                 let sw_i = ref_entry.width as i32 + dw;
@@ -1023,37 +980,22 @@ fn decode_jb2_inner(
                     return Err(Error::LimitExceeded("JB2 decoded bitmap pixels"));
                 }
 
-                if let Some(arena) = shared_arena {
-                    decode_refinement_bitmap(
-                        &mut zp,
-                        &mut refine_ctx,
-                        sw as usize,
-                        sh as usize,
-                        arena,
-                        ref_entry,
-                        &mut scratch,
-                        &mut padded,
-                        &mut ref_padded,
-                    );
-                } else {
-                    decode_refinement_bitmap(
-                        &mut zp,
-                        &mut refine_ctx,
-                        sw as usize,
-                        sh as usize,
-                        &local_lib,
-                        ref_entry,
-                        &mut scratch,
-                        &mut padded,
-                        &mut ref_padded,
-                    );
-                }
+                decode_refinement_bitmap(
+                    &mut zp,
+                    &mut refine_ctx,
+                    sw as usize,
+                    sh as usize,
+                    ref_arena,
+                    ref_entry,
+                    &mut scratch,
+                    &mut padded,
+                    &mut ref_padded,
+                );
 
                 if add_img {
                     let (x, y) = decode_relative_pos(&mut zp, &mut num, sw as i32, sh as i32)?;
                     if add_lib {
-                        let (trim_dx, trim_dy, gidx) =
-                            push_trimmed_with_offset(&mut local_lib, sw, sh, &scratch);
+                        let (trim_dx, trim_dy, gidx) = local_lib.push_from_bytes(sw, sh, &scratch);
                         blits.push(Jb2Blit {
                             x: x + trim_dx,
                             y: y + trim_dy,
@@ -1062,8 +1004,7 @@ fn decode_jb2_inner(
                             copy: false,
                         });
                     } else {
-                        let (trim_dx, trim_dy, gidx) =
-                            push_trimmed_with_offset(&mut non_lib, sw, sh, &scratch);
+                        let (trim_dx, trim_dy, gidx) = non_lib.push_from_bytes(sw, sh, &scratch);
                         blits.push(Jb2Blit {
                             x: x + trim_dx,
                             y: y + trim_dy,
@@ -1073,7 +1014,7 @@ fn decode_jb2_inner(
                         });
                     }
                 } else if add_lib {
-                    local_lib.push_from_bytes(sw, sh, &scratch, true);
+                    local_lib.push_from_bytes(sw, sh, &scratch);
                 }
             }
 
@@ -1135,8 +1076,7 @@ fn decode_jb2_inner(
                 let row = num.decode(&mut zp, CTX_ABS_ROW, 1, (img_h as i32).max(1))?;
                 let x = col - 1;
                 let y = img_h as i32 - row;
-                let (trim_dx, trim_dy, gidx) =
-                    push_trimmed_with_offset(&mut non_lib, sw, sh, &scratch);
+                let (trim_dx, trim_dy, gidx) = non_lib.push_from_bytes(sw, sh, &scratch);
                 blits.push(Jb2Blit {
                     x: x + trim_dx,
                     y: y + trim_dy,
@@ -1154,9 +1094,6 @@ fn decode_jb2_inner(
             // Comment
             10 => {
                 let len = num.decode(&mut zp, CTX_COMMENT_LEN, 0, MAX_NUM_VALUE)? as usize;
-                if len > 1024 * 1024 {
-                    return Err(Error::LimitExceeded("JB2 comment length"));
-                }
                 for _ in 0..len {
                     let _ = num.decode(&mut zp, CTX_COMMENT_OCTET, 0, 255)?;
                 }
@@ -1188,49 +1125,4 @@ fn decode_jb2_inner(
         blits,
         own_dict_bytes: 0,
     })
-}
-
-/// Trims empty edge rows/columns and returns `(dx, dy, glyph_index)` where `(dx, dy)`
-/// is the top-left offset of the trimmed bitmap inside the original `(width, height)` box.
-fn push_trimmed_with_offset(
-    arena: &mut GlyphArena,
-    width: u32,
-    height: u32,
-    pixels: &[u8],
-) -> (i32, i32, u32) {
-    let w = width as usize;
-    let h = height as usize;
-    if w == 0 || h == 0 {
-        let idx = arena.push_from_bytes(0, 0, &[], false);
-        return (0, 0, idx);
-    }
-    let mut min_x = w;
-    let mut min_y = h;
-    let mut max_x = 0usize;
-    let mut max_y = 0usize;
-    for y in 0..h {
-        let row = &pixels[y * w..(y + 1) * w];
-        for (x, &p) in row.iter().enumerate() {
-            if p != 0 {
-                if x < min_x {
-                    min_x = x;
-                }
-                if x + 1 > max_x {
-                    max_x = x + 1;
-                }
-                if y < min_y {
-                    min_y = y;
-                }
-                if y + 1 > max_y {
-                    max_y = y + 1;
-                }
-            }
-        }
-    }
-    if min_x >= max_x || min_y >= max_y {
-        let idx = arena.push_from_bytes(0, 0, &[], false);
-        return (0, 0, idx);
-    }
-    let idx = arena.push_from_bytes(width, height, pixels, true);
-    (min_x as i32, min_y as i32, idx)
 }

@@ -88,8 +88,8 @@ pub struct Element {
     /// `<a name>`), or a Markdown heading's slug or footnote label. Unique
     /// within its section.
     pub id: Option<Arc<str>>,
-    /// Where a click on the element goes. Set on the inline element of an
-    /// `<a href>`; everything inside it is the link.
+    /// Where a click on the element goes. Set on the element of an
+    /// `<a href>`, inline or block; everything inside it is the link.
     pub link: Option<Target>,
     /// The offset in the section's source where the element starts (its
     /// opening tag, or the first byte of its Markdown), for locating an
@@ -258,6 +258,28 @@ pub struct Style {
     /// carried to the top of the next.
     pub orphans: u8,
     pub widows: u8,
+}
+
+impl Style {
+    /// A child's style before its own rules: the inherited properties copied
+    /// down, the others back to their initial values.
+    pub fn inherited(&self) -> Self {
+        let initial = Self::default();
+        Self {
+            vertical_align: initial.vertical_align,
+            margin: initial.margin,
+            padding: initial.padding,
+            border: initial.border,
+            background: initial.background,
+            width: initial.width,
+            max_width: initial.max_width,
+            height: initial.height,
+            break_before: initial.break_before,
+            break_after: initial.break_after,
+            break_inside: initial.break_inside,
+            ..self.clone()
+        }
+    }
 }
 
 impl Default for Style {

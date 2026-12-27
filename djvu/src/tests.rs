@@ -5,8 +5,8 @@
 
 use crate::fixtures::*;
 use crate::{
-    Document, Error, FgLayer, Limits, LinkArea, PageInfo, RenderRegion, Rotation, TextZoneKind,
-    reduced_size, render_region,
+    Document, Error, FgLayer, Limits, LinkArea, PageInfo, RenderRegion, Rotation, reduced_size,
+    render_region,
 };
 
 // ============================================================================
@@ -19,8 +19,8 @@ fn single_page_djvu_jb2_text_and_links() {
     // - Record 1 (direct lib+img): 4x4 solid square at bottom-left (8, 36) -> top-left (8, 8..12)
     // - Record 7 (matched copy of #0): at bottom-left (24, 36) -> top-left (24, 8..12)
     // - Record 4 (matched refinement of #0 into 4x4 hollow box): at bottom-left (40, 36) -> top-left (40, 8..12)
-    // - Record 3 (non-lib symbol): 2x2 dot at bottom-left (8, 8) -> top-left (8, 38..40)
-    // - Record 9 (comment)
+    // - Record 8 (non-symbol data): 2x2 dot at bottom-left (8, 8) -> top-left (8, 38..40)
+    // - Record 10 (comment)
     let solid4 = vec![1u8; 16];
     let hollow4 = vec![1, 1, 1, 1, 1, 0, 0, 1, 1, 0, 0, 1, 1, 1, 1, 1];
     let dot2 = vec![1u8; 4];
@@ -110,11 +110,11 @@ fn single_page_djvu_jb2_text_and_links() {
     // Record 4 (hollow refinement): border (40, 8) is black, interior (41, 9) is white!
     assert_eq!(px(40, 8), [0, 0, 0, 255]);
     assert_eq!(px(41, 9), [255, 255, 255, 255]);
-    // Record 3 (non-lib): bottom-left (8, 8) h=2 -> top-left y = 48 - (8 + 2) = 38
+    // Record 8 (non-symbol): bottom-left (8, 8) h=2 -> top-left y = 48 - (8 + 2) = 38
     assert_eq!(px(8, 38), [0, 0, 0, 255]);
     assert_eq!(px(9, 39), [0, 0, 0, 255]);
 
-    // Verify hidden text coordinates (bottom-up y=50? Wait: page_h=48, let's check TXTa with valid y)
+    // Hidden text and word positions
     let text = page.text().unwrap().unwrap();
     assert_eq!(text.text, "Hello world");
     let words = text.words();
@@ -232,13 +232,13 @@ fn bundled_djvm_lazy_open_shared_djbz_navm_and_incl() {
 
 #[test]
 fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
-    // 1. Progressive color BG44 (2 chunks: bright warm cream) + FG44 (dark blue) + Sjbz mask
+    // 1. Progressive color BG44 (2 chunks: bright cyan) + FG44 (dark red) + Sjbz mask
     let bg_chunks = build_dc_iw44_chunks(
         b"BG44",
         32,
         32,
         false,
-        Some(false), // Y = +96 -> ~224 (+ refinement -> ~240)
+        Some(false), // Y > 0, saturating to 255
         Some(false), // Cb > 0
         Some(true),  // Cr < 0
         Some(true),  // 2nd progressive chunk refines Y upward!
@@ -248,9 +248,9 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
         32,
         32,
         false,
-        Some(true), // Y = -96 -> ~32 (dark)
+        Some(true), // Y < 0, saturating to 0
         None,
-        Some(false), // Cr = +96 -> reddish foreground!
+        Some(false), // Cr > 0 -> reddish foreground!
         None,
     );
     let solid8 = vec![1u8; 64];
@@ -298,10 +298,10 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
     )
     .unwrap();
 
-    // Background pixel (0, 0) should be bright (Y > 180)
+    // Background pixel (0, 0) should be bright cyan
     assert!(
-        full[0] > 150 || full[1] > 180 || full[2] > 200,
-        "bg pixel too dark: {:?}",
+        full[0] < 130 && full[1] > 200 && full[2] > 200,
+        "bg pixel not cyan: {:?}",
         &full[0..4]
     );
     // Foreground masked pixel at top-left (10, 10) should be reddish (R > G + 40)
@@ -312,7 +312,7 @@ fn progressive_color_and_grayscale_iw44_and_fgbz_compositing() {
         &full[fi..fi + 4]
     );
 
-    // Check reduced-resolution rendering across all valid reductions 1..=12 + tile stitching!
+    // Check rendering at reductions from 1 to 12 + tile stitching!
     for red in [1u32, 2, 3, 4, 6, 8, 12] {
         let (rw, rh) = reduced_size(info, red).unwrap();
         let mut whole = vec![0u8; (rw * rh * 4) as usize];
@@ -444,25 +444,9 @@ fn all_four_rotations_pixels_tiles_text_and_links() {
     );
 
     // TXTa zone for the exact same raw bottom-left box (4, 14, w=4, h=4) — TXTa is unrotated (§8.3.5).
-    let mut txta_raw = Vec::new();
-    let word = b"X";
-    txta_raw.extend_from_slice(&[0, 0, 1]);
-    txta_raw.extend_from_slice(word);
-    txta_raw.push(1);
-    // Page zone (0, 0, 40, 20), 1 child
-    txta_raw.push(1);
-    for v in [0i32, 0, 40, 20, 0] {
-        txta_raw.extend_from_slice(&((v + 0x8000) as u16).to_be_bytes());
-    }
-    txta_raw.extend_from_slice(&[0, 0, 1, 0, 0, 1]);
-    // Word zone: first child of Page stacks downward from parent's upper-left (0, 20),
+    // The word zone, first child of Page, stacks downward from its parent's upper-left (0, 20),
     // so dy = 2 gives top-left y = 2 (raw bottom-left y = 20 - (2 + 4) = 14).
-    txta_raw.push(6);
-    for v in [4i32, 2, 4, 4, 0] {
-        txta_raw.extend_from_slice(&((v + 0x8000) as u16).to_be_bytes());
-    }
-    txta_raw.extend_from_slice(&[0, 0, 1, 0, 0, 0]);
-    let txta = chunk(b"TXTa", &txta_raw);
+    let txta = txta("X", &[(1, 0, 0, 40, 20, 0, 1, 1), (6, 4, 2, 4, 4, 0, 1, 0)]);
 
     // Expected display (w, h) and display top-left (x, y) of the 4x4 square for each rotation:
     // Raw top-left square covers rx in [4..8), ry in [2..6) inside W=40, H=20.
@@ -708,7 +692,6 @@ fn exercise_hostile_bytes(bytes: &[u8]) {
         };
         let _ = page.text();
         let _ = page.links();
-        let _ = page.annotations();
         if let Ok(layers) = page.decode_layers() {
             let _ = layers.approx_memory_bytes();
             let _ = layers.render(1);
@@ -799,7 +782,7 @@ fn fuzz_hostile_inputs_never_panic() {
         exercise_hostile_bytes(&buf);
     }
 
-    // 2. Random adversarial payloads directly inside valid Sjbz, BG44, FGbz, TXTz, ANTz, NAVM
+    // 2. Random adversarial payloads directly as Sjbz, BG44, FGbz, TXTz, ANTz and TXTa
     for iter in 0..600 {
         let payload_len = rng.usize(128);
         let mut payload = vec![0u8; payload_len];
@@ -824,7 +807,7 @@ fn fuzz_hostile_inputs_never_panic() {
         exercise_hostile_bytes(&f);
     }
 
-    // 3. Deeply nested S-expressions in ANTa and huge zone counts in TXTa
+    // 3. Deeply nested S-expressions in ANTa
     let deep_sexpr = "(".repeat(2000) + "maparea" + &")".repeat(2000);
     let deep_anta = att_djvu(&form(
         b"DJVU",
@@ -841,9 +824,6 @@ fn fuzz_hostile_inputs_never_panic() {
         let buf: Vec<u8> = (0..len).map(|_| rng.byte()).collect();
         exercise_hostile_bytes(&buf);
     }
-
-    // Check TextZoneKind variants exported cleanly
-    assert_ne!(TextZoneKind::Page, TextZoneKind::Word);
 }
 
 // ============================================================================

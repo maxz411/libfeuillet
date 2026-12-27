@@ -4,8 +4,8 @@
 use std::sync::Arc;
 
 use feuillet_flow::tree::{
-    Break, BreakInside, CellAlign, Direction, Family, FontStyle, Generic, Length, LineHeight, Rgba,
-    Style, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Break, BreakInside, CellAlign, Direction, Family, FontStyle, Generic, Length, LineHeight,
+    Marker, Rgba, Style, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 use simplecss::Declaration;
 
@@ -108,24 +108,28 @@ fn string_end(bytes: &[u8], i: usize) -> usize {
     bytes.len()
 }
 
-/// The index of the first `;` or `{` at or after `i` outside strings,
+/// The end of the string or comment starting at `i`, if one does.
+fn opaque_end(bytes: &[u8], i: usize) -> Option<usize> {
+    match bytes[i] {
+        b'"' | b'\'' => Some(string_end(bytes, i)),
+        b'/' if bytes.get(i + 1) == Some(&b'*') => Some(comment_end(bytes, i)),
+        _ => None,
+    }
+}
+
+/// The index of the first `;`, `{` or `}` at or after `i` outside strings,
 /// comments and parentheses, or the end.
 fn statement_end(bytes: &[u8], mut i: usize) -> usize {
     let mut depth = 0usize;
     while i < bytes.len() {
+        if let Some(end) = opaque_end(bytes, i) {
+            i = end;
+            continue;
+        }
         match bytes[i] {
-            b'"' | b'\'' => {
-                i = string_end(bytes, i);
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = comment_end(bytes, i);
-                continue;
-            }
             b'(' => depth += 1,
             b')' => depth = depth.saturating_sub(1),
-            b';' | b'{' if depth == 0 => return i,
-            b'}' if depth == 0 => return i,
+            b';' | b'{' | b'}' if depth == 0 => return i,
             _ => {}
         }
         i += 1;
@@ -138,15 +142,11 @@ fn block_end(bytes: &[u8], open: usize) -> usize {
     let mut depth = 0usize;
     let mut i = open;
     while i < bytes.len() {
+        if let Some(end) = opaque_end(bytes, i) {
+            i = end;
+            continue;
+        }
         match bytes[i] {
-            b'"' | b'\'' => {
-                i = string_end(bytes, i);
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = comment_end(bytes, i);
-                continue;
-            }
             b'{' => depth += 1,
             b'}' => {
                 depth -= 1;
@@ -186,10 +186,9 @@ pub fn media_applies(query: &str) -> bool {
 }
 
 fn import_url(prelude: &str) -> Option<String> {
-    let prelude = prelude.trim();
     let (url, rest) = if let Some(rest) = prelude.strip_prefix("url(") {
         let end = rest.find(')')?;
-        (unquote(rest[..end].trim()), &rest[end + 1..])
+        (unquote(&rest[..end]), &rest[end + 1..])
     } else if prelude.starts_with(['"', '\'']) {
         let end = string_end(prelude.as_bytes(), 0);
         (unquote(&prelude[..end]), &prelude[end..])
@@ -277,15 +276,11 @@ fn split_top(text: &str, separator: u8) -> Vec<&str> {
     let mut start = 0;
     let mut i = 0;
     while i < bytes.len() {
+        if let Some(end) = opaque_end(bytes, i) {
+            i = end;
+            continue;
+        }
         match bytes[i] {
-            b'"' | b'\'' => {
-                i = string_end(bytes, i);
-                continue;
-            }
-            b'/' if bytes.get(i + 1) == Some(&b'*') => {
-                i = comment_end(bytes, i);
-                continue;
-            }
             b'(' | b'[' => depth += 1,
             b')' | b']' => depth = depth.saturating_sub(1),
             b if b == separator && depth == 0 => {
@@ -403,6 +398,28 @@ fn px(value: &str, font_size: f32) -> Option<f32> {
     }
 }
 
+/// The arguments of `rgb()` or `hsl()`, at least three, and the alpha after
+/// them, 255 without one.
+fn color_args(args: &str) -> Option<(Vec<&str>, u8)> {
+    let args: Vec<&str> = args
+        .trim_end_matches(')')
+        .split([',', '/', ' '])
+        .filter(|a| !a.trim().is_empty())
+        .collect();
+    if args.len() < 3 {
+        return None;
+    }
+    let alpha = match args.get(3) {
+        Some(a) => {
+            let (n, unit) = dimension(a)?;
+            let n = if unit == "%" { n / 100. } else { n };
+            (n.clamp(0., 1.) * 255.).round() as u8
+        }
+        None => 255,
+    };
+    Some((args, alpha))
+}
+
 pub fn color(value: &str, current: Rgba) -> Option<Rgba> {
     let value = value.trim();
     let lower = value.to_ascii_lowercase();
@@ -430,26 +447,11 @@ pub fn color(value: &str, current: Rgba) -> Option<Rgba> {
         .strip_prefix("rgba(")
         .or_else(|| lower.strip_prefix("rgb("))
     {
-        let args: Vec<&str> = args
-            .trim_end_matches(')')
-            .split([',', '/', ' '])
-            .filter(|a| !a.trim().is_empty())
-            .collect();
-        if args.len() < 3 {
-            return None;
-        }
+        let (args, alpha) = color_args(args)?;
         let channel = |a: &str| -> Option<u8> {
             let (n, unit) = dimension(a)?;
             let n = if unit == "%" { n * 2.55 } else { n };
             Some(n.round().clamp(0., 255.) as u8)
-        };
-        let alpha = match args.get(3) {
-            Some(a) => {
-                let (n, unit) = dimension(a)?;
-                let n = if unit == "%" { n / 100. } else { n };
-                (n.clamp(0., 1.) * 255.).round() as u8
-            }
-            None => 255,
         };
         return Some([
             channel(args[0])?,
@@ -462,25 +464,10 @@ pub fn color(value: &str, current: Rgba) -> Option<Rgba> {
         .strip_prefix("hsla(")
         .or_else(|| lower.strip_prefix("hsl("))
     {
-        let args: Vec<&str> = args
-            .trim_end_matches(')')
-            .split([',', '/', ' '])
-            .filter(|a| !a.trim().is_empty())
-            .collect();
-        if args.len() < 3 {
-            return None;
-        }
+        let (args, alpha) = color_args(args)?;
         let h = dimension(args[0])?.0.rem_euclid(360.) / 360.;
         let s = (dimension(args[1])?.0 / 100.).clamp(0., 1.);
         let l = (dimension(args[2])?.0 / 100.).clamp(0., 1.);
-        let alpha = match args.get(3) {
-            Some(a) => {
-                let (n, unit) = dimension(a)?;
-                let n = if unit == "%" { n / 100. } else { n };
-                (n.clamp(0., 1.) * 255.).round() as u8
-            }
-            None => 255,
-        };
         let q = if l < 0.5 { l * (1. + s) } else { l + s - l * s };
         let p = 2. * l - q;
         let hue = |t: f32| {
@@ -680,33 +667,11 @@ impl Computed {
         parent: &Self,
         declarations: impl Iterator<Item = &'a Declaration<'a>> + Clone,
     ) -> Self {
-        let p = &parent.style;
         let mut c = Self {
-            style: Style {
-                font_family: p.font_family.clone(),
-                font_size: p.font_size,
-                font_weight: p.font_weight,
-                font_style: p.font_style,
-                color: p.color,
-                line_height: p.line_height,
-                text_align: p.text_align,
-                text_indent: p.text_indent,
-                underline: p.underline,
-                line_through: p.line_through,
-                text_transform: p.text_transform,
-                letter_spacing: p.letter_spacing,
-                word_spacing: p.word_spacing,
-                white_space: p.white_space,
-                // Cells inherit it from their row and row group, as the
-                // user agent's `td, th { vertical-align: inherit }` does
-                // (and, less exactly, everything else in them).
-                cell_align: p.cell_align,
-                direction: p.direction,
-                language: p.language.clone(),
-                orphans: p.orphans,
-                widows: p.widows,
-                ..Style::default()
-            },
+            // Cells inherit `cell_align` from their row and row group, as the
+            // user agent's `td, th { vertical-align: inherit }` does (and,
+            // less exactly, everything else in them).
+            style: parent.style.inherited(),
             display: Display::Inline,
             list_style: parent.list_style,
             border_collapse: parent.border_collapse,
@@ -736,19 +701,15 @@ impl Computed {
         }
         self.style.underline = parent.style.underline || self.underline;
         self.style.line_through = parent.style.line_through || self.line_through;
-        if self.blockify {
-            self.display = match self.display {
-                Display::Inline => Display::Block,
-                other => other,
-            };
+        if self.blockify && self.display == Display::Inline {
+            self.display = Display::Block;
         }
     }
 
     /// Applies one declaration: in the first pass only what sets the font
     /// size, which other lengths depend on; in the second everything else.
     fn apply(&mut self, name: &str, value: &str, parent: &Self, size_pass: bool) {
-        let name = name.trim().to_ascii_lowercase();
-        let value = value.trim();
+        let name = name.to_ascii_lowercase();
         let font_size = name == "font-size" || name == "font";
         if font_size != size_pass && name != "font" {
             return;
@@ -932,20 +893,14 @@ impl Computed {
                     self.blockify = true;
                 }
             }
-            "margin" | "padding" => {
-                let values: Option<Vec<Length>> =
-                    tokens(value).iter().map(|t| length(t, em)).collect();
-                if let Some(sides) = values.and_then(|v| four(&v)) {
-                    let sides = if name == "padding" {
-                        sides.map(non_negative)
-                    } else {
-                        sides
-                    };
-                    if name == "margin" {
-                        s.margin = sides;
-                    } else {
-                        s.padding = sides;
-                    }
+            "margin" => {
+                if let Some(margin) = sides(value, |t| length(t, em)) {
+                    s.margin = margin;
+                }
+            }
+            "padding" => {
+                if let Some(padding) = sides(value, |t| length(t, em)) {
+                    s.padding = padding.map(non_negative);
                 }
             }
             "margin-top" | "margin-right" | "margin-bottom" | "margin-left" => {
@@ -980,41 +935,21 @@ impl Computed {
                     self.border_color[i] = col;
                 }
             }
-            "border-width" | "border-style" | "border-color" => {
-                let toks = tokens(value);
-                match name.as_str() {
-                    "border-width" => {
-                        if let Some(w) = toks
-                            .iter()
-                            .map(|t| border_width(t, em))
-                            .collect::<Option<Vec<_>>>()
-                            .and_then(|v| four(&v))
-                        {
-                            for (i, w) in w.into_iter().enumerate() {
-                                s.border[i].width = w;
-                            }
-                        }
+            "border-width" => {
+                if let Some(widths) = sides(value, |t| border_width(t, em)) {
+                    for (border, width) in s.border.iter_mut().zip(widths) {
+                        border.width = width;
                     }
-                    "border-style" => {
-                        if let Some(v) = toks
-                            .iter()
-                            .map(|t| border_style(t))
-                            .collect::<Option<Vec<_>>>()
-                            .and_then(|v| four(&v))
-                        {
-                            self.border_visible = v;
-                        }
-                    }
-                    _ => {
-                        if let Some(c) = toks
-                            .iter()
-                            .map(|t| color(t, s.color))
-                            .collect::<Option<Vec<_>>>()
-                            .and_then(|v| four(&v))
-                        {
-                            self.border_color = c.map(Some);
-                        }
-                    }
+                }
+            }
+            "border-style" => {
+                if let Some(visible) = sides(value, border_style) {
+                    self.border_visible = visible;
+                }
+            }
+            "border-color" => {
+                if let Some(colors) = sides(value, |t| color(t, s.color)) {
+                    self.border_color = colors.map(Some);
                 }
             }
             _ if name.starts_with("border-")
@@ -1196,7 +1131,10 @@ fn side(name: &str) -> usize {
 }
 
 /// CSS's one-to-four-value box shorthand.
-fn four<T: Copy>(v: &[T]) -> Option<[T; 4]> {
+/// The four sides a shorthand of one to four values sets, each read with
+/// `read`. `None` if any value isn't valid.
+fn sides<T: Copy>(value: &str, read: impl Fn(&str) -> Option<T>) -> Option<[T; 4]> {
+    let v: Vec<T> = tokens(value).into_iter().map(read).collect::<Option<_>>()?;
     Some(match *v {
         [a] => [a, a, a, a],
         [a, b] => [a, b, a, b],
@@ -1425,8 +1363,8 @@ fn font_shorthand(value: &str) -> Option<Font<'_>> {
     Some(font)
 }
 
-/// A list marker's text for item number `n`.
-pub fn marker_text(style: ListStyle, n: i64) -> Option<String> {
+/// The marker of list item number `n`.
+pub fn marker(style: ListStyle, n: i64) -> Marker {
     let alpha = |base: &[char]| {
         if n < 1 {
             return n.to_string();
@@ -1441,7 +1379,10 @@ pub fn marker_text(style: ListStyle, n: i64) -> Option<String> {
         s.iter().rev().collect()
     };
     let text = match style {
-        ListStyle::None | ListStyle::Disc | ListStyle::Circle | ListStyle::Square => return None,
+        ListStyle::None => return Marker::None,
+        ListStyle::Disc => return Marker::Disc,
+        ListStyle::Circle => return Marker::Circle,
+        ListStyle::Square => return Marker::Square,
         ListStyle::Decimal => n.to_string(),
         ListStyle::DecimalLeadingZero if (0..10).contains(&n) => format!("0{n}"),
         ListStyle::DecimalLeadingZero => n.to_string(),
@@ -1451,7 +1392,7 @@ pub fn marker_text(style: ListStyle, n: i64) -> Option<String> {
         ListStyle::UpperAlpha => alpha(&('A'..='Z').collect::<Vec<_>>()),
         ListStyle::LowerGreek => alpha(&"αβγδεζηθικλμνξοπρστυφχψω".chars().collect::<Vec<_>>()),
     };
-    Some(format!("{text}."))
+    Marker::Text(format!("{text}.").into())
 }
 
 fn roman(n: i64) -> String {

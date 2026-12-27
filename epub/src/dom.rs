@@ -86,14 +86,8 @@ impl Dom {
 
     /// The first element named `name` in document order under `from`.
     pub fn find(&self, from: Id, name: &str) -> Option<Id> {
-        let mut stack = vec![from];
-        while let Some(id) = stack.pop() {
-            if self.element(id).is_some_and(|e| e.local() == name) {
-                return Some(id);
-            }
-            stack.extend(self.nodes[id].children.iter().rev());
-        }
-        None
+        self.descendants(from)
+            .find(|&id| self.element(id).is_some_and(|e| e.local() == name))
     }
 
     /// Every node under `from` (itself included) in document order.
@@ -352,7 +346,6 @@ impl Sink {
                     }),
                 });
                 let id = nodes.len() - 1;
-                let index = index.min(nodes[parent].children.len());
                 nodes[parent].children.insert(index, id);
             }
         }
@@ -365,14 +358,14 @@ impl html5ever::tree_builder::ElemName for Name<'_> {
     fn ns(&self) -> &html5ever::Namespace {
         match &self.0[self.1].data {
             Data::Element(e) => &e.name.ns,
-            _ => &EMPTY.ns,
+            _ => unreachable!("elem_name of a non-element"),
         }
     }
 
     fn local_name(&self) -> &html5ever::LocalName {
         match &self.0[self.1].data {
             Data::Element(e) => &e.name.local,
-            _ => &EMPTY.local,
+            _ => unreachable!("elem_name of a non-element"),
         }
     }
 }
@@ -383,9 +376,6 @@ impl std::fmt::Debug for Name<'_> {
         write!(f, "{}", &**self.local_name())
     }
 }
-
-static EMPTY: std::sync::LazyLock<QualName> =
-    std::sync::LazyLock::new(|| QualName::new(None, ns!(), local_name!("")));
 
 impl TreeSink for Sink {
     type Handle = Id;
@@ -452,10 +442,14 @@ impl TreeSink for Sink {
 
     fn append_before_sibling(&self, sibling: &Id, child: NodeOrText<Id>) {
         let (parent, index) = {
-            let nodes = self.nodes.borrow();
+            let mut nodes = self.nodes.borrow_mut();
             let Some(parent) = nodes[*sibling].parent else {
                 return;
             };
+            if let NodeOrText::AppendNode(id) = &child {
+                // Detaching first may shift the sibling left.
+                Self::detach(&mut nodes, *id);
+            }
             let index = nodes[parent]
                 .children
                 .iter()
@@ -463,18 +457,6 @@ impl TreeSink for Sink {
                 .unwrap_or(0);
             (parent, index)
         };
-        if let NodeOrText::AppendNode(id) = &child {
-            // Detaching first may shift the sibling left.
-            let mut nodes = self.nodes.borrow_mut();
-            Self::detach(&mut nodes, *id);
-            let index = nodes[parent]
-                .children
-                .iter()
-                .position(|c| c == sibling)
-                .unwrap_or(0);
-            drop(nodes);
-            return self.insert(parent, index, child);
-        }
         self.insert(parent, index, child);
     }
 

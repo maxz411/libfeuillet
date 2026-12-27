@@ -4,13 +4,24 @@ import { readFileSync } from "node:fs";
 import { join } from "node:path";
 import { chromium } from "playwright-core";
 
+// A PDF of these objects, numbered from 1, the first its catalog.
+function write(objects) {
+  let data = "%PDF-1.7\n";
+  let xref = "xref\n0 " + (objects.length + 1) + "\n0000000000 65535 f \n";
+  objects.forEach((object, i) => {
+    xref += String(data.length).padStart(10, "0") + " 00000 n \n";
+    data += (i + 1) + " 0 obj\n" + object + "\nendobj\n";
+  });
+  return data + xref + "trailer\n<< /Size " + (objects.length + 1) + " /Root 1 0 R >>\nstartxref\n" + data.length + "\n%%EOF\n";
+}
+
 function pdf(mediaBox = "100 100") {
   // Two pages with different colors, a thin rule and text on a fractional baseline.
   const stream = (rgb) => {
     const body = rgb + " rg 0 0 100 100 re f 0 g 4 50 92 0.4 re f BT /F 10 Tf 4 70.3 Td (Page) Tj ET";
     return "<< /Length " + body.length + " >>\nstream\n" + body + "\nendstream";
   };
-  const objects = [
+  return write([
     "<< /Type /Catalog /Pages 2 0 R >>",
     "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 " + mediaBox + "] /Resources << /Font << /F 7 0 R >> >> >>",
     "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>",
@@ -18,19 +29,12 @@ function pdf(mediaBox = "100 100") {
     stream("1 0 0"),
     stream("0 0 1"),
     "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>",
-  ];
-  let data = "%PDF-1.7\n";
-  let xref = "xref\n0 8\n0000000000 65535 f \n";
-  objects.forEach((object, i) => {
-    xref += String(data.length).padStart(10, "0") + " 00000 n \n";
-    data += (i + 1) + " 0 obj\n" + object + "\nendobj\n";
-  });
-  return data + xref + "trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n" + data.length + "\n%%EOF\n";
+  ]);
 }
 
 function linked() {
   // Two pages, an outline entry for the second, and on the first a link to it and a web link.
-  const objects = [
+  return write([
     "<< /Type /Catalog /Pages 2 0 R /Outlines 5 0 R >>",
     "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 200 300] >>",
     "<< /Type /Page /Parent 2 0 R /Annots [7 0 R 8 0 R] >>",
@@ -39,14 +43,7 @@ function linked() {
     "<< /Title (Second) /Parent 5 0 R /Dest [4 0 R /XYZ 0 200 0] >>",
     "<< /Type /Annot /Subtype /Link /Rect [10 250 60 270] /Dest [4 0 R /Fit] >>",
     "<< /Type /Annot /Subtype /Link /Rect [10 200 60 220] /A << /S /URI /URI (https://example.com/) >> >>",
-  ];
-  let data = "%PDF-1.7\n";
-  let xref = "xref\n0 9\n0000000000 65535 f \n";
-  objects.forEach((object, i) => {
-    xref += String(data.length).padStart(10, "0") + " 00000 n \n";
-    data += (i + 1) + " 0 obj\n" + object + "\nendobj\n";
-  });
-  return data + xref + "trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n" + data.length + "\n%%EOF\n";
+  ]);
 }
 
 const browser = await chromium.launch({
@@ -80,6 +77,9 @@ try {
     const bytes = new TextEncoder().encode(pdf);
     const check = (ok, message) => {
       if (!ok) throw new Error(message);
+    };
+    const throws = (run) => {
+      try { run(); return false; } catch { return true; }
     };
     for (const canvas of [null, document.querySelector("canvas"), new OffscreenCanvas(1, 1)]) {
       const view = canvas ? await Viewer.create(canvas, bytes) : new CpuViewer(bytes);
@@ -149,9 +149,7 @@ try {
           const pixels = target.getImageData(0, 0, 200, 200).data;
           check(pixels.every((v, i) => v === first[i]), "direct Canvas 2D frame");
         }
-        let failed = false;
-        try { view.renderInto(image.data.subarray(4)); } catch { failed = true; }
-        check(failed, "reject undersized buffer");
+        check(throws(() => view.renderInto(image.data.subarray(4))), "reject undersized buffer");
       }
       view.goTo(1);
       if (!canvas) view.renderInto(image.data);
@@ -172,19 +170,14 @@ try {
       view.scrollBy(0, 31);
       const jumped = await frame();
       check(scrolled.every((v, i) => v === jumped[i]), "scroll differs from fresh render");
-      let failed = false;
-      try { view.open(new Uint8Array()); } catch { failed = true; }
-      check(failed && view.pageCount === 2, "invalid PDF must leave current document intact");
-      failed = false;
-      try { view.open(new Uint8Array(protectedPDF), "wrong"); } catch { failed = true; }
-      check(failed && view.pageCount === 2, "wrong password changed the document");
+      check(throws(() => view.open(new Uint8Array())) && view.pageCount === 2, "invalid PDF must leave current document intact");
+      check(throws(() => view.open(new Uint8Array(protectedPDF), "wrong")) && view.pageCount === 2, "wrong password changed the document");
       view.open(new Uint8Array(protectedPDF), "reader");
       check(view.pageCount === 1, "open with password");
       view.open(new Uint8Array(protectedPDF), { password: "reader", format: "pdf" });
       check(view.pageCount === 1 && view.format === "pdf", "open with options");
-      failed = false;
-      try { view.open(new TextEncoder().encode("# Notes"), { format: "markdown" }); } catch { failed = true; }
-      check(failed && view.pageCount === 1, "a format not built in must leave the document intact");
+      const markdown = new TextEncoder().encode("# Notes");
+      check(throws(() => view.open(markdown, { format: "markdown" })) && view.pageCount === 1, "a format not built in must leave the document intact");
 
       view.open(new TextEncoder().encode(linked));
       check(view.layout === undefined && !view.relayout({ fontSize: 16 }), "PDF has no layout");

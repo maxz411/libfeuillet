@@ -6,6 +6,8 @@ use feuillet::{
     wgpu,
 };
 
+mod common;
+
 #[test]
 fn password_protected_document() {
     let bytes = include_bytes!("locked.pdf");
@@ -50,10 +52,9 @@ fn pdf(page: &str, next: &str) -> Document {
 }
 
 fn with_font(page: &str, next: &str, font: &str) -> Document {
-    let mut pdf = "%PDF-1.7\n".to_string();
     let form = "/M gs 0 0 1 rg 0 0 128 128 re f";
     let objects=[
-        "<< /Type /Catalog /Pages 2 0 R >>".into(),
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 612 812] /Resources << /XObject << /X 7 0 R >> /ExtGState << /M << /BM /Multiply >> >> /Font << /F 6 0 R >> >> >>".into(),
         "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 405 812] /Contents 8 0 R >>".into(),
@@ -62,16 +63,7 @@ fn with_font(page: &str, next: &str, font: &str) -> Document {
         format!("<< /Type /XObject /Subtype /Form /BBox [0 0 50.5 128] /Resources << /ExtGState << /M << /BM /Multiply >> >> >> /Length {} >>\nstream\n{form}\nendstream",form.len()),
         format!("<< /Length {} >>\nstream\n{next}\nendstream",next.len()),
     ];
-    let mut xref = "xref\n0 9\n0000000000 65535 f \n".to_string();
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size 9 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        pdf.len()
-    ));
-    Document::new(pdf.into_bytes()).unwrap()
+    Document::new(common::pdf(&objects)).unwrap()
 }
 
 const MOTION: &[(f64, f64)] = &[
@@ -164,8 +156,8 @@ fn check_rect(pixels: &[u8]) {
     }
 }
 
-// The top half of the 612x812 page has a triangular clip. A black fill sits
-// underneath a red one, so even a partially covered edge must have no black.
+// A triangle clips the 128 x 128 point top-left corner of the page. A black fill
+// sits underneath a red one, so even a partially covered edge must have no black.
 const CLIP: &str =
     "q 0 812 m 128 812 l 0 684 l h W n 0 g 0 684 128 128 re f 1 0 0 rg 0 684 128 128 re f Q";
 const BLEND: &str =
@@ -339,6 +331,28 @@ fn gpu_frames() {
     assert_eq!(&render(&mut v)[inside..][..4], &[0, 0, 0, 255]);
     v.open(from_content(EMPTY));
     assert!(render(&mut v).iter().all(|&x| x == 255));
+    // Scrolling on from a page the full renderer drew leaves the gap below it gray.
+    let complex = || {
+        let doc = pdf("/M gs 0.2 0.4 0.8 rg 0 0 612 812 re f", "");
+        let mut v = Viewer::new(&device, doc).unwrap();
+        v.resize(612, 812);
+        v
+    };
+    let mut live = complex();
+    live.scroll_by(Vec2::new(0., 4.));
+    render(&mut live);
+    live.scroll_by(Vec2::new(0., 4.));
+    let scrolled = render(&mut live);
+    let mut cold = complex();
+    cold.scroll_by(Vec2::new(0., 8.));
+    assert!(scrolled == render(&mut cold));
+    assert!(
+        scrolled[804 * 612 * 4..]
+            .as_chunks::<4>()
+            .0
+            .iter()
+            .all(|p| *p == [82, 82, 82, 255])
+    );
     v.open(document());
     compare(
         v,

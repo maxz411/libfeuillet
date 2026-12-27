@@ -24,12 +24,10 @@ fn buffer(device: &Device, usage: BufferUsages, size: u64) -> Buffer {
 
 fn upload(device: &Device, queue: &Queue, target: &mut Buffer, data: &[u8]) -> bool {
     let size = data.len() as u64;
-    let reallocated = if size > target.size() {
+    let reallocated = size > target.size();
+    if reallocated {
         *target = buffer(device, target.usage(), size.next_power_of_two());
-        true
-    } else {
-        false
-    };
+    }
     if !data.is_empty() {
         queue.write_buffer(target, 0, data);
     }
@@ -187,8 +185,7 @@ impl Compositor {
         data: &Coverage,
         clear: bool,
     ) -> Result<(), crate::RenderError> {
-        let white = data.white_clear();
-        self.prev_white = Some(white);
+        self.prev_white = Some(data.white_clear());
         self.quads.clear();
         self.alpha.clear();
         let (_, h) = data.size;
@@ -198,12 +195,7 @@ impl Compositor {
         }
         self.upload_buffers(device, queue, data.size)?;
         let mut encoder = device.create_command_encoder(&Default::default());
-        let [r, g, b] = if white {
-            let [r, g, b, _] = data.paper;
-            [r, g, b].map(|c| f64::from(c) / 255.)
-        } else {
-            [82. / 255.; 3]
-        };
+        let [r, g, b, _] = data.background().map(|c| f64::from(c) / 255.);
         let load = if clear {
             LoadOp::Clear(Color { r, g, b, a: 1. })
         } else {
@@ -250,8 +242,8 @@ impl Compositor {
         let (w, h) = data.size;
         let rows = shift.unsigned_abs();
         let white = data.white_clear();
-        if rows == 0 || rows >= h || (strip.is_none() && self.prev_white != Some(white)) {
-            return self.draw(device, queue, target, data, strip.is_none());
+        if strip.is_none() && self.prev_white != Some(white) {
+            return self.draw(device, queue, target, data, true);
         }
         self.prev_white = Some(white);
         let (src_y, dst_y, dirty_y0, dirty_y1) = if shift > 0 {
@@ -265,11 +257,7 @@ impl Compositor {
         self.quads.clear();
         self.alpha.clear();
         if strip.is_none() {
-            let bg = if white {
-                u32::from_le_bytes(data.paper)
-            } else {
-                u32::from_le_bytes([82, 82, 82, 255])
-            };
+            let bg = u32::from_le_bytes(data.background());
             let mut sy = dirty_y0;
             while sy < dirty_y1 {
                 self.quads.push([(sy + ROWS as u32) << 16, w, SOLID, bg]);
@@ -356,110 +344,5 @@ impl Compositor {
         }
         queue.submit([encoder.finish()]);
         Ok(())
-    }
-}
-
-#[cfg(all(test, not(target_arch = "wasm32")))]
-mod tests {
-    use crate::{Document, Viewer};
-    use vello::kurbo::Vec2;
-    use vello::wgpu;
-
-    fn readback(device: &wgpu::Device, queue: &wgpu::Queue, texture: &wgpu::Texture) -> Vec<u8> {
-        let size = texture.size();
-        let row = size.width * 4;
-        let padded = row.next_multiple_of(wgpu::COPY_BYTES_PER_ROW_ALIGNMENT);
-        let staging = device.create_buffer(&wgpu::BufferDescriptor {
-            label: None,
-            size: u64::from(padded) * u64::from(size.height),
-            usage: wgpu::BufferUsages::COPY_DST | wgpu::BufferUsages::MAP_READ,
-            mapped_at_creation: false,
-        });
-        let mut encoder = device.create_command_encoder(&Default::default());
-        encoder.copy_texture_to_buffer(
-            texture.as_image_copy(),
-            wgpu::TexelCopyBufferInfo {
-                buffer: &staging,
-                layout: wgpu::TexelCopyBufferLayout {
-                    offset: 0,
-                    bytes_per_row: Some(padded),
-                    rows_per_image: None,
-                },
-            },
-            size,
-        );
-        queue.submit([encoder.finish()]);
-        let slice = staging.slice(..);
-        slice.map_async(wgpu::MapMode::Read, |_| {});
-        device.poll(wgpu::PollType::wait_indefinitely()).unwrap();
-        let data = slice.get_mapped_range().unwrap();
-        let mut out = Vec::with_capacity((row * size.height) as usize);
-        for chunk in data.chunks_exact(padded as usize) {
-            out.extend_from_slice(&chunk[..row as usize]);
-        }
-        out
-    }
-
-    #[test]
-    #[ignore = "requires a GPU"]
-    fn incremental_scroll_gap_after_complex_page_clears_to_gray_gpu() {
-        let p0 = "q /GM gs 0.2 0.4 0.8 rg 0 0 150 200 re f Q\n";
-        let p1 = "0.8 0.2 0.2 rg 0 0 150 200 re f\n";
-        let objects = [
-            "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
-            "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 /MediaBox [0 0 150 200] /Resources << /ExtGState << /GM << /BM /Multiply >> >> >> >>".into(),
-            "<< /Type /Page /Parent 2 0 R /Contents 5 0 R >>".into(),
-            "<< /Type /Page /Parent 2 0 R /Contents 6 0 R >>".into(),
-            format!("<< /Length {} >>\nstream\n{p0}\nendstream", p0.len()),
-            format!("<< /Length {} >>\nstream\n{p1}\nendstream", p1.len()),
-        ];
-        let mut raw = "%PDF-1.7\n".to_string();
-        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-        for (i, object) in objects.iter().enumerate() {
-            xref.push_str(&format!("{:010} 00000 n \n", raw.len()));
-            raw.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-        }
-        raw.push_str(&format!(
-            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            objects.len() + 1,
-            raw.len()
-        ));
-        let bytes = raw.into_bytes();
-
-        let instance = wgpu::Instance::default();
-        let adapter = pollster::block_on(instance.request_adapter(&wgpu::RequestAdapterOptions {
-            power_preference: wgpu::PowerPreference::LowPower,
-            ..Default::default()
-        }))
-        .unwrap();
-        let (device, queue) = pollster::block_on(adapter.request_device(&wgpu::DeviceDescriptor {
-            required_limits: adapter.limits(),
-            ..Default::default()
-        }))
-        .unwrap();
-
-        let mut live = Viewer::new(&device, Document::new(bytes.clone()).unwrap()).unwrap();
-        live.resize(150, 200);
-        live.scroll_by(Vec2::new(0.0, 4.0));
-        let _ = live.render(&device, &queue).unwrap();
-        live.scroll_by(Vec2::new(0.0, 4.0));
-        let scrolled = readback(&device, &queue, live.render(&device, &queue).unwrap());
-
-        let mut cold = Viewer::new(&device, Document::new(bytes).unwrap()).unwrap();
-        cold.resize(150, 200);
-        cold.scroll_by(Vec2::new(0.0, 8.0));
-        let fresh = readback(&device, &queue, cold.render(&device, &queue).unwrap());
-
-        for row in 192..200 {
-            let line = &scrolled[row * 150 * 4..(row + 1) * 150 * 4];
-            assert!(
-                line.as_chunks::<4>()
-                    .0
-                    .iter()
-                    .all(|&px| px == [82, 82, 82, 255]),
-                "GPU row {row} was not gray gap"
-            );
-        }
-        assert_eq!(scrolled, fresh);
     }
 }

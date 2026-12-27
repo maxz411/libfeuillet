@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use feuillet_page::peniko::FontData;
 use feuillet_page::{Format, LayoutOptions, OpenError, Source};
 
+pub use image::image_size;
 use tree::{Section, Target};
 
 /// A parsed document, ready to lay out. Front ends implement it; the layout
@@ -188,9 +189,9 @@ pub(crate) fn lay_out(
         return None;
     }
     Some(Arc::new(source::FlowSource::new(
-        content.clone(),
+        content,
         options,
-        fonts_setup.clone(),
+        fonts_setup,
         sections,
         document,
     )))
@@ -265,9 +266,7 @@ fn lay_out_chunks(cx: &mut layout::Context, spine: &layout::Spine) -> flow::Flow
         );
         std::iter::once(head).chain(tail).collect()
     };
-    let mut flow = layout::join(chunks, spine);
-    flow.items.sort_by_key(|item| item.slice);
-    flow
+    layout::join(chunks, spine)
 }
 
 /// Which part of a section to lay out.

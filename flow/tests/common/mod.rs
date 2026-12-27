@@ -8,7 +8,7 @@ use std::sync::Arc;
 use feuillet_flow::tree::{
     Body, Break, Display, Element, Image, Length, Node, Section, Style, Target, Text,
 };
-use feuillet_flow::{Content, Heading};
+use feuillet_flow::{Content, FontFace, Heading};
 use feuillet_page::kurbo::Size;
 use feuillet_page::peniko::{Blob, FontData};
 use feuillet_page::{Format, LayoutOptions, Margins, Source, TextLayer};
@@ -22,6 +22,7 @@ pub struct Book {
     pub sections: Vec<Section>,
     pub resources: HashMap<String, Arc<[u8]>>,
     pub contents: Vec<Heading>,
+    pub fonts: Vec<FontFace>,
 }
 
 impl Content for Book {
@@ -40,6 +41,9 @@ impl Content for Book {
     fn contents(&self) -> Vec<Heading> {
         self.contents.clone()
     }
+    fn fonts(&self) -> Vec<FontFace> {
+        self.fonts.clone()
+    }
 }
 
 pub fn book(sections: Vec<Vec<Node>>) -> Book {
@@ -50,6 +54,7 @@ pub fn book(sections: Vec<Vec<Node>>) -> Book {
             .collect(),
         resources: HashMap::new(),
         contents: Vec::new(),
+        fonts: Vec::new(),
     }
 }
 

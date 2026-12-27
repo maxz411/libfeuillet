@@ -16,6 +16,7 @@ rbook = { version = "0.7.13", default-features = false, features = ["threadsafe"
 html5ever = "0.40.1"
 # Stylesheet rules and selectors; the cascade is ours.
 simplecss = "0.2.2"
+percent-encoding = "2.3.2"
 # Embedded fonts: WOFF and WOFF2 to OpenType, and the key for obfuscated ones.
 wuff = "0.2.10"
 sha1 = "0.10.7"

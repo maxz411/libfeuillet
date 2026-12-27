@@ -3,12 +3,12 @@
 use std::collections::{HashMap, HashSet};
 use std::sync::Arc;
 
-use feuillet_flow::tree::{Body, Display, Element, Image, Marker, Node, Style, Text, WhiteSpace};
+use feuillet_flow::tree::{Body, Display, Element, Image, Node, Style, Text, WhiteSpace};
 use html5ever::ns;
 
 use crate::Book;
 use crate::cascade::Cascade;
-use crate::css::{self, Computed, Display as Disp, ListStyle};
+use crate::css::{self, Computed, Display as Disp};
 use crate::dom::{self, Data, Dom, Id};
 
 pub struct Builder<'a> {
@@ -79,9 +79,7 @@ impl<'a> Builder<'a> {
     }
 
     fn compute(&self, id: Id, parent: &Computed) -> Computed {
-        let Some(e) = self.dom.element(id) else {
-            return Computed::compute(parent, std::iter::empty());
-        };
+        let e = self.dom.element(id).expect("an element");
         let hints = self.hints(id, e);
         let hints = css::declarations(&hints);
         let inline = css::declarations(e.attr("style").unwrap_or(""));
@@ -320,7 +318,7 @@ impl<'a> Builder<'a> {
         let display = self.display(id, c);
         let mut kids = Vec::new();
         self.children(id, c, &mut kids);
-        let node = self.make(Some(id), display, c, Body::Children(kids));
+        let node = self.make(id, display, c, Body::Children(kids));
         out.push(node);
     }
 
@@ -336,34 +334,24 @@ impl<'a> Builder<'a> {
                 let counter = self.counters.last_mut().expect("a counter");
                 let n = value.unwrap_or(counter.next);
                 counter.next = n + counter.step;
-                Display::ListItem(match c.list_style {
-                    ListStyle::None => Marker::None,
-                    ListStyle::Disc => Marker::Disc,
-                    ListStyle::Circle => Marker::Circle,
-                    ListStyle::Square => Marker::Square,
-                    other => {
-                        css::marker_text(other, n).map_or(Marker::None, |t| Marker::Text(t.into()))
-                    }
-                })
+                Display::ListItem(css::marker(c.list_style, n))
             }
             _ => Display::Block,
         }
     }
 
-    fn make(&mut self, id: Option<Id>, display: Display, c: &Computed, body: Body) -> Node {
-        let e = id.and_then(|id| self.dom.element(id));
-        let anchor = e.and_then(|e| {
-            e.attr("id")
-                .or_else(|| (e.local() == "a").then(|| e.attr("name")).flatten())
-        });
-        let anchor = anchor
+    fn make(&mut self, id: Id, display: Display, c: &Computed, body: Body) -> Node {
+        let e = self.dom.element(id).expect("an element");
+        let anchor = e
+            .attr("id")
+            .or_else(|| (e.local() == "a").then(|| e.attr("name")).flatten())
             .map(str::trim)
             .filter(|a| !a.is_empty())
             .map(Arc::<str>::from)
             .filter(|a| self.ids.insert(a.clone()));
-        let link = e
-            .filter(|e| e.local() == "a")
-            .and_then(|e| e.attr("href"))
+        let link = (e.local() == "a")
+            .then(|| e.attr("href"))
+            .flatten()
             .and_then(|href| self.book.link(self.path, href));
         Node::Element(Element {
             display,
@@ -371,7 +359,7 @@ impl<'a> Builder<'a> {
             body,
             id: anchor,
             link,
-            source: e.map_or(0, |e| e.source),
+            source: e.source,
         })
     }
 
@@ -445,7 +433,7 @@ impl<'a> Builder<'a> {
                 } else {
                     Display::Block
                 };
-                let node = self.make(Some(id), display, c, Body::Image(Image { source, alt }));
+                let node = self.make(id, display, c, Body::Image(Image { source, alt }));
                 out.push(node);
             }
             None if !alt.trim().is_empty() => out.push(Node::Text(Text {
@@ -496,7 +484,7 @@ impl<'a> Builder<'a> {
         let display = self.display(id, &c);
         let at = e.source;
         let node = self.make(
-            Some(id),
+            id,
             display,
             &c,
             Body::Children(vec![Node::Text(Text {
@@ -514,7 +502,7 @@ impl<'a> Builder<'a> {
         rows.extend(parts.footer);
         out.extend(parts.before);
         let node = self.make(
-            Some(id),
+            id,
             Display::Table {
                 collapse: c.border_collapse,
             },
@@ -629,12 +617,7 @@ impl<'a> Builder<'a> {
             }
         }
         let cells = self.wrap_cells(id, c, cells);
-        self.make(
-            Some(id),
-            Display::TableRow { header },
-            c,
-            Body::Children(cells),
-        )
+        self.make(id, Display::TableRow { header }, c, Body::Children(cells))
     }
 
     /// Puts runs of what isn't a cell into anonymous cells.
@@ -691,7 +674,7 @@ impl<'a> Builder<'a> {
         };
         let mut kids = Vec::new();
         self.children(id, c, &mut kids);
-        self.make(Some(id), display, c, Body::Children(kids))
+        self.make(id, display, c, Body::Children(kids))
     }
 
     fn anonymous(&mut self, near: Id, display: Display, c: &Computed, kids: Vec<Node>) -> Node {
@@ -734,7 +717,7 @@ fn is_white(text: &str) -> bool {
         .all(|b| matches!(b, b' ' | b'\t' | b'\n' | b'\r' | b'\x0c'))
 }
 
-fn collapse(text: &str) -> String {
+pub(crate) fn collapse(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 

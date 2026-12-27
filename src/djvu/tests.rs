@@ -474,12 +474,7 @@ fn text_page(rotation: Rotation) -> Vec<u8> {
 
 #[test]
 fn text_boxes_lie_over_their_glyphs() {
-    for rotation in [
-        Rotation::Rot0,
-        Rotation::Rot90Cw,
-        Rotation::Rot180,
-        Rotation::Rot90Ccw,
-    ] {
+    for rotation in ROTATIONS {
         let source = open_bytes(text_page(rotation));
         let text = source.text(0);
         let lines: Vec<_> = text.lines.iter().map(|line| line.text.as_str()).collect();
@@ -494,17 +489,8 @@ fn text_boxes_lie_over_their_glyphs() {
         assert_eq!(text.lines[1].glyphs.len(), 1);
 
         let raster = raster(&source, 0);
-        let (w, h) = raster.size();
-        let (_, _, pixels) = render(
-            &*raster,
-            PixelRect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            },
-            1,
-        );
+        let (w, _) = raster.size();
+        let (_, _, pixels) = render(&*raster, whole(&*raster), 1);
         let scale = 300. / 72.;
         let ink = |x: f64, y: f64| {
             let at = ((y as u32 * w + x as u32) * 4) as usize;
@@ -713,15 +699,7 @@ fn a_page_that_fails_to_decode_draws_nothing() {
     let source = open_bytes(file);
     let raster = raster(&source, 0);
     let mut out = Vec::new();
-    let region = PixelRect {
-        x: 0,
-        y: 0,
-        width: 40,
-        height: 40,
-    };
-    // Whatever the decoder makes of it, never a panic, and the same answer twice.
-    let first = raster.render(region, 1, &mut out);
-    assert_eq!(raster.render(region, 1, &mut out), first);
+    assert_eq!(raster.render(whole(&*raster), 1, &mut out), None);
     assert!(source.text(0).lines.is_empty());
 }
 
@@ -795,12 +773,7 @@ fn real_files() {
         for page in [0, pages / 3, pages / 2, pages * 2 / 3, pages - 1] {
             let raster = raster(&source, page);
             let (w, h) = raster.size();
-            let whole = PixelRect {
-                x: 0,
-                y: 0,
-                width: w,
-                height: h,
-            };
+            let whole = whole(&*raster);
             let mut out = Vec::new();
             let start = Instant::now();
             raster.render(whole, 8, &mut out);

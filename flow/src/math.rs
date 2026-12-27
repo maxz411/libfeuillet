@@ -13,7 +13,7 @@ use ratex_types::math_style::MathStyle;
 use ratex_types::path_command::PathCommand;
 use read_fonts::{FontRef, TableProvider};
 
-use super::{Context, Paragraph};
+use super::{Context, Formula, Paragraph};
 use crate::tree::{Family, Generic, Style, WhiteSpace};
 
 macro_rules! katex {
@@ -56,15 +56,6 @@ fn faces() -> &'static [FontData] {
             .map(|(_, bytes)| FontData::new(Blob::new(Arc::new(*bytes)), 0))
             .collect()
     })
-}
-
-/// A laid-out formula: its box in points, the baseline `height` below its
-/// top, and what it draws from its top left.
-pub(crate) struct Formula {
-    pub width: f64,
-    pub height: f64,
-    pub depth: f64,
-    pub ops: Vec<Op>,
 }
 
 /// Closes the gap RaTeX leaves before an indexed root's surd.

@@ -100,7 +100,6 @@ pub fn decode_bzz(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
                 mtfno = 128 + decode_bin(&mut zp, &mut ctx, 133, 7);
             } else {
                 mtfno = 256;
-                *dst = 0;
                 if markerpos.is_some() {
                     return Err(Error::InvalidBzz("duplicate EOB marker in block".into()));
                 }
@@ -150,9 +149,7 @@ pub fn decode_bzz(input: &[u8], max_output: usize) -> Result<Vec<u8>> {
         posn.resize(blocksize, 0);
 
         for i in 0..blocksize {
-            if i == markerpos {
-                posn[i] = 0;
-            } else {
+            if i != markerpos {
                 let c = posc[i] as usize;
                 posn[i] = count[c];
                 count[c] += 1;
@@ -295,19 +292,15 @@ pub fn encode_bzz(input: &[u8]) -> Vec<u8> {
                         (68, 69, 6, 64),
                         (132, 133, 7, 128),
                     ];
-                    let mut coded = false;
+                    // EOB (256) is all flag bits 0.
                     for (flag_ctx, bin_off, bits, base) in ranges {
                         if mtfno < base * 2 {
                             enc.encode(1, &mut ctx[flag_ctx]);
                             encode_bin(&mut enc, &mut ctx, bin_off, mtfno - base, bits);
-                            coded = true;
                             break;
                         } else {
                             enc.encode(0, &mut ctx[flag_ctx]);
                         }
-                    }
-                    if !coded {
-                        // EOB (256): all 9 flag bits were 0.
                     }
                 }
             }

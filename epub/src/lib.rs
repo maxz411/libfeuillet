@@ -3,7 +3,7 @@
 //! - **Container.** The first rootfile of `META-INF/container.xml` is the
 //!   package. Each spine item is a [`Section`]: the linear ones in spine
 //!   order, then the non-linear ones, so links into them resolve. Items that
-//!   aren't XHTML or are missing from the archive are skipped.
+//!   are neither HTML, XML nor SVG, or missing from the archive, are skipped.
 //! - **Protection.** A book with `META-INF/rights.xml` or `META-INF/sinf.xml`,
 //!   or whose `META-INF/encryption.xml` names any algorithm other than the
 //!   two font obfuscations (`http://www.idpf.org/2008/embedding` and
@@ -58,7 +58,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 
 use feuillet_flow::tree::{Section, Target};
 use feuillet_flow::{Content, FontFace, Heading};
-use feuillet_page::{Format, OpenError};
+use feuillet_page::{Format, OpenError, scheme};
 
 use fixed::FixedPage;
 use fonts::Obfuscation;
@@ -309,6 +309,7 @@ impl Epub {
         }
         out.push(text);
     }
+
     /// The `@font-face` fonts of the book's stylesheets and of the content
     /// documents' `<style>` elements, then the book's other fonts under the
     /// family names inside them, which is how styles name fonts a book
@@ -405,7 +406,7 @@ impl Book {
     /// Where an `href` in the document at `base` leads, if anywhere.
     pub(crate) fn link(&self, base: &str, href: &str) -> Option<Target> {
         let href = href.trim();
-        if let Some(scheme) = path::scheme(href) {
+        if let Some(scheme) = scheme(href) {
             let scheme = scheme.to_ascii_lowercase();
             return matches!(scheme.as_str(), "http" | "https" | "mailto")
                 .then(|| Target::External(href.into()));
@@ -430,7 +431,7 @@ impl Book {
                 .to_ascii_lowercase();
             return (kind.starts_with("image/") && !kind.contains("svg")).then(|| src.into());
         }
-        if path::scheme(src).is_some() {
+        if scheme(src).is_some() {
             return None;
         }
         let (path, _) = path::resolve(base, src)?;
@@ -457,26 +458,12 @@ fn headings<'a>(
     entries
         .filter_map(|entry| {
             let children = headings(book, entry.iter());
-            let title = entry
-                .label()
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
-            let target = entry.href().and_then(|href| {
-                let href = href.as_str();
-                let (path, fragment) = match href.split_once('#') {
-                    Some((p, f)) => (p, Some(f)),
-                    None => (href, None),
-                };
-                let section = *book.by_path.get(&path::archive_path(path))?;
-                Some(Target::Internal {
-                    section,
-                    id: fragment
-                        .map(path::percent_decode)
-                        .filter(|f| !f.is_empty())
-                        .map(Into::into),
-                })
-            });
+            let title = build::collapse(entry.label());
+            // Only what is in the book: a web address leads nowhere here.
+            let target = entry
+                .href()
+                .and_then(|href| book.link("", href.as_str()))
+                .filter(|target| matches!(target, Target::Internal { .. }));
             if title.is_empty() && children.is_empty() {
                 return None;
             }

@@ -1,7 +1,7 @@
 //! Collect the text layer in drawing order, using the same transform as the scene.
 use std::sync::Arc;
-use std::sync::atomic::{AtomicBool, Ordering};
 
+use crate::cpu::is_cancelled;
 use crate::document::{RendererContent, interpret_cancellable};
 use crate::{CancelToken, Document, Renderer, SnapshotError, device::UNITS_PER_EM};
 use hayro_interpret::font::{Glyph, GlyphRun};
@@ -57,11 +57,7 @@ impl Renderer {
         page: usize,
         cancel: Option<&CancelToken>,
     ) -> Result<TextLayer, SnapshotError> {
-        let cancel_flag: Option<Arc<AtomicBool>> = cancel.map(|c| Arc::clone(&c.0));
-        if cancel_flag
-            .as_ref()
-            .is_some_and(|c| c.load(Ordering::Relaxed))
-        {
+        if is_cancelled(cancel) {
             return Err(SnapshotError::Cancelled);
         }
         match &self.content {
@@ -74,11 +70,9 @@ impl Renderer {
                     bounds,
                     ..Default::default()
                 };
-                interpret_cancellable(p, bounds, &mut device, cancel_flag.clone());
-                if cancel_flag
-                    .as_ref()
-                    .is_some_and(|c| c.load(Ordering::Relaxed))
-                {
+                let flag = cancel.map(|c| Arc::clone(&c.0));
+                interpret_cancellable(p, bounds, &mut device, flag);
+                if is_cancelled(cancel) {
                     return Err(SnapshotError::Cancelled);
                 }
                 Ok(TextLayer {
@@ -91,10 +85,7 @@ impl Renderer {
                     return Err(SnapshotError::Invalid);
                 }
                 let layer = laid.source.text(page);
-                if cancel_flag
-                    .as_ref()
-                    .is_some_and(|c| c.load(Ordering::Relaxed))
-                {
+                if is_cancelled(cancel) {
                     return Err(SnapshotError::Cancelled);
                 }
                 Ok(layer)

@@ -13,12 +13,11 @@ use feuillet::{
     OutlineEntry,
 };
 
+mod common;
+
 /// A TrueType font whose glyph 1 is a square, 500 units wide and 700 tall,
 /// on 1000 units to the em.
 fn square_font() -> FontData {
-    fn table(tag: &[u8; 4], data: Vec<u8>) -> ([u8; 4], Vec<u8>) {
-        (*tag, data)
-    }
     let be16 = |v: i16| v.to_be_bytes();
     let mut head = Vec::new();
     head.extend(0x0001_0000u32.to_be_bytes()); // version
@@ -66,12 +65,12 @@ fn square_font() -> FontData {
         hmtx.extend(be16(v));
     }
     let tables = [
-        table(b"glyf", glyf),
-        table(b"head", head),
-        table(b"hhea", hhea),
-        table(b"hmtx", hmtx),
-        table(b"loca", loca),
-        table(b"maxp", maxp),
+        (b"glyf", glyf),
+        (b"head", head),
+        (b"hhea", hhea),
+        (b"hmtx", hmtx),
+        (b"loca", loca),
+        (b"maxp", maxp),
     ];
     let mut font = Vec::new();
     font.extend(0x0001_0000u32.to_be_bytes());
@@ -80,7 +79,7 @@ fn square_font() -> FontData {
     let mut offset = 12 + 16 * tables.len();
     let mut body = Vec::new();
     for (tag, data) in &tables {
-        font.extend(tag);
+        font.extend(*tag);
         font.extend(0u32.to_be_bytes());
         font.extend((offset as u32).to_be_bytes());
         font.extend((data.len() as u32).to_be_bytes());
@@ -297,15 +296,9 @@ fn document_source() -> Arc<Pages> {
 }
 
 fn document() -> (Document, Arc<Halves>) {
-    let picture = Arc::new(Halves {
-        reductions: Mutex::default(),
-    });
-    let source = Pages {
-        font: square_font(),
-        picture: picture.clone(),
-        options: LayoutOptions::default(),
-    };
-    let document = Document::from_source(Arc::new(source), b"# Notes\n".as_slice().into());
+    let source = document_source();
+    let picture = source.picture.clone();
+    let document = Document::from_source(source, b"# Notes\n".as_slice().into());
     (document, picture)
 }
 
@@ -610,16 +603,7 @@ fn reads_text_links_outline_and_locations_from_the_source() {
     assert_eq!(larger.resolve(location).page, 1);
     assert_eq!(document.page_count(), 2);
     // Markdown follows an edit between two versions of a file.
-    let edited = Document::from_source(
-        Arc::new(Pages {
-            font: square_font(),
-            picture: Arc::new(Halves {
-                reductions: Mutex::default(),
-            }),
-            options: LayoutOptions::default(),
-        }),
-        b"# Notes and more\n".as_slice().into(),
-    );
+    let edited = Document::from_source(document_source(), b"# Notes and more\n".as_slice().into());
     let end = Location {
         section: 0,
         offset: 7,
@@ -681,30 +665,14 @@ fn linked_pdf() -> Vec<u8> {
             .into(),
         "<< /Type /Annot /Subtype /Text /Rect [10 100 30 120] >>".into(),
     ];
-    pdf(&objects)
-}
-
-/// A PDF of these objects, the first its catalog.
-fn pdf(objects: &[String]) -> Vec<u8> {
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        objects.len() + 1,
-        pdf.len()
-    ));
-    pdf.into_bytes()
+    common::pdf(&objects)
 }
 
 /// Destinations on a rotated page come out as the displayed top left of
 /// what they give, and a `/D` that loops back on itself leads nowhere.
 #[test]
 fn reads_destinations_on_a_rotated_page() {
-    let document = Document::new(pdf(&[
+    let document = Document::new(common::pdf(&[
         "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
         "<< /Type /Pages /Kids [3 0 R 4 0 R] /Count 2 >>".into(),
         "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 300] /Annots [5 0 R 6 0 R 7 0 R] >>"
@@ -757,7 +725,7 @@ fn skips_hidden_links_and_repeated_name_tree_kids() {
         objects.push(format!("<< /Kids [{next} 0 R {next} 0 R] >>"));
     }
     objects.push("<< /Names [(other) [3 0 R /Fit]] >>".into());
-    let document = Document::new(pdf(&objects)).unwrap();
+    let document = Document::new(common::pdf(&objects)).unwrap();
     let links = document.links(0);
     assert_eq!(links.len(), 1);
     assert_eq!(links[0].rect, Rect::new(10., 280., 20., 290.));

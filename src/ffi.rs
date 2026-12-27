@@ -14,6 +14,11 @@ use std::{
     ptr::null_mut,
 };
 
+/// Runs `f`, with a panic as `None`: none may cross into C.
+fn guard<T>(f: impl FnOnce() -> Option<T>) -> Option<T> {
+    catch_unwind(AssertUnwindSafe(f)).ok().flatten()
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn feuillet_open(bytes: *const u8, length: usize) -> *mut Document {
     // SAFETY: the same input buffer contract applies to both entry points.
@@ -27,6 +32,22 @@ struct FeuilletOpenResult {
     password_required: bool,
 }
 
+impl From<Result<Document, LoadPdfError>> for FeuilletOpenResult {
+    fn from(opened: Result<Document, LoadPdfError>) -> Self {
+        match opened {
+            Ok(doc) => Self {
+                document: Box::into_raw(Box::new(doc)),
+                password_required: false,
+            },
+            Err(err) => Self {
+                document: null_mut(),
+                password_required: err
+                    == LoadPdfError::Decryption(DecryptionError::PasswordProtected),
+            },
+        }
+    }
+}
+
 #[unsafe(no_mangle)]
 unsafe extern "C" fn feuillet_open_with_password(
     bytes: *const u8,
@@ -38,32 +59,13 @@ unsafe extern "C" fn feuillet_open_with_password(
         if bytes.is_null() || length > isize::MAX as usize {
             return FeuilletOpenResult::default();
         }
-        let password = if password_length == 0 {
-            ""
-        } else {
-            if password.is_null() || password_length > isize::MAX as usize {
-                return FeuilletOpenResult::default();
-            }
-            // SAFETY: the caller supplies readable buffers for the duration of this call.
-            let raw = unsafe { std::slice::from_raw_parts(password, password_length) };
-            let Ok(password) = std::str::from_utf8(raw) else {
-                return FeuilletOpenResult::default();
-            };
-            password
+        // SAFETY: the caller supplies readable buffers for the duration of this call.
+        let Some(password) = (unsafe { utf8(password, password_length) }) else {
+            return FeuilletOpenResult::default();
         };
         // SAFETY: as above, for the PDF data.
         let data = unsafe { std::slice::from_raw_parts(bytes, length) };
-        match Document::new_with_password(data.to_vec(), password) {
-            Ok(doc) => FeuilletOpenResult {
-                document: Box::into_raw(Box::new(doc)),
-                password_required: false,
-            },
-            Err(err) => FeuilletOpenResult {
-                document: null_mut(),
-                password_required: err
-                    == LoadPdfError::Decryption(DecryptionError::PasswordProtected),
-            },
-        }
+        Document::new_with_password(data.to_vec(), password).into()
     })
     .unwrap_or_default()
 }
@@ -98,21 +100,9 @@ unsafe extern "C" fn feuillet_open_borrowed(
     release_context: *mut c_void,
 ) -> FeuilletOpenResult {
     catch_unwind(|| {
-        if (length > 0 && bytes.is_null()) || length > isize::MAX as usize {
+        // SAFETY: caller supplies readable password bytes for this call.
+        let Some(password) = (unsafe { utf8(password, password_length) }) else {
             return FeuilletOpenResult::default();
-        }
-        let password = if password_length == 0 {
-            ""
-        } else {
-            if password.is_null() || password_length > isize::MAX as usize {
-                return FeuilletOpenResult::default();
-            }
-            // SAFETY: caller supplies readable UTF-8 password bytes for this call.
-            let raw = unsafe { std::slice::from_raw_parts(password, password_length) };
-            let Ok(password) = std::str::from_utf8(raw) else {
-                return FeuilletOpenResult::default();
-            };
-            password
         };
         let cleanup = BorrowedRelease {
             release,
@@ -124,17 +114,7 @@ unsafe extern "C" fn feuillet_open_borrowed(
         let opened = unsafe {
             Document::new_borrowed_with_password(bytes, length, password, move || cleanup.run())
         };
-        match opened {
-            Ok(doc) => FeuilletOpenResult {
-                document: Box::into_raw(Box::new(doc)),
-                password_required: false,
-            },
-            Err(err) => FeuilletOpenResult {
-                document: null_mut(),
-                password_required: err
-                    == LoadPdfError::Decryption(DecryptionError::PasswordProtected),
-            },
-        }
+        opened.into()
     })
     .unwrap_or_default()
 }
@@ -180,7 +160,7 @@ struct FeuilletSize {
 
 #[unsafe(no_mangle)]
 extern "C" fn feuillet_page_size(doc: Option<&Document>, page: usize) -> FeuilletSize {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc.filter(|doc| page < doc.page_count())?;
         let size = doc.page_size(page);
         (size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0)
@@ -188,9 +168,7 @@ extern "C" fn feuillet_page_size(doc: Option<&Document>, page: usize) -> Feuille
                 width: size.width,
                 height: size.height,
             })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -204,24 +182,17 @@ extern "C" fn feuillet_snapshot(
     bottom: f64,
     edge: u16,
 ) -> *mut Snapshot {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc?;
         if page >= doc.page_count() {
             return None;
         }
         let size = doc.page_size(page);
-        let region = Rect::new(
-            left * size.width,
-            top * size.height,
-            right * size.width,
-            bottom * size.height,
-        );
+        let region = region(size, left, top, right, bottom);
         doc.snapshot(page, region, edge)
             .map(Box::new)
             .map(Box::into_raw)
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(null_mut())
 }
 
@@ -337,7 +308,7 @@ fn visit_lines(
     page: usize,
     mut visit: impl FnMut(&TextLine, Size),
 ) -> FeuilletTextLayer {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc.filter(|doc| page < doc.page_count())?;
         let size = doc.page_size(page);
         if !size.is_finite() || size.width <= 0. || size.height <= 0. {
@@ -351,9 +322,7 @@ fn visit_lines(
             lines: layer.lines.len(),
             image_fraction: layer.image_fraction,
         })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -461,6 +430,25 @@ unsafe fn borrowed<'a, T>(items: *const T, length: usize) -> Option<&'a [T]> {
     }
     // SAFETY: the caller's contract above.
     Some(unsafe { std::slice::from_raw_parts(items, length) })
+}
+
+/// A borrowed UTF-8 string, empty when `length` is zero.
+///
+/// # Safety
+/// The buffer must satisfy [`borrowed`].
+unsafe fn utf8<'a>(bytes: *const u8, length: usize) -> Option<&'a str> {
+    // SAFETY: the caller's contract.
+    std::str::from_utf8(unsafe { borrowed(bytes, length) }?).ok()
+}
+
+/// A region given as fractions of a page's size, in points.
+fn region(size: Size, left: f64, top: f64, right: f64, bottom: f64) -> Rect {
+    Rect::new(
+        left * size.width,
+        top * size.height,
+        right * size.width,
+        bottom * size.height,
+    )
 }
 
 /// # Safety
@@ -611,30 +599,20 @@ unsafe extern "C" fn feuillet_set_layer(
     remove: *const FeuilletRemoval,
     remove_count: usize,
 ) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc?;
         // SAFETY: the caller supplies readable arrays for the duration of this call.
         let edits = unsafe { edits(put, put_count, remove, remove_count) }?;
         doc.set_layer(&edits).ok()
-    }))
-    .ok()
-    .flatten()
+    })
     .is_some()
 }
 
 #[repr(C)]
+#[derive(Default)]
 struct FeuilletBytes {
     bytes: *mut u8,
     length: usize,
-}
-
-impl Default for FeuilletBytes {
-    fn default() -> Self {
-        Self {
-            bytes: null_mut(),
-            length: 0,
-        }
-    }
 }
 
 #[unsafe(no_mangle)]
@@ -646,7 +624,7 @@ unsafe extern "C" fn feuillet_save(
     remove_count: usize,
     modified: i64,
 ) -> FeuilletBytes {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc?;
         // SAFETY: the caller supplies readable arrays for the duration of this call.
         let edits = unsafe { edits(put, put_count, remove, remove_count) }?;
@@ -656,9 +634,7 @@ unsafe extern "C" fn feuillet_save(
             bytes: Box::into_raw(bytes).cast(),
             length,
         })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -677,7 +653,7 @@ unsafe extern "C" fn feuillet_free_bytes(bytes: FeuilletBytes) {
 
 #[unsafe(no_mangle)]
 extern "C" fn feuillet_edit_status(doc: Option<&Document>) -> c_int {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc?;
         Some(match doc.edit_error() {
             Some(EditError::Unsupported) => 4,
@@ -685,9 +661,7 @@ extern "C" fn feuillet_edit_status(doc: Option<&Document>) -> c_int {
             None if !doc.may_annotate() => 2,
             None => 1,
         })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(0)
 }
 
@@ -697,7 +671,7 @@ extern "C" fn feuillet_permissions(
     permissions: Option<&mut u32>,
     owner: Option<&mut bool>,
 ) -> bool {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let encryption = doc?.encryption()?;
         if let Some(permissions) = permissions {
             *permissions = encryption.permissions();
@@ -706,9 +680,7 @@ extern "C" fn feuillet_permissions(
             *owner = encryption.owner();
         }
         Some(())
-    }))
-    .ok()
-    .flatten()
+    })
     .is_some()
 }
 
@@ -731,20 +703,18 @@ struct FeuilletLayout {
 
 impl FeuilletLayout {
     fn options(layout: Option<&Self>) -> LayoutOptions {
-        layout
-            .map_or_else(LayoutOptions::default, |layout| LayoutOptions {
-                page: Size::new(layout.page_width, layout.page_height),
-                margins: Margins {
-                    top: layout.margin_top,
-                    right: layout.margin_right,
-                    bottom: layout.margin_bottom,
-                    left: layout.margin_left,
-                },
-                font_size: layout.font_size,
-                continuous: layout.continuous,
-                start: layout.has_start.then(|| layout.start.into()),
-            })
-            .normalized()
+        layout.map_or_else(LayoutOptions::default, |layout| LayoutOptions {
+            page: Size::new(layout.page_width, layout.page_height),
+            margins: Margins {
+                top: layout.margin_top,
+                right: layout.margin_right,
+                bottom: layout.margin_bottom,
+                left: layout.margin_left,
+            },
+            font_size: layout.font_size,
+            continuous: layout.continuous,
+            start: layout.has_start.then(|| layout.start.into()),
+        })
     }
 }
 
@@ -858,16 +828,9 @@ unsafe extern "C" fn feuillet_open_with(
         if let Some(options) = options {
             named = format(options.format)
                 .ok_or_else(|| OpenError::Unsupported("unknown format number".into()))?;
-            if options.password_length != 0 {
-                if options.password.is_null() || options.password_length > isize::MAX as usize {
-                    return Err(OpenError::Password);
-                }
-                // SAFETY: as above.
-                let raw = unsafe {
-                    std::slice::from_raw_parts(options.password, options.password_length)
-                };
-                password = std::str::from_utf8(raw).map_err(|_| OpenError::Password)?;
-            }
+            // SAFETY: as above.
+            password = unsafe { utf8(options.password, options.password_length) }
+                .ok_or(OpenError::Password)?;
             // SAFETY: as above.
             layout = unsafe { options.layout.as_ref() };
             resources = options.read_resource.map(|read| HostResources {
@@ -884,7 +847,7 @@ unsafe extern "C" fn feuillet_open_with(
             resources: resources.as_ref().map(|r| r as &dyn Resources),
             fonts: &[],
         };
-        match FileKind::of(data, &options)? {
+        match FileKind::of(data, &options) {
             FileKind::Pdf { detected } => Document::open_pdf(data.to_vec(), password, detected),
             FileKind::Laid(format) => Document::open_laid(format, data.into(), &options),
         }
@@ -953,16 +916,14 @@ extern "C" fn feuillet_themed(
         let [_, r, g, b] = color.to_be_bytes();
         [r, g, b]
     };
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         doc?.themed(theme.map(|theme| Theme {
             paper: rgb(theme.paper),
             text: rgb(theme.text),
         }))
         .map(Box::new)
         .map(Box::into_raw)
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(null_mut())
 }
 
@@ -972,7 +933,7 @@ extern "C" fn feuillet_relayout(
     layout: Option<&FeuilletLayout>,
     cancel: Option<&CancelToken>,
 ) -> *mut Document {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let never = CancelToken::new();
         doc?.relaid_unless(
             &FeuilletLayout::options(layout),
@@ -980,9 +941,7 @@ extern "C" fn feuillet_relayout(
         )
         .map(Box::new)
         .map(Box::into_raw)
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(null_mut())
 }
 
@@ -994,13 +953,11 @@ extern "C" fn feuillet_relayout_near(
     above: f64,
     below: f64,
 ) -> *mut Document {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         doc?.relaid_near(&FeuilletLayout::options(layout), near.into(), above, below)
             .map(Box::new)
             .map(Box::into_raw)
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(null_mut())
 }
 
@@ -1063,12 +1020,10 @@ fn destination(doc: &Document, to: Destination) -> FeuilletDestination {
 
 #[unsafe(no_mangle)]
 extern "C" fn feuillet_locate(doc: Option<&Document>, page: usize, y: f64) -> FeuilletLocation {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc.filter(|doc| page < doc.page_count())?;
         Some(doc.locate(page, y * doc.page_size(page).height).into())
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -1077,12 +1032,10 @@ extern "C" fn feuillet_resolve(
     doc: Option<&Document>,
     location: FeuilletLocation,
 ) -> FeuilletDestination {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let doc = doc?;
         Some(destination(doc, doc.resolve(location.into())))
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -1092,12 +1045,7 @@ extern "C" fn feuillet_carry(
     location: FeuilletLocation,
     to: Option<&Document>,
 ) -> FeuilletLocation {
-    catch_unwind(AssertUnwindSafe(|| {
-        Some(from?.carry(location.into(), to?).into())
-    }))
-    .ok()
-    .flatten()
-    .unwrap_or(location)
+    guard(|| Some(from?.carry(location.into(), to?).into())).unwrap_or(location)
 }
 
 type OutlineVisitor =
@@ -1127,7 +1075,7 @@ extern "C" fn feuillet_outline(
             })
             .sum()
     }
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (doc, visit) = (doc?, visit?);
         Some(walk(doc, &doc.outline(), 0, &mut |depth, entry, to| {
             visit(
@@ -1139,9 +1087,7 @@ extern "C" fn feuillet_outline(
                 to.unwrap_or_default(),
             );
         }))
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(0)
 }
 
@@ -1155,7 +1101,7 @@ extern "C" fn feuillet_links(
     context: *mut std::ffi::c_void,
     visit: Option<LinkVisitor>,
 ) -> usize {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (doc, visit) = (doc.filter(|doc| page < doc.page_count())?, visit?);
         let size = doc.page_size(page);
         let links = doc.links(page);
@@ -1176,9 +1122,7 @@ extern "C" fn feuillet_links(
             );
         }
         Some(links.len())
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(0)
 }
 
@@ -1210,7 +1154,7 @@ extern "C" fn feuillet_renderer_page_size(
     renderer: Option<&Renderer>,
     page: usize,
 ) -> FeuilletSize {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let renderer = renderer.filter(|r| page < r.page_count())?;
         let size = renderer.page_size(page);
         (size.width.is_finite() && size.height.is_finite() && size.width > 0.0 && size.height > 0.0)
@@ -1218,9 +1162,7 @@ extern "C" fn feuillet_renderer_page_size(
                 width: size.width,
                 height: size.height,
             })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -1268,23 +1210,16 @@ extern "C" fn feuillet_snapshot_size(
     bottom: f64,
     edge: u16,
 ) -> FeuilletPixelSize {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let renderer = renderer?;
         if page >= renderer.page_count() {
             return None;
         }
         let size = renderer.page_size(page);
-        let region = Rect::new(
-            left * size.width,
-            top * size.height,
-            right * size.width,
-            bottom * size.height,
-        );
+        let region = region(size, left, top, right, bottom);
         let (width, height) = renderer.snapshot_dimensions(page, region, edge)?;
         Some(FeuilletPixelSize { width, height })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -1317,12 +1252,7 @@ unsafe fn render_into(
             _ => return RENDER_INVALID,
         };
         let size = renderer.page_size(page);
-        let region = Rect::new(
-            left * size.width,
-            top * size.height,
-            right * size.width,
-            bottom * size.height,
-        );
+        let region = region(size, left, top, right, bottom);
         // SAFETY: caller supplies a writable buffer of `length` bytes for this call.
         let buf = unsafe { std::slice::from_raw_parts_mut(pixels, length) };
         let mut target = RenderTarget {
@@ -1419,7 +1349,7 @@ extern "C" fn feuillet_renderer_parts(
     context: *mut c_void,
     visit: Option<extern "C" fn(*mut c_void, *const FeuilletPart, usize)>,
 ) -> usize {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
         let size = renderer.page_size(page);
         let rgba = |color: vello::peniko::Color| color.to_rgba8().to_u8_array();
@@ -1456,9 +1386,7 @@ extern "C" fn feuillet_renderer_parts(
             .collect();
         visit(context, parts.as_ptr(), parts.len());
         Some(parts.len())
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(0)
 }
 
@@ -1473,26 +1401,19 @@ extern "C" fn feuillet_renderer_snapshot(
     edge: u16,
     cancel: Option<&CancelToken>,
 ) -> *mut Snapshot {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let renderer = renderer?;
         if page >= renderer.page_count() {
             return None;
         }
         let size = renderer.page_size(page);
-        let region = Rect::new(
-            left * size.width,
-            top * size.height,
-            right * size.width,
-            bottom * size.height,
-        );
+        let region = region(size, left, top, right, bottom);
         renderer
             .snapshot_cancellable(page, region, edge, cancel)
             .ok()
             .map(Box::new)
             .map(Box::into_raw)
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(null_mut())
 }
 
@@ -1504,7 +1425,7 @@ extern "C" fn feuillet_renderer_text_layer(
     visit: Option<LineVisitor>,
     cancel: Option<&CancelToken>,
 ) -> FeuilletTextLayer {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
         let size = renderer.page_size(page);
         if !(size.width > 0.0 && size.height > 0.0) {
@@ -1527,9 +1448,7 @@ extern "C" fn feuillet_renderer_text_layer(
             lines,
             image_fraction: layer.image_fraction,
         })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -1541,7 +1460,7 @@ extern "C" fn feuillet_renderer_text_layout(
     visit: Option<LayoutVisitor>,
     cancel: Option<&CancelToken>,
 ) -> FeuilletTextLayer {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
         let size = renderer.page_size(page);
         if !(size.width > 0.0 && size.height > 0.0) {
@@ -1571,9 +1490,7 @@ extern "C" fn feuillet_renderer_text_layout(
             lines: layer.lines.len(),
             image_fraction: layer.image_fraction,
         })
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or_default()
 }
 
@@ -1625,7 +1542,7 @@ extern "C" fn feuillet_renderer_outline(
             })
             .sum()
     }
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (renderer, visit) = (renderer?, visit?);
         Some(walk(
             renderer,
@@ -1642,9 +1559,7 @@ extern "C" fn feuillet_renderer_outline(
                 );
             },
         ))
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(0)
 }
 
@@ -1655,7 +1570,7 @@ extern "C" fn feuillet_renderer_links(
     context: *mut c_void,
     visit: Option<LinkVisitor>,
 ) -> usize {
-    catch_unwind(AssertUnwindSafe(|| {
+    guard(|| {
         let (renderer, visit) = (renderer.filter(|r| page < r.page_count())?, visit?);
         let size = renderer.page_size(page);
         let links = renderer.links(page);
@@ -1676,8 +1591,6 @@ extern "C" fn feuillet_renderer_links(
             );
         }
         Some(links.len())
-    }))
-    .ok()
-    .flatten()
+    })
     .unwrap_or(0)
 }

@@ -23,7 +23,8 @@ use winit::window::{CursorIcon, Window, WindowId};
 const STEP: f64 = 60.0;
 
 // The blit reads the page one-to-one, then draws two 36-point buttons without
-// touching the viewer's cached pixels. The pointer and button size are in device pixels.
+// touching the viewer's cached pixels. The buttons' center is in device pixels and the
+// pointer is in points from it.
 const DISPLAY: &str = r#"
 @group(0) @binding(0) var page: texture_2d<f32>;
 @group(0) @binding(1) var<uniform> controls: array<vec4f, 2>;

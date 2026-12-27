@@ -142,6 +142,7 @@ fn opens_spine_metadata_and_navigation() {
               two </a></li></ol></li>
               <li><span>Group</span><ol><li><a href="c%202.xhtml">Two</a></li></ol></li>
               <li><a href="notes.xhtml#n1">Notes</a></li>
+              <li><a href="https://example.com/">Web</a></li>
             </ol></nav>
             <nav epub:type="landmarks"><ol><li><a href="c1.xhtml">Start</a></li></ol></nav>"##,
     );
@@ -172,7 +173,7 @@ fn opens_spine_metadata_and_navigation() {
         })
     };
     let contents = book.contents();
-    assert_eq!(contents.len(), 3);
+    assert_eq!(contents.len(), 4);
     assert_eq!(contents[0].title, "One");
     assert_eq!(contents[0].target, internal(0, None));
     assert_eq!(contents[0].children[0].title, "Part two");
@@ -181,6 +182,8 @@ fn opens_spine_metadata_and_navigation() {
     assert_eq!(contents[1].target, None);
     assert_eq!(contents[1].children[0].target, internal(1, None));
     assert_eq!(contents[2].target, internal(2, Some("n1")));
+    assert_eq!(contents[3].title, "Web");
+    assert_eq!(contents[3].target, None);
 }
 
 #[test]
@@ -303,15 +306,10 @@ fn font(family: &str) -> Vec<u8> {
 #[test]
 fn reads_embedded_and_obfuscated_fonts() {
     let plain = font("Plain Family");
-    let face = |data: &[u8]| {
-        let mut obfuscated = data.to_vec();
-        obfuscated.truncate(2048);
-        obfuscated
-    };
     let uid = "urn:uuid:12345678-9abc-def0-1234-56789abcdef0";
-    let mut idpf = face(&font("Idpf Inside"));
+    let mut idpf = font("Idpf Inside");
     fonts::deobfuscate(&mut idpf, Obfuscation::Idpf, uid);
-    let mut adobe = face(&font("Adobe Inside"));
+    let mut adobe = font("Adobe Inside");
     fonts::deobfuscate(&mut adobe, Obfuscation::Adobe, uid);
     assert_ne!(&adobe[..4], &[0, 1, 0, 0]);
 
@@ -367,6 +365,8 @@ fn reads_embedded_and_obfuscated_fonts() {
     for f in &fonts {
         assert_eq!(&f.data.data.as_ref()[..4], &[0, 1, 0, 0]);
     }
+    // Asked again, it gives the same fonts, not new copies.
+    assert_eq!(book.fonts()[0].data.data.id(), fonts[0].data.data.id());
     assert_eq!(
         fonts::family_name(fonts[0].data.data.as_ref()).as_deref(),
         Some("Idpf Inside")
@@ -605,10 +605,7 @@ fn builds_the_tree() {
     assert!(all_text.contains("x^2"));
     assert!(all_text.contains("Form text"));
     for absent in ["no", "var x", "no video"] {
-        assert!(
-            !all_text.split_whitespace().any(|w| w == absent),
-            "{absent}"
-        );
+        assert!(!all_text.contains(absent), "{absent}");
     }
     let images: Vec<(&str, &str, &Display)> = all
         .iter()

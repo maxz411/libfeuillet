@@ -50,12 +50,7 @@ pub(crate) fn parse_fgbz(data: &[u8], max_bzz_output: usize) -> Result<FgPalette
         )));
     }
     let palette_size = u16::from_be_bytes([data[1], data[2]]) as usize;
-    let palette_bytes = palette_size
-        .checked_mul(3)
-        .ok_or_else(|| Error::InvalidPalette("palette size overflow".into()))?;
-    let palette_end = 3usize
-        .checked_add(palette_bytes)
-        .ok_or_else(|| Error::InvalidPalette("palette offset overflow".into()))?;
+    let palette_end = 3 + 3 * palette_size;
     if palette_end > data.len() {
         return Err(Error::InvalidPalette(
             "truncated FGbz palette entries".into(),
@@ -75,9 +70,7 @@ pub(crate) fn parse_fgbz(data: &[u8], max_bzz_output: usize) -> Result<FgPalette
         let n_blits = ((data[palette_end] as usize) << 16)
             | ((data[palette_end + 1] as usize) << 8)
             | (data[palette_end + 2] as usize);
-        let needed_bytes = n_blits
-            .checked_mul(2)
-            .ok_or_else(|| Error::InvalidPalette("FGbz index table overflow".into()))?;
+        let needed_bytes = n_blits * 2;
         if needed_bytes > max_bzz_output {
             return Err(Error::LimitExceeded("FGbz index table size"));
         }

@@ -46,7 +46,7 @@ impl Document {
     /// as [`Document::new`] does, and is [`OpenError::Unsupported`] if it
     /// isn't one.
     pub fn open(data: Vec<u8>, options: &OpenOptions<'_>) -> Result<Self, OpenError> {
-        match FileKind::of(&data, options)? {
+        match FileKind::of(&data, options) {
             FileKind::Pdf { detected } => Self::open_pdf(data, options.password, detected),
             FileKind::Laid(format) => Self::open_laid(format, data.into(), options),
         }
@@ -97,22 +97,13 @@ impl Document {
     /// The table of contents, top level first. A PDF's is its outline, as the
     /// opened file has it.
     pub fn outline(&self) -> Vec<OutlineEntry> {
-        match &self.content {
-            Content::Pdf(pdf) => pdf.navigator().outline(),
-            Content::Laid(laid) => laid.source.outline(),
-        }
+        self.renderer().outline()
     }
 
     /// A page's links, later ones on top where they overlap. An invalid page
     /// has none.
     pub fn links(&self, page: usize) -> Vec<Link> {
-        if page >= self.page_count() {
-            return Vec::new();
-        }
-        match &self.content {
-            Content::Pdf(pdf) => pdf.navigator().links(page),
-            Content::Laid(laid) => laid.source.links(page),
-        }
+        self.renderer().links(page)
     }
 
     /// The location of what is shown `y` points down a page, to find again
@@ -243,35 +234,26 @@ impl Document {
     }
 }
 
-/// Opens a format that isn't PDF as a [`Source`].
 /// What [`Document::open`] reads a file as.
 pub(crate) enum FileKind {
     /// A PDF, `detected` from its header or named, or tried as one.
     Pdf { detected: bool },
-    /// Another format this build includes.
+    /// Another format, which this build may not include.
     Laid(Format),
 }
 
 impl FileKind {
-    /// Refuses a format this build doesn't include.
-    pub(crate) fn of(data: &[u8], options: &OpenOptions<'_>) -> Result<Self, OpenError> {
-        const BUILT_IN: &[Format] = &[
-            #[cfg(feature = "djvu")]
-            Format::Djvu,
-            #[cfg(feature = "epub")]
-            Format::Epub,
-            #[cfg(feature = "markdown")]
-            Format::Markdown,
-        ];
+    pub(crate) fn of(data: &[u8], options: &OpenOptions<'_>) -> Self {
         match options.format.or_else(|| Format::detect(data)) {
-            None => Ok(Self::Pdf { detected: false }),
-            Some(Format::Pdf) => Ok(Self::Pdf { detected: true }),
-            Some(format) if BUILT_IN.contains(&format) => Ok(Self::Laid(format)),
-            Some(format) => Err(OpenError::Unsupported(format!("{format:?} isn't built in"))),
+            None => Self::Pdf { detected: false },
+            Some(Format::Pdf) => Self::Pdf { detected: true },
+            Some(format) => Self::Laid(format),
         }
     }
 }
 
+/// Opens a format that isn't PDF as a [`Source`]. Refuses one this build
+/// doesn't include.
 fn source(
     format: Format,
     bytes: Arc<[u8]>,

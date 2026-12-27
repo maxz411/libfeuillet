@@ -93,32 +93,15 @@ impl PageInfo {
 #[derive(Debug, Clone, Copy)]
 pub(crate) struct RawChunk<'a> {
     pub id: [u8; 4],
-    /// Payload bytes. For `FORM` chunks this excludes the 4-byte secondary form ID.
     pub data: &'a [u8],
 }
 
 /// Parses the top-level DjVu `AT&T` + `FORM` wrapper.
 pub(crate) fn parse_root_form(input: &[u8]) -> Result<([u8; 4], &[u8])> {
-    if input.len() < 16 {
+    if input.len() < 16 || !input.starts_with(b"AT&TFORM") {
         return Err(Error::InvalidHeader);
     }
-    if &input[0..4] != b"AT&T" || &input[4..8] != b"FORM" {
-        return Err(Error::InvalidHeader);
-    }
-    let len = u32::from_be_bytes([input[8], input[9], input[10], input[11]]) as usize;
-    if len < 4 {
-        return Err(Error::InvalidContainer(
-            "FORM chunk shorter than 4 bytes".into(),
-        ));
-    }
-    let end = 12usize
-        .checked_add(len)
-        .ok_or_else(|| Error::InvalidContainer("FORM chunk length overflow".into()))?;
-    if end > input.len() {
-        return Err(Error::UnexpectedEof);
-    }
-    let form_type = [input[12], input[13], input[14], input[15]];
-    Ok((form_type, &input[16..end]))
+    parse_form_at(input, 4)
 }
 
 /// Parses a standalone `FORM` chunk starting at `offset` within `file`.
@@ -139,13 +122,13 @@ pub(crate) fn parse_form_at(file: &[u8], offset: usize) -> Result<([u8; 4], &[u8
     ]) as usize;
     if len < 4 {
         return Err(Error::InvalidContainer(
-            "component FORM shorter than 4 bytes".into(),
+            "FORM chunk shorter than 4 bytes".into(),
         ));
     }
     let end = offset
         .checked_add(8)
         .and_then(|v| v.checked_add(len))
-        .ok_or_else(|| Error::InvalidContainer("component FORM length overflow".into()))?;
+        .ok_or_else(|| Error::InvalidContainer("FORM chunk length overflow".into()))?;
     if end > file.len() {
         return Err(Error::UnexpectedEof);
     }
@@ -211,22 +194,10 @@ impl<'a> Iterator for ChunkIter<'a> {
         let padded_end = data_end.saturating_add(len & 1).min(self.buf.len());
         self.pos = padded_end;
 
-        if &id == b"FORM" {
-            if len < 4 {
-                return Some(Err(Error::InvalidContainer(
-                    "nested FORM shorter than 4 bytes".into(),
-                )));
-            }
-            Some(Ok(RawChunk {
-                id,
-                data: &self.buf[data_start + 4..data_end],
-            }))
-        } else {
-            Some(Ok(RawChunk {
-                id,
-                data: &self.buf[data_start..data_end],
-            }))
-        }
+        Some(Ok(RawChunk {
+            id,
+            data: &self.buf[data_start..data_end],
+        }))
     }
 }
 
@@ -305,9 +276,7 @@ pub(crate) fn parse_dirm(data: &[u8], max_bzz_output: usize) -> Result<Vec<DirEn
         )));
     }
     let nfiles = u16::from_be_bytes([data[1], data[2]]) as usize;
-    let offsets_end = 3usize
-        .checked_add(nfiles.saturating_mul(4))
-        .ok_or_else(|| Error::InvalidDirectory("DIRM offset table overflow".into()))?;
+    let offsets_end = 3 + nfiles * 4;
     if offsets_end > data.len() {
         return Err(Error::InvalidDirectory(
             "truncated DIRM offset table".into(),
@@ -323,9 +292,7 @@ pub(crate) fn parse_dirm(data: &[u8], max_bzz_output: usize) -> Result<Vec<DirEn
     }
 
     let decoded = decode_bzz(&data[offsets_end..], max_bzz_output)?;
-    let meta_len = nfiles
-        .checked_mul(4)
-        .ok_or_else(|| Error::InvalidDirectory("DIRM metadata overflow".into()))?;
+    let meta_len = nfiles * 4;
     if decoded.len() < meta_len {
         return Err(Error::InvalidDirectory(
             "truncated BZZ-decoded DIRM metadata".into(),

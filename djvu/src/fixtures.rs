@@ -2,11 +2,17 @@
 //! clean-room ZP, BZZ, JB2 and IW44 encoders. Compiled for this crate's tests and, with the
 //! `fixtures` feature, for other crates' tests; never part of a release build.
 
-#![allow(missing_docs, clippy::too_many_arguments)]
+#![allow(clippy::too_many_arguments)]
 
 use crate::Rotation;
 pub use crate::bzz::encode_bzz;
+use crate::jb2::{CTX_COMMENT_LEN, CTX_COMMENT_OCTET, CTX_DICT_SIZE};
 use crate::zp::ExactZpEncoder;
+
+/// Writes the low 24 bits of `n`, big-endian.
+fn push_u24(out: &mut Vec<u8>, n: u32) {
+    out.extend_from_slice(&n.to_be_bytes()[1..]);
+}
 
 pub fn chunk(id: &[u8; 4], payload: &[u8]) -> Vec<u8> {
     let mut out = Vec::with_capacity(8 + payload.len() + 1);
@@ -67,11 +73,10 @@ struct TestJb2NumEncoder {
 
 impl TestJb2NumEncoder {
     fn new() -> Self {
-        let mut nodes = vec![EncNumNode::default(); 17]; // 0 = sentinel
+        let nodes = vec![EncNumNode::default(); 17]; // 0 = sentinel
         let mut roots = [0u32; 16];
         for (i, root) in roots.iter_mut().enumerate() {
             *root = (i + 1) as u32;
-            nodes[i + 1] = EncNumNode::default();
         }
         Self { nodes, roots }
     }
@@ -206,7 +211,6 @@ fn encode_direct_bitmap(
 }
 
 /// Encodes a refinement JB2 bitmap given a reference bitmap (same or different size).
-#[allow(clippy::too_many_arguments)]
 fn encode_refinement_bitmap(
     zp: &mut ExactZpEncoder,
     ref_ctx: &mut [u8; 2048],
@@ -270,7 +274,7 @@ pub fn build_child_djbz(inherited: usize, glyphs: &[(usize, usize, Vec<u8>)]) ->
     if inherited > 0 {
         // Record 9: REQUIRED_DICT_SIZE
         num.encode_exact(&mut zp, 0, 0, 11, 9);
-        num.encode_exact(&mut zp, 14, 0, 262_142, inherited as i32);
+        num.encode_exact(&mut zp, CTX_DICT_SIZE, 0, 262_142, inherited as i32);
     }
 
     // Record 0: START_OF_DATA (0x0 for Djbz + 1-bit eventual_refinement = 0)
@@ -302,7 +306,7 @@ pub enum SyntheticBlit {
         x: i32,
         y_bot: i32,
     },
-    /// Record 3: direct non-lib symbol at bottom-up (x, y).
+    /// Record 8: non-symbol data at bottom-up (x, y).
     DirectImgOnly {
         w: usize,
         h: usize,
@@ -328,12 +332,13 @@ pub enum SyntheticBlit {
         x: i32,
         y_bot: i32,
     },
-    /// Record 9: comment.
+    /// Record 10: comment.
     Comment(Vec<u8>),
 }
 
 /// Builds an `Sjbz` chunk with optional inherited dictionary size `shared_dict_len`.
 /// Coordinates `x`, `y_bot` are in DjVu bottom-left origin (1-based `left`, `bottom` internally).
+/// Copies of inherited glyphs are placed as if they were 4 high.
 pub fn build_sjbz(
     page_w: usize,
     page_h: usize,
@@ -349,7 +354,7 @@ pub fn build_sjbz(
     if shared_dict_len > 0 {
         // Record 9: REQUIRED_DICT_SIZE (precedes START_OF_DATA per §11.4.10)
         num.encode_exact(&mut zp, 0, 0, 11, 9);
-        num.encode_exact(&mut zp, 14, 0, 262_142, shared_dict_len as i32);
+        num.encode_exact(&mut zp, CTX_DICT_SIZE, 0, 262_142, shared_dict_len as i32);
     }
 
     // Record 0: START_OF_DATA
@@ -360,7 +365,7 @@ pub fn build_sjbz(
     zp.encode(0, &mut ev_ctx);
 
     let mut lib_count = shared_dict_len;
-    let mut lib_dims: Vec<(usize, usize)> = vec![(0, 0); shared_dict_len];
+    let mut lib_heights = vec![4; shared_dict_len];
     let mut first_left = 1i32;
     let mut first_bottom = page_h as i32;
 
@@ -405,7 +410,7 @@ pub fn build_sjbz(
                     *h as i32,
                 );
                 lib_count += 1;
-                lib_dims.push((*w, *h));
+                lib_heights.push(*h);
             }
             SyntheticBlit::DirectImgOnly { w, h, px, x, y_bot } => {
                 // Record 8 (NON_SYMBOL_DATA) uses absolute 1-based (left = x+1, top = y_bot+h).
@@ -423,11 +428,6 @@ pub fn build_sjbz(
             } => {
                 num.encode_exact(&mut zp, 0, 0, 11, 7);
                 num.encode_exact(&mut zp, 2, 0, (lib_count - 1) as i32, *match_idx as i32);
-                let (_gw, gh) = if lib_dims[*match_idx].0 > 0 {
-                    lib_dims[*match_idx]
-                } else {
-                    (4, 4)
-                };
                 encode_pos(
                     &mut zp,
                     &mut num,
@@ -436,7 +436,7 @@ pub fn build_sjbz(
                     &mut first_bottom,
                     *x,
                     *y_bot,
-                    gh as i32,
+                    lib_heights[*match_idx] as i32,
                 );
             }
             SyntheticBlit::MatchedRefine {
@@ -466,14 +466,14 @@ pub fn build_sjbz(
                     *h as i32,
                 );
                 lib_count += 1;
-                lib_dims.push((*w, *h));
+                lib_heights.push(*h);
             }
             SyntheticBlit::Comment(bytes) => {
-                // Record 10: COMMENT (§11.4.10) - len uses slot 14 (CTX_COMMENT_LEN), octets slot 15
+                // Record 10: COMMENT (§11.4.10)
                 num.encode_exact(&mut zp, 0, 0, 11, 10);
-                num.encode_exact(&mut zp, 14, 0, 262_142, bytes.len() as i32);
+                num.encode_exact(&mut zp, CTX_COMMENT_LEN, 0, 262_142, bytes.len() as i32);
                 for &b in bytes {
-                    num.encode_exact(&mut zp, 15, 0, 255, b as i32);
+                    num.encode_exact(&mut zp, CTX_COMMENT_OCTET, 0, 255, b as i32);
                 }
             }
         }
@@ -494,7 +494,6 @@ pub fn build_sjbz(
 /// - `y_sign = None`        -> `V = 0`   -> `Y = 128` (mid-gray!)
 /// - Optional second progressive chunk (serial 1, 10 more slices -> next band 0 slice is slice 10)
 ///   refines the active DC coefficient by `±step/2`!
-#[allow(clippy::too_many_arguments)]
 pub fn build_dc_iw44_chunks(
     chunk_id: &[u8; 4],
     width: u16,
@@ -559,13 +558,10 @@ pub fn build_dc_iw44_chunks(
                             // Pass 2: b_decode[0] = 1 (bb_active = false, n0 = 0)
                             zp.encode(1, &mut self.ctx_bucket[0][0]);
                             // Pass 3: activate ci = 0, skip any other potential coeffs
-                            let mut np = potential_cnt;
-                            zp.encode(1, &mut self.ctx_start[np.min(7)]);
+                            zp.encode(1, &mut self.ctx_start[potential_cnt.min(7)]);
                             zp.encode_passthrough(u8::from(neg));
-                            np = 0;
                             for _ in 1..potential_cnt {
-                                zp.encode(0, &mut self.ctx_start[np.min(7)]);
-                                np = np.saturating_sub(1);
+                                zp.encode(0, &mut self.ctx_start[0]);
                             }
                         } else {
                             // Pass 2: b_decode[0] = 0
@@ -653,9 +649,7 @@ pub fn build_txt_chunk(compressed: bool, page_w: i32, page_h: i32) -> Vec<u8> {
     let text = "Hello world";
     let mut raw = Vec::new();
     let len = text.len() as u32;
-    raw.push((len >> 16) as u8);
-    raw.push((len >> 8) as u8);
-    raw.push(len as u8);
+    push_u24(&mut raw, len);
     raw.extend_from_slice(text.as_bytes());
     raw.push(1); // version
 
@@ -674,12 +668,8 @@ pub fn build_txt_chunk(compressed: bool, page_w: i32, page_h: i32) -> Vec<u8> {
         buf.extend_from_slice(&((w + 0x8000) as u16).to_be_bytes());
         buf.extend_from_slice(&((h + 0x8000) as u16).to_be_bytes());
         buf.extend_from_slice(&((off + 0x8000) as u16).to_be_bytes());
-        buf.push((tlen >> 16) as u8);
-        buf.push((tlen >> 8) as u8);
-        buf.push(tlen as u8);
-        buf.push((nchildren >> 16) as u8);
-        buf.push((nchildren >> 8) as u8);
-        buf.push(nchildren as u8);
+        push_u24(buf, tlen);
+        push_u24(buf, nchildren);
     };
 
     // Page zone (0, 0) w=page_w h=page_h, 1 child (Line)
@@ -708,9 +698,7 @@ pub fn build_fgbz(colors_rgb: &[[u8; 3]], blit_indices: Option<&[u16]>) -> Vec<u
     }
     if let Some(indices) = blit_indices {
         let n = indices.len() as u32;
-        payload.push((n >> 16) as u8);
-        payload.push((n >> 8) as u8);
-        payload.push(n as u8);
+        push_u24(&mut payload, n);
         let mut raw = Vec::with_capacity(indices.len() * 2);
         for &idx in indices {
             raw.extend_from_slice(&idx.to_be_bytes());
@@ -730,9 +718,7 @@ pub fn build_bundled_djvm(
     // Sizes (3 bytes each)
     for (_, _, f) in components {
         let sz = f.len() as u32;
-        bzz_plain.push((sz >> 16) as u8);
-        bzz_plain.push((sz >> 8) as u8);
-        bzz_plain.push(sz as u8);
+        push_u24(&mut bzz_plain, sz);
     }
     // Flags (1 byte each: 0 = shared include, 1 = page)
     for (_, is_page, _) in components {
@@ -788,15 +774,11 @@ pub fn build_navm(entries: &[(u8, &str, &str)]) -> Vec<u8> {
         raw.push(children);
         let tb = title.as_bytes();
         let tl = tb.len() as u32;
-        raw.push((tl >> 16) as u8);
-        raw.push((tl >> 8) as u8);
-        raw.push(tl as u8);
+        push_u24(&mut raw, tl);
         raw.extend_from_slice(tb);
         let ub = url.as_bytes();
         let ul = ub.len() as u32;
-        raw.push((ul >> 16) as u8);
-        raw.push((ul >> 8) as u8);
-        raw.push(ul as u8);
+        push_u24(&mut raw, ul);
         raw.extend_from_slice(ub);
     }
     chunk(b"NAVM", &encode_bzz(&raw))

@@ -1,34 +1,11 @@
 //! Paths inside the archive: no leading `/`, percent-decoded, `.` and `..`
 //! resolved.
 
-/// The scheme of an absolute URL (`https`, `mailto`), if it has one.
-pub fn scheme(href: &str) -> Option<&str> {
-    let colon = href.find(':')?;
-    let scheme = &href[..colon];
-    let mut chars = scheme.chars();
-    (chars.next()?.is_ascii_alphabetic()
-        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
-    .then_some(scheme)
-}
+use feuillet_page::scheme;
+use percent_encoding::percent_decode_str;
 
 pub fn percent_decode(s: &str) -> String {
-    let bytes = s.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(byte) = s
-                .get(i + 1..i + 3)
-                .and_then(|h| u8::from_str_radix(h, 16).ok())
-        {
-            out.push(byte);
-            i += 3;
-            continue;
-        }
-        out.push(bytes[i]);
-        i += 1;
-    }
-    String::from_utf8(out).unwrap_or_else(|e| String::from_utf8_lossy(e.as_bytes()).into_owned())
+    percent_decode_str(s).decode_utf8_lossy().into_owned()
 }
 
 /// `relative` (decoded) joined to the directory `dir`, normalized.

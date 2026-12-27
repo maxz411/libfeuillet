@@ -29,39 +29,29 @@ pub fn encryption_entries(xml: &[u8]) -> Vec<(String, String)> {
     let mut uri = None;
     let mut buf = Vec::new();
     loop {
-        let event = match reader.read_event_into(&mut buf) {
+        match reader.read_event_into(&mut buf) {
             Ok(Event::Eof) | Err(_) => break,
-            Ok(event) => event,
-        };
-        let (start, empty) = match &event {
-            Event::Start(e) => (Some(e.clone()), false),
-            Event::Empty(e) => (Some(e.clone()), true),
-            _ => (None, false),
-        };
-        if let Some(e) = start {
-            let name = e.local_name();
-            let attr = |key: &str| {
-                e.attributes()
-                    .flatten()
-                    .find_map(|a| (a.key.local_name().as_ref() == key).then(|| a.value.to_string()))
-            };
-            match name.as_ref() {
-                "EncryptedData" if !empty => {
-                    algorithm = None;
-                    uri = None;
+            Ok(Event::Start(e) | Event::Empty(e)) => {
+                let attr = |key: &str| {
+                    e.attributes().flatten().find_map(|a| {
+                        (a.key.local_name().as_ref() == key).then(|| a.value.to_string())
+                    })
+                };
+                match e.local_name().as_ref() {
+                    "EncryptedData" => {
+                        algorithm = None;
+                        uri = None;
+                    }
+                    "EncryptionMethod" if algorithm.is_none() => algorithm = attr("Algorithm"),
+                    "CipherReference" => uri = attr("URI"),
+                    _ => {}
                 }
-                "EncryptionMethod" if algorithm.is_none() => algorithm = attr("Algorithm"),
-                "CipherReference" => uri = attr("URI"),
-                _ => {}
             }
-        }
-        if let Event::End(e) = &event
-            && e.local_name().as_ref() == "EncryptedData"
-        {
-            out.push((
+            Ok(Event::End(e)) if e.local_name().as_ref() == "EncryptedData" => out.push((
                 uri.take().unwrap_or_default(),
                 algorithm.take().unwrap_or_default(),
-            ));
+            )),
+            Ok(_) => {}
         }
         buf.clear();
     }

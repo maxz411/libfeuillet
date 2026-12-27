@@ -1,4 +1,4 @@
-//! IW44 wavelet continuous-tone image decoder (`BG44`, `FG44`, `TH44`, `PM44`, `BM44`).
+//! IW44 wavelet continuous-tone image decoder (`BG44`, `FG44`, `PM44`, `BM44`).
 //!
 //! Implemented from the LizardTech DjVu v3 Reference (Appendix 1) and
 //! Bottou et al. (1998), "High Quality Document Image Compression with DjVu".
@@ -519,16 +519,13 @@ impl Iw44Image {
     }
 }
 
-/// Decodes one or more progressive IW44 chunks (`BG44`, `FG44`, `TH44`, `PM44`, `BM44`)
+/// Decodes one or more progressive IW44 chunks (`BG44`, `FG44`, `PM44`, `BM44`)
 /// belonging to a single layer into an `Iw44Image`.
 pub(crate) fn decode_iw44_chunks(
     chunks: &[&[u8]],
     max_pixels: u64,
     budget: &mut LayerBudget,
 ) -> Result<Iw44Image> {
-    if chunks.is_empty() {
-        return Err(Error::InvalidIw44("no IW44 chunks provided".into()));
-    }
     let first = chunks[0];
     if first.len() < 9 {
         return Err(Error::InvalidIw44(
@@ -569,16 +566,9 @@ pub(crate) fn decode_iw44_chunks(
     budget.charge(planes * blocks * std::mem::size_of::<[u32; 64]>() as u64)?;
 
     let mut y_plane = PlaneCoeffs::new(width as usize, height as usize);
-    let mut cb_plane = if is_grayscale {
-        None
-    } else {
-        Some(PlaneCoeffs::new(width as usize, height as usize))
-    };
-    let mut cr_plane = if is_grayscale {
-        None
-    } else {
-        Some(PlaneCoeffs::new(width as usize, height as usize))
-    };
+    let chroma = || (!is_grayscale).then(|| PlaneCoeffs::new(width as usize, height as usize));
+    let mut cb_plane = chroma();
+    let mut cr_plane = chroma();
 
     let mut y_state = PlaneDecoderState::new();
     let mut cb_state = PlaneDecoderState::new();
@@ -608,14 +598,10 @@ pub(crate) fn decode_iw44_chunks(
                 break;
             }
             y_state.decode_band(&mut zp, &mut y_plane, budget)?;
-            if !is_grayscale {
+            if let (Some(cb), Some(cr)) = (&mut cb_plane, &mut cr_plane) {
                 if chroma_delay == 0 {
-                    if let Some(cb) = cb_plane.as_mut() {
-                        cb_state.decode_band(&mut zp, cb, budget)?;
-                    }
-                    if let Some(cr) = cr_plane.as_mut() {
-                        cr_state.decode_band(&mut zp, cr, budget)?;
-                    }
+                    cb_state.decode_band(&mut zp, cb, budget)?;
+                    cr_state.decode_band(&mut zp, cr, budget)?;
                 } else {
                     chroma_delay -= 1;
                 }
@@ -752,8 +738,7 @@ fn backward_vertical(grid: &mut [i16], w: usize, h: usize, s: usize) {
         let row_off = k * step;
         if k >= 3 && k + 3 <= kmax {
             if s == 1 {
-                // Borrow disjoint row slices via split_at_mut? Simple index loop over `0..w`
-                // with length assertions eliminates all bounds checks inside the inner loop.
+                // The assert lets the compiler drop the bounds checks in the loop.
                 let m3 = row_off - step3;
                 let m1 = row_off - step;
                 let p1 = row_off + step;
