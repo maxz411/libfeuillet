@@ -319,6 +319,10 @@ fn decode_gif(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut decoder = options.read_info(Cursor::new(bytes)).ok()?;
     let width = usize::from(decoder.width());
     let height = usize::from(decoder.height());
+    // The host may give other bytes now than when the header was read.
+    if (width * height) as u64 > MAX_PIXELS {
+        return None;
+    }
     let frame = decoder.read_next_frame().ok()??;
     // The first frame, placed on a transparent screen.
     let mut screen = vec![0; width * height * 4];

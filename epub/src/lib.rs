@@ -54,7 +54,7 @@ mod path;
 
 use std::collections::HashMap;
 use std::io::Cursor;
-use std::sync::{Arc, Mutex};
+use std::sync::{Arc, Mutex, OnceLock};
 
 use feuillet_flow::tree::{Section, Target};
 use feuillet_flow::{Content, FontFace, Heading};
@@ -70,6 +70,7 @@ pub struct Epub {
     title: Option<String>,
     book: Book,
     contents: Vec<Heading>,
+    fonts: OnceLock<Vec<FontFace>>,
 }
 
 /// What the tree builder needs to know about the book.
@@ -243,6 +244,7 @@ impl Epub {
             title: title.filter(|t| !t.is_empty()),
             book,
             contents,
+            fonts: OnceLock::new(),
         })
     }
 
@@ -307,136 +309,12 @@ impl Epub {
         }
         out.push(text);
     }
-}
-
-impl Book {
-    fn stylesheet(&self, path: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Arc<str>> {
-        let mut sheets = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
-        sheets
-            .entry(path.to_string())
-            .or_insert_with(|| {
-                read(path).map(|bytes| Arc::from(dom::decode(&bytes).0.into_owned()))
-            })
-            .clone()
-    }
-
-    /// Where an `href` in the document at `base` leads, if anywhere.
-    pub(crate) fn link(&self, base: &str, href: &str) -> Option<Target> {
-        let href = href.trim();
-        if let Some(scheme) = scheme(href) {
-            let scheme = scheme.to_ascii_lowercase();
-            return matches!(scheme.as_str(), "http" | "https" | "mailto")
-                .then(|| Target::External(href.into()));
-        }
-        let (path, fragment) = path::resolve(base, href)?;
-        let section = *self.by_path.get(&path)?;
-        Some(Target::Internal {
-            section,
-            id: fragment.filter(|f| !f.is_empty()).map(Into::into),
-        })
-    }
-
-    /// The resource key of an image the document at `base` shows, if it is
-    /// one this tree can show (not SVG).
-    pub(crate) fn image_source(&self, base: &str, src: &str) -> Option<Arc<str>> {
-        let src = src.trim();
-        if let Some(data) = src.strip_prefix("data:") {
-            let kind = data
-                .split([';', ','])
-                .next()
-                .unwrap_or("")
-                .to_ascii_lowercase();
-            return (kind.starts_with("image/") && !kind.contains("svg")).then(|| src.into());
-        }
-        if scheme(src).is_some() {
-            return None;
-        }
-        let (path, _) = path::resolve(base, src)?;
-        let raster = match self.media.get(&path) {
-            Some(kind) => matches!(
-                kind.as_str(),
-                "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp"
-            ),
-            None => {
-                let lower = path.to_ascii_lowercase();
-                [".jpg", ".jpeg", ".png", ".gif", ".webp"]
-                    .iter()
-                    .any(|ext| lower.ends_with(ext))
-            }
-        };
-        raster.then(|| path.into())
-    }
-}
-
-fn headings<'a>(
-    book: &Book,
-    entries: impl Iterator<Item = rbook::epub::toc::EpubTocEntry<'a>>,
-) -> Vec<Heading> {
-    entries
-        .filter_map(|entry| {
-            let children = headings(book, entry.iter());
-            let title = build::collapse(entry.label());
-            let target = entry.href().and_then(|href| book.link("", href.as_str()));
-            if title.is_empty() && children.is_empty() {
-                return None;
-            }
-            Some(Heading {
-                title,
-                target,
-                children,
-            })
-        })
-        .collect()
-}
-
-impl Content for Epub {
-    fn format(&self) -> Format {
-        Format::Epub
-    }
-
-    fn section_count(&self) -> usize {
-        self.book.sections.len().max(1)
-    }
-
-    fn section(&self, index: usize) -> Arc<Section> {
-        let Some(item) = self.book.sections.get(index) else {
-            return Arc::default();
-        };
-        if let Some(page) = &item.fixed {
-            return Arc::new(page.section());
-        }
-        let Some(bytes) = self.read(&item.path) else {
-            return Arc::default();
-        };
-        let (text, base) = dom::decode(&bytes);
-        let dom = dom::parse(&text, base);
-        let sheets = self.stylesheets(&dom, &item.path);
-        let cascade = cascade::Cascade::new(&sheets);
-        Arc::new(Section {
-            nodes: build::Builder::new(&dom, &cascade, &self.book, &item.path).build(),
-            page: None,
-        })
-    }
-
-    fn resource(&self, source: &str) -> Option<Arc<[u8]>> {
-        if let Some(data) = source.strip_prefix("data:") {
-            return path::data_uri(data).map(Into::into);
-        }
-        self.read(source).map(Into::into)
-    }
-
-    fn resource_prefix(&self, source: &str, len: usize) -> Option<Arc<[u8]>> {
-        if source.starts_with("data:") {
-            return self.resource(source);
-        }
-        read_entry(&self.zip, source, len).map(Into::into)
-    }
 
     /// The `@font-face` fonts of the book's stylesheets and of the content
     /// documents' `<style>` elements, then the book's other fonts under the
     /// family names inside them, which is how styles name fonts a book
     /// embeds without `@font-face`.
-    fn fonts(&self) -> Vec<FontFace> {
+    fn load_fonts(&self) -> Vec<FontFace> {
         let mut sheets: Vec<(String, String)> = Vec::new();
         let mut css_paths: Vec<&String> = self
             .book
@@ -511,6 +389,138 @@ impl Content for Epub {
             }
         }
         faces
+    }
+}
+
+impl Book {
+    fn stylesheet(&self, path: &str, read: impl Fn(&str) -> Option<Vec<u8>>) -> Option<Arc<str>> {
+        let mut sheets = self.sheets.lock().unwrap_or_else(|e| e.into_inner());
+        sheets
+            .entry(path.to_string())
+            .or_insert_with(|| {
+                read(path).map(|bytes| Arc::from(dom::decode(&bytes).0.into_owned()))
+            })
+            .clone()
+    }
+
+    /// Where an `href` in the document at `base` leads, if anywhere.
+    pub(crate) fn link(&self, base: &str, href: &str) -> Option<Target> {
+        let href = href.trim();
+        if let Some(scheme) = scheme(href) {
+            let scheme = scheme.to_ascii_lowercase();
+            return matches!(scheme.as_str(), "http" | "https" | "mailto")
+                .then(|| Target::External(href.into()));
+        }
+        let (path, fragment) = path::resolve(base, href)?;
+        let section = *self.by_path.get(&path)?;
+        Some(Target::Internal {
+            section,
+            id: fragment.filter(|f| !f.is_empty()).map(Into::into),
+        })
+    }
+
+    /// The resource key of an image the document at `base` shows, if it is
+    /// one this tree can show (not SVG).
+    pub(crate) fn image_source(&self, base: &str, src: &str) -> Option<Arc<str>> {
+        let src = src.trim();
+        if let Some(data) = src.strip_prefix("data:") {
+            let kind = data
+                .split([';', ','])
+                .next()
+                .unwrap_or("")
+                .to_ascii_lowercase();
+            return (kind.starts_with("image/") && !kind.contains("svg")).then(|| src.into());
+        }
+        if scheme(src).is_some() {
+            return None;
+        }
+        let (path, _) = path::resolve(base, src)?;
+        let raster = match self.media.get(&path) {
+            Some(kind) => matches!(
+                kind.as_str(),
+                "image/jpeg" | "image/jpg" | "image/png" | "image/gif" | "image/webp"
+            ),
+            None => {
+                let lower = path.to_ascii_lowercase();
+                [".jpg", ".jpeg", ".png", ".gif", ".webp"]
+                    .iter()
+                    .any(|ext| lower.ends_with(ext))
+            }
+        };
+        raster.then(|| path.into())
+    }
+}
+
+fn headings<'a>(
+    book: &Book,
+    entries: impl Iterator<Item = rbook::epub::toc::EpubTocEntry<'a>>,
+) -> Vec<Heading> {
+    entries
+        .filter_map(|entry| {
+            let children = headings(book, entry.iter());
+            let title = build::collapse(entry.label());
+            // Only what is in the book: a web address leads nowhere here.
+            let target = entry
+                .href()
+                .and_then(|href| book.link("", href.as_str()))
+                .filter(|target| matches!(target, Target::Internal { .. }));
+            if title.is_empty() && children.is_empty() {
+                return None;
+            }
+            Some(Heading {
+                title,
+                target,
+                children,
+            })
+        })
+        .collect()
+}
+
+impl Content for Epub {
+    fn format(&self) -> Format {
+        Format::Epub
+    }
+
+    fn section_count(&self) -> usize {
+        self.book.sections.len().max(1)
+    }
+
+    fn section(&self, index: usize) -> Arc<Section> {
+        let Some(item) = self.book.sections.get(index) else {
+            return Arc::default();
+        };
+        if let Some(page) = &item.fixed {
+            return Arc::new(page.section());
+        }
+        let Some(bytes) = self.read(&item.path) else {
+            return Arc::default();
+        };
+        let (text, base) = dom::decode(&bytes);
+        let dom = dom::parse(&text, base);
+        let sheets = self.stylesheets(&dom, &item.path);
+        let cascade = cascade::Cascade::new(&sheets);
+        Arc::new(Section {
+            nodes: build::Builder::new(&dom, &cascade, &self.book, &item.path).build(),
+            page: None,
+        })
+    }
+
+    fn resource(&self, source: &str) -> Option<Arc<[u8]>> {
+        if let Some(data) = source.strip_prefix("data:") {
+            return path::data_uri(data).map(Into::into);
+        }
+        self.read(source).map(Into::into)
+    }
+
+    fn resource_prefix(&self, source: &str, len: usize) -> Option<Arc<[u8]>> {
+        if source.starts_with("data:") {
+            return self.resource(source);
+        }
+        read_entry(&self.zip, source, len).map(Into::into)
+    }
+
+    fn fonts(&self) -> Vec<FontFace> {
+        self.fonts.get_or_init(|| self.load_fonts()).clone()
     }
 
     fn contents(&self) -> Vec<Heading> {
