@@ -67,7 +67,7 @@ impl Sheet {
     pub fn paragraph(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             margin: [ZERO, ZERO, px(16.), ZERO],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -88,7 +88,7 @@ impl Sheet {
             margin: [px(above), ZERO, px(12.), ZERO],
             break_after: Break::Avoid,
             break_inside: BreakInside::Avoid,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -107,7 +107,7 @@ impl Sheet {
                 Border::default(),
                 line(3., bar),
             ],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -118,7 +118,7 @@ impl Sheet {
             color: alert_color(kind),
             margin: [ZERO, ZERO, px(8.), ZERO],
             break_after: Break::Avoid,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -132,7 +132,7 @@ impl Sheet {
             margin: [ZERO, ZERO, px(16.), ZERO],
             padding: [px(12.), px(16.), px(12.), px(16.)],
             background: Some(CODE_BACKGROUND),
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -142,7 +142,7 @@ impl Sheet {
             font_size: parent.font_size * 0.875,
             padding: [ZERO, px(4.), ZERO, px(4.)],
             background: Some(CODE_BACKGROUND),
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -153,7 +153,7 @@ impl Sheet {
             padding: [ZERO, px(4.), ZERO, px(4.)],
             border: [line(1., LINE); 4],
             background: Some(CODE_BACKGROUND),
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -163,26 +163,26 @@ impl Sheet {
         self.intern(Style {
             margin: [ZERO, ZERO, px(below), ZERO],
             padding: [ZERO, ZERO, ZERO, px(26.)],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn item(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             margin: [ZERO, ZERO, px(4.), ZERO],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn table(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             margin: [ZERO, ZERO, px(16.), ZERO],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn row(&mut self, parent: &Style) -> Arc<Style> {
-        self.intern(inherit(parent))
+        self.intern(parent.inherited())
     }
 
     pub fn cell(&mut self, parent: &Style, header: bool, align: TextAlign) -> Arc<Style> {
@@ -202,7 +202,7 @@ impl Sheet {
                 rule,
                 Border::default(),
             ],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -216,7 +216,7 @@ impl Sheet {
                 Border::default(),
                 Border::default(),
             ],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -224,62 +224,62 @@ impl Sheet {
         self.intern(Style {
             text_align: TextAlign::Center,
             margin: [px(8.), ZERO, px(16.), ZERO],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     /// Any element that only inherits, such as an inline formula or image.
     pub fn plain(&mut self, parent: &Style) -> Arc<Style> {
-        self.intern(inherit(parent))
+        self.intern(parent.inherited())
     }
 
     pub fn sized(&mut self, parent: &Style, width: Length, height: Length) -> Arc<Style> {
         self.intern(Style {
             width,
             height,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn strong(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             font_weight: parent.font_weight.max(700),
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn emphasis(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             font_style: FontStyle::Italic,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn strikethrough(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             line_through: true,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn underline(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             underline: true,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn mark(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             background: Some(MARK),
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn small(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             font_size: parent.font_size * 0.875,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -287,14 +287,14 @@ impl Sheet {
         self.intern(Style {
             font_size: parent.font_size * 0.75,
             vertical_align: align,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn link(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             color: LINK,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -304,7 +304,7 @@ impl Sheet {
             color: LINK,
             font_size: parent.font_size * 0.75,
             vertical_align: VerticalAlign::Super,
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -321,14 +321,14 @@ impl Sheet {
                 Border::default(),
                 Border::default(),
             ],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
     pub fn details(&mut self, parent: &Style) -> Arc<Style> {
         self.intern(Style {
             margin: [ZERO, ZERO, px(16.), ZERO],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -336,7 +336,7 @@ impl Sheet {
         self.intern(Style {
             font_weight: parent.font_weight.max(600),
             margin: [ZERO, ZERO, px(8.), ZERO],
-            ..inherit(parent)
+            ..parent.inherited()
         })
     }
 
@@ -345,26 +345,6 @@ impl Sheet {
             text_align: align,
             ..style.clone()
         })
-    }
-}
-
-/// A child's style before its own rules: the inherited properties copied
-/// down, the box properties back to their initial values.
-fn inherit(parent: &Style) -> Style {
-    let initial = Style::default();
-    Style {
-        vertical_align: initial.vertical_align,
-        margin: initial.margin,
-        padding: initial.padding,
-        border: initial.border,
-        background: initial.background,
-        width: initial.width,
-        max_width: initial.max_width,
-        height: initial.height,
-        break_before: initial.break_before,
-        break_after: initial.break_after,
-        break_inside: initial.break_inside,
-        ..parent.clone()
     }
 }
 

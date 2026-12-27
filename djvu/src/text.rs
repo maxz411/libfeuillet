@@ -196,9 +196,7 @@ pub(crate) fn parse_text_chunk(
         return Err(Error::InvalidText("text chunk shorter than 3 bytes".into()));
     }
     let text_len = ((raw[0] as usize) << 16) | ((raw[1] as usize) << 8) | (raw[2] as usize);
-    let text_end = 3usize
-        .checked_add(text_len)
-        .ok_or_else(|| Error::InvalidText("text length overflow".into()))?;
+    let text_end = 3 + text_len;
     if text_end > raw.len() {
         return Err(Error::InvalidText("truncated UTF-8 text body".into()));
     }
@@ -323,12 +321,8 @@ fn parse_zone_recursive(
     // inside its parent's, so sibling ranges never overlap and every byte of text belongs
     // to at most one zone on each level, whatever offsets the file gives.
     let start_raw = base_text_start.saturating_add(text_off.max(0) as usize);
-    let start = clamp_char_boundary(full_text, start_raw.min(parent_text_end));
-    let end = clamp_char_boundary(
-        full_text,
-        start.saturating_add(len_text).min(parent_text_end),
-    )
-    .max(start);
+    let start = full_text.floor_char_boundary(start_raw.min(parent_text_end));
+    let end = full_text.floor_char_boundary(start.saturating_add(len_text).min(parent_text_end));
 
     let mut children = Vec::with_capacity(n_children.min(1024));
     let mut child_prev: Option<RawBox> = None;
@@ -362,13 +356,4 @@ fn parse_zone_recursive(
             children,
         },
     ))
-}
-
-/// Snaps `idx` down to the nearest UTF-8 character boundary in `s`.
-fn clamp_char_boundary(s: &str, mut idx: usize) -> usize {
-    idx = idx.min(s.len());
-    while idx > 0 && !s.is_char_boundary(idx) {
-        idx -= 1;
-    }
-    idx
 }

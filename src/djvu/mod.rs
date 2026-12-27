@@ -153,13 +153,9 @@ fn open_error(error: djvu::Error) -> OpenError {
     }
 }
 
-/// 72 / dpi, with the decoder's 300 dpi for a page that gives none.
+/// The decoder gives 300 dpi for a page that has none.
 fn points_per_pixel(info: djvu::PageInfo) -> f64 {
-    72. / if info.dpi == 0 {
-        300.
-    } else {
-        f64::from(info.dpi)
-    }
+    72. / f64::from(info.dpi)
 }
 
 impl Source for Djvu {

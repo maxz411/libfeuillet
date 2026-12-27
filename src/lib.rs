@@ -34,6 +34,8 @@ mod gpu;
 mod hits;
 mod laid;
 mod navigation;
+#[cfg(test)]
+mod test_pdf;
 mod text;
 mod theme;
 mod viewer;

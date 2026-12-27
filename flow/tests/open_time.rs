@@ -24,8 +24,9 @@ fn a_thousand_page_book() {
         })
         .collect();
     let options = LayoutOptions::default();
+    let book = book(chapters);
     let start = Instant::now();
-    let source = lay_out(book(chapters.clone()), &options);
+    let source = lay_out(book, &options);
     let elapsed = start.elapsed();
     let pages = source.page_count();
     let start = Instant::now();

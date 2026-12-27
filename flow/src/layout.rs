@@ -8,7 +8,7 @@ use std::sync::{Arc, Mutex};
 
 use feuillet_page::kurbo::{Affine, BezPath, Rect, Stroke};
 use feuillet_page::peniko::{Color, Fill};
-use feuillet_page::{GlyphRun, ImageOp, Op, PathOp, PathPaint, RunGlyph};
+use feuillet_page::{GlyphRun, ImageOp, Op, PathOp, PathPaint, Raster, RunGlyph};
 use parley::{
     Alignment, AlignmentOptions, BaseDirection, IndentOptions, InlineBox, Layout, LayoutContext,
     OverflowWrap, PositionedLayoutItem, RangedBuilder, StyleProperty, TextWrapMode,
@@ -20,19 +20,17 @@ use crate::flow::{Anchor, Decoration, Flow, Fragment, Gap, Item, Line, Slice};
 use crate::fonts::{Fonts, families, font_style};
 use crate::image::Image;
 use crate::tree::{
-    Body, CellAlign, Direction, Display, Element, Length, LineHeight, Marker, Node, Rgba, Style,
-    Target, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
+    Body, Border, Break, CellAlign, Direction, Display, Element, Length, LineHeight, Marker, Node,
+    Rgba, Style, Target, TextAlign, TextTransform, VerticalAlign, WhiteSpace,
 };
 
 #[cfg(feature = "math")]
 #[path = "math.rs"]
 mod math;
-#[cfg(feature = "math")]
-use math::Formula;
 
-/// A laid-out formula; never made without the `math` feature.
-#[cfg(not(feature = "math"))]
-#[allow(dead_code)]
+/// A laid-out formula: its box in points, the baseline `height` below its
+/// top, and what it draws from its top left. Never made without `math`.
+#[cfg_attr(not(feature = "math"), allow(dead_code))]
 pub(crate) struct Formula {
     width: f64,
     height: f64,
@@ -198,6 +196,11 @@ impl Context<'_> {
         f64::from(px) * self.scale
     }
 
+    /// One side's border and padding.
+    fn inset(&self, style: &Style, side: usize, reference: f64) -> f64 {
+        self.px(style.border[side].width) + self.length(style.padding[side], reference)
+    }
+
     fn image(&mut self, source: &Arc<str>) -> Option<Arc<Image>> {
         if let Some(image) = self.images.get(source) {
             return image.clone();
@@ -208,11 +211,10 @@ impl Context<'_> {
     }
 
     /// An image's displayed size, by its style, shrunk to `available`
-    /// points wide and the page's height.
-    /// A picture's size in `available` points of width. A block picture's
-    /// box already has its `width` and `max-width` (`boxed`): an explicit
-    /// width fills the box. In `f64::MAX` points, to measure it, a
-    /// percentage is of a width not known yet: the picture has its own size.
+    /// points wide and the page's height. A block picture's box already has
+    /// its `width` and `max-width` (`boxed`): an explicit width fills the
+    /// box. In `f64::MAX` points, to measure it, a percentage is of a width
+    /// not known yet: the picture has its own size.
     fn image_size(
         &self,
         style: &Style,
@@ -262,6 +264,19 @@ impl Context<'_> {
 
 pub(crate) fn color(rgba: Rgba) -> Color {
     Color::from_rgba8(rgba[0], rgba[1], rgba[2], rgba[3])
+}
+
+/// A border's width in points and its color.
+fn stroke(border: Border, scale: f64) -> (f64, Color) {
+    (f64::from(border.width) * scale, color(border.color))
+}
+
+fn gap_for(rule: Break) -> Gap {
+    match rule {
+        Break::Page => Gap::Page,
+        Break::Avoid => Gap::Avoid,
+        Break::Auto => Gap::Auto,
+    }
 }
 
 /// Collapsed vertical margins waiting to be placed.
@@ -427,10 +442,6 @@ impl Builder {
     /// Finishes the column: places what is still pending.
     pub fn finish(&mut self) {
         self.flush_margin();
-        self.settle();
-    }
-
-    fn settle(&mut self) {
         let slice = self.flow.slices.len().saturating_sub(1);
         for (id, x) in self.fragments.drain(..) {
             self.flow.fragments.push(Fragment {
@@ -445,16 +456,12 @@ impl Builder {
 
     fn open_box(&mut self, cx: &Context, element: &Element, x: f64, available: f64) -> OpenBox {
         let style = &element.style;
-        match style.break_before {
-            crate::tree::Break::Page => self.gap = self.gap.max(Gap::Page),
-            crate::tree::Break::Avoid => self.gap = self.gap.max(Gap::Avoid),
-            crate::tree::Break::Auto => {}
-        }
+        self.gap = self.gap.max(gap_for(style.break_before));
         let (left, width) = horizontal(cx, style, available);
         let x = x + left;
         self.margin.add(cx.length(style.margin[0], available));
-        let top_edge = cx.px(style.border[0].width) + cx.length(style.padding[0], available);
-        let bottom_edge = cx.px(style.border[2].width) + cx.length(style.padding[2], available);
+        let top_edge = cx.inset(style, 0, available);
+        let bottom_edge = cx.inset(style, 2, available);
         let mut top = None;
         if top_edge > 0. {
             self.flush_margin();
@@ -471,10 +478,7 @@ impl Builder {
             self.flow.decorations.push(Decoration {
                 source: element.source,
                 rect: Rect::ZERO,
-                borders: [0, 1, 2, 3].map(|side| {
-                    let border = style.border[side];
-                    (cx.px(border.width), color(border.color))
-                }),
+                borders: style.border.map(|border| stroke(border, cx.scale)),
                 background: background.map(color),
             });
             self.flow.decorations.len() - 1
@@ -522,11 +526,7 @@ impl Builder {
             self.avoid.pop();
         }
         self.margin.add(cx.length(style.margin[2], available));
-        match style.break_after {
-            crate::tree::Break::Page => self.gap = self.gap.max(Gap::Page),
-            crate::tree::Break::Avoid => self.gap = self.gap.max(Gap::Avoid),
-            crate::tree::Break::Auto => {}
-        }
+        self.gap = self.gap.max(gap_for(style.break_after));
     }
 
     /// Lays out the children of a block: runs of inline-level nodes as
@@ -597,48 +597,15 @@ impl Builder {
                 let style = &element.style;
                 match &element.body {
                     Body::Children(children) => {
-                        let start = cx.px(style.border[3].width)
-                            + cx.length(style.padding[3], width)
-                            + cx.length(style.margin[3], width);
-                        let end = cx.px(style.border[1].width)
-                            + cx.length(style.padding[1], width)
-                            + cx.length(style.margin[1], width);
+                        let start = cx.inset(style, 3, width) + cx.length(style.margin[3], width);
+                        let end = cx.inset(style, 1, width) + cx.length(style.margin[1], width);
                         paragraph.push_spacer(start, span, element.source);
                         for child in children {
                             self.node(cx, child, paragraph, span, x, width);
                         }
                         paragraph.push_spacer(end, span, element.source);
                     }
-                    Body::Image(image) => match cx.image(&image.source) {
-                        Some(raster) => {
-                            let (w, h) = cx.image_size(style, raster.size(), width, false);
-                            paragraph.push_box(
-                                w,
-                                h,
-                                None,
-                                InlineKind::Image(raster, image.alt.clone()),
-                                span,
-                                element.source,
-                            );
-                        }
-                        None => {
-                            paragraph.push_text(&image.alt, element.source..element.source, span)
-                        }
-                    },
-                    Body::Math(math) => match formula(cx, &math.tex, math.display, style) {
-                        Some(laid) => paragraph.push_box(
-                            laid.width,
-                            laid.height + laid.depth,
-                            Some(laid.height),
-                            InlineKind::Formula(laid, math.tex.clone()),
-                            span,
-                            element.source,
-                        ),
-                        None => {
-                            let span = paragraph.open_source_span(span);
-                            paragraph.push_text(&math.tex, element.source..element.source + 1, span)
-                        }
-                    },
+                    _ => paragraph.push_replaced(cx, element, span, width),
                 }
             }
             Node::Element(element) => {
@@ -755,8 +722,8 @@ impl Builder {
         let style = &element.style;
         let rtl = style.direction == Direction::Rtl;
         // Sides are physical, whatever the direction.
-        let inset_left = cx.px(style.border[3].width) + cx.length(style.padding[3], available);
-        let inset_right = cx.px(style.border[1].width) + cx.length(style.padding[1], available);
+        let inset_left = cx.inset(style, 3, available);
+        let inset_right = cx.inset(style, 1, available);
         let content_width = (open.width - inset_left - inset_right).max(1.);
         let content_x = open.x + inset_left;
         if let Display::ListItem(marker) = &element.display
@@ -900,8 +867,8 @@ impl Builder {
             self.close_box(cx, element, open, available);
             return;
         }
-        let inset_left = cx.px(style.border[3].width) + cx.length(style.padding[3], available);
-        let inset_right = cx.px(style.border[1].width) + cx.length(style.padding[1], available);
+        let inset_left = cx.inset(style, 3, available);
+        let inset_right = cx.inset(style, 1, available);
         let table_x = open.x + inset_left;
         let explicit = !matches!(style.width, Length::Auto);
         let space = (open.width - inset_left - inset_right).max(1.);
@@ -913,29 +880,25 @@ impl Builder {
         let sum_min: f64 = min.iter().sum();
         let sum_max: f64 = max.iter().sum();
         let target = if explicit {
-            cx.length(style.width, available)
-                .max(sum_min)
-                .min(space.max(sum_min))
+            cx.length(style.width, available).max(sum_min)
         } else {
-            sum_max.min(space).max(sum_min)
-        };
-        let target = target.min(space);
+            sum_max
+        }
+        .min(space);
         let widths: Vec<f64> = if target >= sum_max {
             if explicit && sum_max > 0. {
                 max.iter().map(|w| w * target / sum_max).collect()
             } else {
-                max.clone()
+                max
             }
-        } else if target >= sum_min && sum_max > sum_min {
+        } else if target >= sum_min {
             let t = (target - sum_min) / (sum_max - sum_min);
             min.iter()
                 .zip(&max)
                 .map(|(lo, hi)| lo + (hi - lo) * t)
                 .collect()
-        } else if sum_min > 0. {
-            min.iter().map(|w| w * target / sum_min).collect()
         } else {
-            vec![target / grid.columns as f64; grid.columns]
+            min.iter().map(|w| w * target / sum_min).collect()
         };
         let mut column_x = vec![0f64; grid.columns + 1];
         for (index, width) in widths.iter().enumerate() {
@@ -950,10 +913,6 @@ impl Builder {
             } else {
                 0.
             };
-        if let Some(index) = open.decoration {
-            // The box is as wide as its table.
-            let _ = index;
-        }
 
         // Lay each cell's content out in its own column.
         let mut laid = Vec::with_capacity(grid.cells.len());
@@ -999,7 +958,7 @@ impl Builder {
         }
         for (cell, (_, height, _, _)) in grid.cells.iter().zip(&laid) {
             if cell.rows > 1 {
-                let rows = cell.row..(cell.row + cell.rows).min(heights.len());
+                let rows = cell.row..cell.row + cell.rows;
                 let have: f64 = heights[rows.clone()].iter().sum();
                 if *height > have {
                     heights[rows.end - 1] += height - have;
@@ -1016,12 +975,8 @@ impl Builder {
         let mut spanned_until = 0;
         for (index, row) in grid.rows.iter().enumerate() {
             let row_style = &row.style;
-            match row_style.break_before {
-                crate::tree::Break::Page => self.gap = self.gap.max(Gap::Page),
-                crate::tree::Break::Avoid => self.gap = self.gap.max(Gap::Avoid),
-                crate::tree::Break::Auto => {}
-            }
-            if index > 0 && index < spanned_until {
+            self.gap = self.gap.max(gap_for(row_style.break_before));
+            if index < spanned_until {
                 self.gap = self.gap.max(Gap::Avoid);
             }
             let slice = self.push_slice(row_y[index], row_y[index + 1]);
@@ -1052,19 +1007,16 @@ impl Builder {
                     y: row_y[index],
                 });
             }
-            let header = matches!(row.display, Display::TableRow { header: true });
-            self.gap = match row_style.break_after {
-                crate::tree::Break::Page => Gap::Page,
-                crate::tree::Break::Avoid => Gap::Avoid,
-                crate::tree::Break::Auto if header => Gap::Avoid,
-                crate::tree::Break::Auto => Gap::Auto,
-            };
+            self.gap = gap_for(row_style.break_after);
+            if matches!(row.display, Display::TableRow { header: true }) {
+                self.gap = self.gap.max(Gap::Avoid);
+            }
         }
         self.gap = Gap::Auto;
         for (cell, (flow, height, insets, baseline)) in grid.cells.iter().zip(laid) {
             let x0 = table_x + column_x[cell.column];
             let x1 = table_x + column_x[cell.column + cell.columns];
-            let last_row = (cell.row + cell.rows).min(grid.rows.len());
+            let last_row = cell.row + cell.rows;
             let y0 = row_y[cell.row];
             let y1 = row_y[last_row];
             let cell_style = &cell.element.style;
@@ -1077,10 +1029,7 @@ impl Builder {
             };
             let borders = match &edges {
                 Some(edges) => edges.cell_borders(cell),
-                None => [0, 1, 2, 3].map(|side| {
-                    let border = cell_style.border[side];
-                    (cx.px(border.width), color(border.color))
-                }),
+                None => cell_style.border.map(|border| stroke(border, cx.scale)),
             };
             let rect = match &edges {
                 // Collapsed borders are centered on the grid lines.
@@ -1110,7 +1059,7 @@ impl Builder {
             }
             // A cell spanning rows puts each line in the row it is in, so
             // a page break between the rows splits it.
-            let rows = cell.row..last_row.max(cell.row + 1);
+            let rows = cell.row..last_row;
             let slice_of = |y: f64| {
                 let row = rows.start + row_y[rows.clone()].partition_point(|&top| top <= y + 0.01);
                 row_slices[row.saturating_sub(1).max(rows.start)]
@@ -1119,12 +1068,6 @@ impl Builder {
                 .absorb(flow, x0 + insets[3], y0 + insets[0] + shift, slice_of);
         }
         self.y = row_y[grid.rows.len()];
-        if let Some(index) = open.decoration {
-            self.flow.decorations[index].rect.x1 = self.flow.decorations[index]
-                .rect
-                .x1
-                .min(table_x + table_width + inset_right);
-        }
         let mut open = open;
         if collapse {
             // The table's own border joined the cells'.
@@ -1312,10 +1255,7 @@ pub(crate) fn join(chunks: Vec<Chunk>, spine: &Spine) -> Flow {
 fn horizontal(cx: &Context, style: &Style, available: f64) -> (f64, f64) {
     let margin_left = cx.length(style.margin[3], available);
     let margin_right = cx.length(style.margin[1], available);
-    let insets = cx.px(style.border[1].width)
-        + cx.px(style.border[3].width)
-        + cx.length(style.padding[1], available)
-        + cx.length(style.padding[3], available);
+    let insets = cx.inset(style, 1, available) + cx.inset(style, 3, available);
     let mut content = match style.width {
         Length::Auto => None,
         width => Some(cx.length(width, available)),
@@ -1345,10 +1285,15 @@ fn horizontal(cx: &Context, style: &Style, available: f64) -> (f64, f64) {
     }
 }
 
-fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize, source: u32) -> Item {
+/// Draws a picture filling `rect`.
+fn image_op(raster: Arc<Image>, rect: Rect) -> Op {
     let (pw, ph) = raster.size();
     let transform = Affine::translate((rect.x0, rect.y0))
         * Affine::scale_non_uniform(rect.width() / f64::from(pw), rect.height() / f64::from(ph));
+    Op::Image(ImageOp { raster, transform })
+}
+
+fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize, source: u32) -> Item {
     let lines = if alt.trim().is_empty() {
         Vec::new()
     } else {
@@ -1363,7 +1308,7 @@ fn image_item(raster: Arc<Image>, rect: Rect, alt: &str, slice: usize, source: u
         top: rect.y0,
         bottom: rect.y1,
         drawn_bottom: rect.y1,
-        ops: vec![Op::Image(ImageOp { raster, transform })],
+        ops: vec![image_op(raster, rect)],
         lines,
         links: Vec::new(),
         image_area: rect.area(),
@@ -1451,14 +1396,12 @@ fn draw_marker(
             side
         }
         Marker::Text(text) => {
-            let mut paragraph = Paragraph::new(pending.style.clone(), 0., None);
             let style = Style {
                 white_space: WhiteSpace::Pre,
                 text_indent: Length::Px(0.),
                 ..(*pending.style).clone()
             };
-            paragraph.style = Arc::new(style);
-            paragraph.spans[0].style = paragraph.style.clone();
+            let mut paragraph = Paragraph::new(Arc::new(style), 0., None);
             paragraph.push_text(text, 0..0, 0);
             let Some(shaped) = paragraph.build(cx, false) else {
                 return (edge, edge);
@@ -1622,6 +1565,38 @@ impl Paragraph {
         };
         self.spans.push(span);
         self.spans.len() as u32 - 1
+    }
+
+    /// Adds an inline picture or formula, its size in `width` points, or
+    /// what stands in for one that can't be shown.
+    fn push_replaced(&mut self, cx: &mut Context, element: &Element, span: u32, width: f64) {
+        let style = &element.style;
+        let source = element.source;
+        match &element.body {
+            Body::Children(_) => {}
+            Body::Image(image) => match cx.image(&image.source) {
+                Some(raster) => {
+                    let (w, h) = cx.image_size(style, raster.size(), width, false);
+                    let kind = InlineKind::Image(raster, image.alt.clone());
+                    self.push_box(w, h, None, kind, span, source);
+                }
+                None => self.push_text(&image.alt, source..source, span),
+            },
+            Body::Math(math) => match formula(cx, &math.tex, math.display, style) {
+                Some(laid) => self.push_box(
+                    laid.width,
+                    laid.height + laid.depth,
+                    Some(laid.height),
+                    InlineKind::Formula(laid, math.tex.clone()),
+                    span,
+                    source,
+                ),
+                None => {
+                    let span = self.open_source_span(span);
+                    self.push_text(&math.tex, source..source + 1, span)
+                }
+            },
+        }
     }
 
     fn push_char(&mut self, c: char, source: u32, source_end: u32, span: u32) {
@@ -2071,15 +2046,7 @@ impl Paragraph {
                         ),
                         InlineKind::Image(raster, _) => {
                             extend(span, rect, line_rect.union(rect));
-                            let (pw, ph) = raster.size();
-                            glyph_ops.push(Op::Image(ImageOp {
-                                raster: raster.clone(),
-                                transform: Affine::translate((rect.x0, rect.y0))
-                                    * Affine::scale_non_uniform(
-                                        rect.width() / f64::from(pw),
-                                        rect.height() / f64::from(ph),
-                                    ),
-                            }));
+                            glyph_ops.push(image_op(raster.clone(), rect));
                             image_area += rect.area();
                         }
                         InlineKind::Formula(laid, _) => {
@@ -2291,7 +2258,7 @@ impl Paragraph {
 
 /// Text written over several lines as one line of searchable text: its
 /// runs of white space each one space.
-fn one_line(text: &str) -> String {
+pub(crate) fn one_line(text: &str) -> String {
     text.split_whitespace().collect::<Vec<_>>().join(" ")
 }
 
@@ -2495,17 +2462,13 @@ impl<'g, 'a> Edges<'g, 'a> {
     fn new(grid: &'g Grid<'a>, cx: &Context, table: &Style) -> Self {
         Self {
             grid,
-            table: [0, 1, 2, 3].map(|side| {
-                let border = table.border[side];
-                (cx.px(border.width), color(border.color))
-            }),
+            table: table.border.map(|border| stroke(border, cx.scale)),
             scale: cx.scale,
         }
     }
 
     fn border(&self, cell: usize, side: usize) -> (f64, Color) {
-        let border = self.grid.cells[cell].element.style.border[side];
-        (f64::from(border.width) * self.scale, color(border.color))
+        stroke(self.grid.cells[cell].element.style.border[side], self.scale)
     }
 
     fn wider(a: (f64, Color), b: (f64, Color)) -> (f64, Color) {
@@ -2518,7 +2481,7 @@ impl<'g, 'a> Edges<'g, 'a> {
         let up = (row > 0)
             .then(|| self.grid.owner(row - 1, column))
             .flatten();
-        let down = (row < rows).then(|| self.grid.owner(row, column)).flatten();
+        let down = self.grid.owner(row, column);
         if up.is_some() && up == down {
             return (0., Color::TRANSPARENT);
         }
@@ -2542,9 +2505,7 @@ impl<'g, 'a> Edges<'g, 'a> {
         let left = (column > 0)
             .then(|| self.grid.owner(row, column - 1))
             .flatten();
-        let right = (column < columns)
-            .then(|| self.grid.owner(row, column))
-            .flatten();
+        let right = self.grid.owner(row, column);
         if left.is_some() && left == right {
             return (0., Color::TRANSPARENT);
         }
@@ -2702,34 +2663,7 @@ fn measure(
                         measure(cx, child, paragraph, span, widths);
                     }
                 }
-                Body::Image(image) => match cx.image(&image.source) {
-                    Some(raster) => {
-                        let (w, h) = cx.image_size(&element.style, raster.size(), f64::MAX, false);
-                        paragraph.push_box(
-                            w,
-                            h,
-                            None,
-                            InlineKind::Image(raster, image.alt.clone()),
-                            span,
-                            element.source,
-                        );
-                    }
-                    None => paragraph.push_text(&image.alt, 0..0, span),
-                },
-                Body::Math(math) => match formula(cx, &math.tex, math.display, &element.style) {
-                    Some(laid) => paragraph.push_box(
-                        laid.width,
-                        laid.height + laid.depth,
-                        Some(laid.height),
-                        InlineKind::Formula(laid, math.tex.clone()),
-                        span,
-                        element.source,
-                    ),
-                    None => {
-                        let span = paragraph.open_source_span(span);
-                        paragraph.push_text(&math.tex, 0..0, span)
-                    }
-                },
+                _ => paragraph.push_replaced(cx, element, span, f64::MAX),
             }
         }
         Node::Element(element) => {
@@ -2786,10 +2720,8 @@ fn block_widths(cx: &mut Context, element: &Element, space: f64) -> (f64, f64) {
     }
     let extra = cx.length(style.margin[1], 0.)
         + cx.length(style.margin[3], 0.)
-        + cx.px(style.border[1].width)
-        + cx.px(style.border[3].width)
-        + cx.length(style.padding[1], 0.)
-        + cx.length(style.padding[3], 0.);
+        + cx.inset(style, 1, 0.)
+        + cx.inset(style, 3, 0.);
     (low + extra, high + extra)
 }
 

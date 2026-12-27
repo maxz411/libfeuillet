@@ -13,7 +13,7 @@ use feuillet_page::{
 
 use crate::flow::{Decoration, Flow, PageRange, translate};
 use crate::fonts::Fonts;
-use crate::layout::Shapes;
+use crate::layout::{Shapes, one_line};
 use crate::tree::{Section, Target};
 use crate::{Content, Heading};
 
@@ -200,39 +200,9 @@ pub(crate) struct FlowSource {
     pub reflows: bool,
     /// The document's, set up once for every layout.
     fonts: Fonts,
-    near: Mutex<Near>,
+    /// The last few sections parsed for laying out near a place.
+    parsed: Mutex<Vec<(usize, Arc<Section>)>>,
     shapes: Shapes,
-}
-
-/// What laying out near a place reads again each time.
-#[derive(Default)]
-struct Near {
-    sections: Vec<(usize, Arc<Section>)>,
-}
-
-/// Holds a few sections already parsed.
-struct Parsed<'a> {
-    content: &'a dyn Content,
-    near: &'a Mutex<Near>,
-}
-
-impl Parsed<'_> {
-    fn section(&self, index: usize) -> Arc<Section> {
-        const KEPT: usize = 4;
-        if let Ok(near) = self.near.lock()
-            && let Some((_, section)) = near.sections.iter().find(|(i, _)| *i == index)
-        {
-            return section.clone();
-        }
-        let section = self.content.section(index);
-        if let Ok(mut near) = self.near.lock() {
-            if near.sections.len() >= KEPT {
-                near.sections.remove(0);
-            }
-            near.sections.push((index, section.clone()));
-        }
-        section
-    }
 }
 
 impl FlowSource {
@@ -283,7 +253,7 @@ impl FlowSource {
             outline: Vec::new(),
             reflows,
             fonts,
-            near: Mutex::default(),
+            parsed: Mutex::default(),
             shapes: Shapes::default(),
         }
     }
@@ -377,6 +347,24 @@ impl FlowSource {
         DisplayList { ops }
     }
 
+    /// A section's tree, parsed unless it is one of the last few.
+    fn section(&self, index: usize) -> Arc<Section> {
+        const KEPT: usize = 4;
+        if let Ok(parsed) = self.parsed.lock()
+            && let Some((_, section)) = parsed.iter().find(|(i, _)| *i == index)
+        {
+            return section.clone();
+        }
+        let section = self.content.section(index);
+        if let Ok(mut parsed) = self.parsed.lock() {
+            if parsed.len() >= KEPT {
+                parsed.remove(0);
+            }
+            parsed.push((index, section.clone()));
+        }
+        section
+    }
+
     fn section_of(&self, page: usize) -> (usize, usize) {
         let section = self.starts.partition_point(|&start| start <= page) - 1;
         let section = section.min(self.sections.len() - 1);
@@ -387,11 +375,7 @@ impl FlowSource {
         let mut entries = Vec::new();
         for heading in headings {
             let children = self.headings(&heading.children);
-            let title = heading
-                .title
-                .split_whitespace()
-                .collect::<Vec<_>>()
-                .join(" ");
+            let title = one_line(&heading.title);
             if title.is_empty() {
                 entries.extend(children);
                 continue;
@@ -652,17 +636,10 @@ impl Source for FlowSource {
             };
         }
         let sorted = &pages.by_source;
-        let Some(chosen) = pages.flow.anchor_at(sorted, location.offset) else {
-            if index + 1 == self.sections.len() {
-                return self.end();
-            }
-            let last = *sorted.last().expect("anchors exist");
-            let page = pages.anchor_pages[last];
-            let anchor = anchors[last];
-            return Destination {
-                page: self.starts[index] + page,
-                point: Some(pages.point(page, anchor.x, anchor.y)),
-            };
+        let chosen = match pages.flow.anchor_at(sorted, location.offset) {
+            Some(chosen) => chosen,
+            None if index + 1 == self.sections.len() => return self.end(),
+            None => *sorted.last().expect("anchors exist"),
         };
         let anchor = anchors[chosen];
         let page = pages.anchor_pages[chosen];
@@ -705,10 +682,6 @@ impl Source for FlowSource {
         if !self.reflows || first >= self.sections.len() {
             return None;
         }
-        let parsed = Parsed {
-            content: &*self.content,
-            near: &self.near,
-        };
         self.shapes.turn();
         let mut state = (self.fonts.clone(), parley::LayoutContext::new());
         // The first section laid out has at least a line before the place,
@@ -727,7 +700,7 @@ impl Source for FlowSource {
                 };
                 let section = crate::lay_out_section(
                     &self.content,
-                    parsed.section(index),
+                    self.section(index),
                     options,
                     &mut state.0,
                     &mut state.1,

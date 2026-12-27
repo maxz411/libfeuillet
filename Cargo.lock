@@ -648,6 +648,7 @@ dependencies = [
  "feuillet-flow",
  "feuillet-page",
  "html5ever",
+ "percent-encoding",
  "quick-xml 0.42.0",
  "rbook",
  "sha1",
@@ -679,6 +680,7 @@ version = "0.1.0"
 dependencies = [
  "feuillet-flow",
  "feuillet-page",
+ "percent-encoding",
  "pulldown-cmark",
 ]
 

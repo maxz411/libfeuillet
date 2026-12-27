@@ -11,6 +11,8 @@ use feuillet::{
     kurbo::{Point, Rect},
 };
 
+mod common;
+
 fn simple_and_complex_pdf() -> Vec<u8> {
     let p0 = "0 g BT /F 14 Tf 20 160 Td (Simple page text for concurrent render) Tj ET\n\
               0.1 0.5 0.9 rg 20 40 120 50 re f\n";
@@ -25,18 +27,7 @@ fn simple_and_complex_pdf() -> Vec<u8> {
         format!("<< /Length {} >>\nstream\n{p0}\nendstream", p0.len()),
         format!("<< /Length {} >>\nstream\n{p1}\nendstream", p1.len()),
     ];
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        objects.len() + 1,
-        pdf.len()
-    ));
-    pdf.into_bytes()
+    common::pdf(&objects)
 }
 
 fn heavy_vector_pdf() -> Vec<u8> {
@@ -70,18 +61,7 @@ fn heavy_vector_pdf() -> Vec<u8> {
             content.len()
         ),
     ];
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        objects.len() + 1,
-        pdf.len()
-    ));
-    pdf.into_bytes()
+    common::pdf(&objects)
 }
 
 fn many_pages_xref_stream_pdf(pages: usize) -> Vec<u8> {
@@ -503,12 +483,9 @@ fn layer_change_and_hit_tester_on_1321_page_xref_stream_pdf() {
     doc.set_layer(&mk_edit(0)).unwrap();
     let _ = doc.hit_tester();
 
-    let mut times = Vec::with_capacity(20);
     for i in 1..=20 {
-        let t0 = Instant::now();
         doc.set_layer(&mk_edit(i)).unwrap();
         let tester = doc.hit_tester();
-        times.push(t0.elapsed());
         // Querying the edited page finds the added ink + existing highlight.
         let hits = tester.hits(660, Point::new(115., 300. + (i % 7) as f64), 5.0);
         assert!(!hits.is_empty());
@@ -516,12 +493,6 @@ fn layer_change_and_hit_tester_on_1321_page_xref_stream_pdf() {
         let untouched = tester.hits(100, Point::new(100., 792. - 712.), 5.0);
         assert_eq!(untouched.len(), 1);
     }
-    times.sort();
-    let median = times[times.len() / 2];
-    eprintln!(
-        "1321-page xref-stream set_layer + hit_tester: median={median:?}, p99={:?}",
-        times[times.len() - 1]
-    );
 }
 
 #[test]
@@ -536,19 +507,7 @@ fn renderer_reads_outline_and_links_concurrently_across_layer_changes_and_drop()
         "<< /Type /Annot /Subtype /Link /Rect [10 250 60 270] /Dest [4 0 R /Fit] >>",
         "<< /Type /Annot /Subtype /Link /Rect [10 200 60 220] /A << /S /URI /URI (https://example.com/) >> >>",
     ];
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        objects.len() + 1,
-        pdf.len()
-    ));
-
-    let mut doc = Document::new(pdf.into_bytes()).unwrap();
+    let mut doc = Document::new(common::pdf(&objects)).unwrap();
     let expected_outline = doc.outline();
     let expected_links = doc.links(0);
     assert_eq!(expected_outline.len(), 1);
@@ -641,11 +600,6 @@ fn xref_depth_255_256_257_set_layer_and_save_agree() {
             save_res.is_ok(),
             expect_ok,
             "sections={sections} save={save_res:?}"
-        );
-        assert_eq!(
-            set_res.is_ok(),
-            save_res.is_ok(),
-            "sections={sections}: set_layer and save disagreed"
         );
     }
 }

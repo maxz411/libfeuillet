@@ -28,17 +28,7 @@ fn bytes() -> Vec<u8> {
         "<< /Length 0 >>\nstream\n\nendstream".into(),
         format!("<< /Type /XObject /Subtype /Form /BBox [100 100 150 150] /Length {} >>\nstream\n{square}\nendstream", square.len()),
     ];
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = "xref\n0 8\n0000000000 65535 f \n".to_string();
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        pdf.len()
-    ));
-    pdf.into_bytes()
+    build(&objects, |_| None)
 }
 
 fn pixels(doc: &Document, page: usize) -> Vec<u8> {
@@ -57,13 +47,8 @@ fn at(pixels: &[u8], width: usize, (x, y): (usize, usize)) -> [u8; 4] {
 
 fn highlight() -> Annotation {
     Annotation {
-        quads: vec![[
-            Point::new(20., 20.),
-            Point::new(80., 20.),
-            Point::new(20., 40.),
-            Point::new(80., 40.),
-        ]],
-        ..Annotation::new(Kind::Highlight, [1., 1., 0.])
+        color: [1., 1., 0.],
+        ..markup(Kind::Highlight, 20.)
     }
 }
 
@@ -214,18 +199,16 @@ fn encrypted_files_take_edits_and_save_encrypted() {
     assert!(!doc.encryption().unwrap().owner());
     assert!(document().encryption().is_none());
     let note = Annotation {
-        rect: Rect::new(10., 10., 30., 30.),
         contents: "Café".into(),
-        ..Annotation::new(Kind::Text, [1., 1., 0.])
+        ..note(10., 10.)
     };
     let add = [Edit::Add {
         page: 0,
         annotation: note,
     }];
-    let area = doc.page_size(0).to_rect();
-    let before = doc.snapshot(0, area, 100).unwrap().pixels;
+    let before = pixels(&doc, 0);
     doc.set_layer(&add).unwrap();
-    assert_ne!(doc.snapshot(0, area, 100).unwrap().pixels, before);
+    assert_ne!(pixels(&doc, 0), before);
 
     let saved = doc.save(&add, 0).unwrap();
     assert!(!saved[bytes.len()..].windows(3).any(|w| w == b"Caf"));
@@ -450,8 +433,7 @@ fn a_layer_that_does_not_apply_changes_nothing() {
         annotation: note(10., 150.),
     };
     doc.set_layer(std::slice::from_ref(&add)).unwrap();
-    let area = doc.page_size(0).to_rect();
-    let shown = doc.snapshot(0, area, 100).unwrap().pixels;
+    let shown = pixels(&doc, 0);
     let missing = Edit::Remove {
         page: 0,
         object: ObjectIdentifier::new(99, 0),
@@ -464,29 +446,19 @@ fn a_layer_that_does_not_apply_changes_nothing() {
         only(&hits(&doc, 0, (20., 160.), 0.)),
         (Kind::Text, None, Some(0))
     );
-    assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
+    assert_eq!(pixels(&doc, 0), shown);
 }
 
 #[test]
 fn hits_leave_out_file_annotations_the_renderer_does_not_draw() {
     // A highlight with quads but no appearance draws nothing.
     let objects = [
-        "<< /Type /Catalog /Pages 2 0 R >>",
-        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
-        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>",
-        "<< /Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /F 4 /QuadPoints [20 140 100 140 20 120 100 120] >>",
+        "<< /Type /Catalog /Pages 2 0 R >>".to_string(),
+        "<< /Type /Pages /Kids [3 0 R] /Count 1 >>".into(),
+        "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] /Annots [4 0 R] >>".into(),
+        "<< /Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /F 4 /QuadPoints [20 140 100 140 20 120 100 120] >>".into(),
     ];
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = "xref\n0 5\n0000000000 65535 f \n".to_string();
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size 5 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        pdf.len()
-    ));
-    let mut doc = Document::new(pdf.into_bytes()).unwrap();
+    let mut doc = Document::new(build(&objects, |_| None)).unwrap();
     let found = doc.annotations(0);
     assert_eq!(found.len(), 1);
     assert!(!found[0].has_appearance);
@@ -517,17 +489,7 @@ fn annotations_two_pages_list_are_left_out_and_left_alone() {
         "<< /Type /Annot /Subtype /Highlight /Rect [20 120 100 140] /F 4 /QuadPoints [20 140 100 140 20 120 100 120] /AP << /N 7 0 R >> >>".into(),
         format!("<< /Type /XObject /Subtype /Form /BBox [0 0 20 20] /Length {} >>\nstream\n{square}\nendstream", square.len()),
     ];
-    let mut pdf = "%PDF-1.7\n".to_string();
-    let mut xref = "xref\n0 8\n0000000000 65535 f \n".to_string();
-    for (i, object) in objects.iter().enumerate() {
-        xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-        pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-    }
-    pdf.push_str(&format!(
-        "{xref}trailer\n<< /Size 8 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-        pdf.len()
-    ));
-    let original = pdf.into_bytes();
+    let original = build(&objects, |_| None);
     let mut doc = Document::new(original.clone()).unwrap();
     for page in 0..2 {
         assert!(doc.annotations(page).is_empty());
@@ -711,8 +673,7 @@ fn a_layer_that_does_not_verify_changes_nothing() {
         annotation: note(10., 150.),
     };
     doc.set_layer(&[add(0)]).unwrap();
-    let area = doc.page_size(0).to_rect();
-    let shown = doc.snapshot(0, area, 100).unwrap().pixels;
+    let shown = pixels(&doc, 0);
 
     // The writer writes this layer; reading it back is what refuses it.
     let source = hayro_interpret::hayro_syntax::Pdf::new(bytes).unwrap();
@@ -738,7 +699,7 @@ fn a_layer_that_does_not_verify_changes_nothing() {
         only(&hits(&doc, 0, (20., 160.), 0.)),
         (Kind::Text, None, Some(0))
     );
-    assert_eq!(doc.snapshot(0, area, 100).unwrap().pixels, shown);
+    assert_eq!(pixels(&doc, 0), shown);
     // Only that layer was refused.
     assert_eq!(doc.edit_error(), None);
 }

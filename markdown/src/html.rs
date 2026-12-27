@@ -2,12 +2,14 @@
 //! that keeps its state across pulldown-cmark's HTML events (a comment or a
 //! tag can span several lines of an HTML block), and character references.
 
+use percent_encoding::percent_decode_str;
+
 /// A token, with offsets into the file.
 #[derive(Debug, PartialEq)]
 pub enum Token {
     Text { text: String, start: u32, end: u32 },
     Start(Tag),
-    End { name: String, start: u32 },
+    End { name: String },
 }
 
 #[derive(Debug, PartialEq)]
@@ -188,7 +190,6 @@ fn parse_tag(source: &str, start: u32) -> Option<Token> {
             .collect();
         return Some(Token::End {
             name: name.to_ascii_lowercase(),
-            start,
         });
     }
     if inner.starts_with(['!', '?']) {
@@ -299,22 +300,7 @@ pub fn decode_entities(text: &str) -> String {
 
 /// Decodes `%XX` escapes; a malformed one is kept as written.
 pub fn percent_decode(text: &str) -> String {
-    let bytes = text.as_bytes();
-    let mut out = Vec::with_capacity(bytes.len());
-    let mut i = 0;
-    while i < bytes.len() {
-        if bytes[i] == b'%'
-            && let Some(hex) = text.get(i + 1..i + 3)
-            && let Ok(byte) = u8::from_str_radix(hex, 16)
-        {
-            out.push(byte);
-            i += 3;
-        } else {
-            out.push(bytes[i]);
-            i += 1;
-        }
-    }
-    String::from_utf8_lossy(&out).into_owned()
+    percent_decode_str(text).decode_utf8_lossy().into_owned()
 }
 
 #[cfg(test)]
@@ -350,7 +336,7 @@ mod tests {
         assert_eq!(tag.start, 49);
         assert!(tag.self_closing);
         assert_eq!(tag.attribute("src"), Some("a.png"));
-        assert!(matches!(&tokens[1], Token::End { name, .. } if name == "p"));
+        assert!(matches!(&tokens[1], Token::End { name } if name == "p"));
     }
 
     #[test]

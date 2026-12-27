@@ -95,7 +95,6 @@ pub(crate) fn layout_options(layout: &JsValue) -> LayoutOptions {
         continuous: get(layout, "continuous").and_then(|v| v.as_bool()) == Some(true),
         start: None,
     }
-    .normalized()
 }
 
 /// Opens a file with the host's options: a password, or an `OpenOptions`.

@@ -125,7 +125,7 @@ fn line_breaks_and_text_transform() {
 }
 
 #[test]
-fn long_text_fills_pages_with_widows_and_orphans() {
+fn long_text_fills_pages() {
     let paragraphs: Vec<_> = (0..12)
         .map(|i| paragraph(&words(90, i), i as u32 * 1000))
         .collect();
@@ -145,13 +145,28 @@ fn long_text_fills_pages_with_widows_and_orphans() {
     // The text reads through in order across pages.
     let expected: Vec<_> = (0..12).map(|i| words(90, i)).collect();
     assert_eq!(all_text(&*source).replace(" | ", " "), expected.join(" "));
-    // No page starts or ends with a lone line of a paragraph: each page's
-    // first line is either a paragraph's first, or has a line of the same
-    // paragraph after it on that page.
-    for page in 1..source.page_count() {
-        let layer = source.text(page);
-        assert!(layer.lines.len() >= 2);
-    }
+}
+
+#[test]
+fn a_page_break_leaves_two_lines_of_a_paragraph_on_each_side() {
+    let block_of = |count: usize| {
+        let line = |_| [text("a line", 0), feuillet_flow::tree::Node::Break];
+        let mut nodes: Vec<_> = (0..count).flat_map(line).collect();
+        nodes.pop();
+        block(nodes)
+    };
+    let page_lines = |blocks| -> Vec<usize> {
+        let source = lay_out(book(vec![blocks]), &options());
+        (0..source.page_count())
+            .map(|page| source.text(page).lines.len())
+            .collect()
+    };
+    let full = page_lines(vec![block_of(60)])[0];
+    // One line too many for a page would leave a widow.
+    assert_eq!(page_lines(vec![block_of(full + 1)]), [full - 1, 2]);
+    // Room for one line of the second block would leave an orphan.
+    let blocks = vec![block_of(full - 1), block_of(5)];
+    assert_eq!(page_lines(blocks), [full - 1, 5]);
 }
 
 #[test]

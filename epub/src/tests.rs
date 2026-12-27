@@ -303,15 +303,10 @@ fn font(family: &str) -> Vec<u8> {
 #[test]
 fn reads_embedded_and_obfuscated_fonts() {
     let plain = font("Plain Family");
-    let face = |data: &[u8]| {
-        let mut obfuscated = data.to_vec();
-        obfuscated.truncate(2048);
-        obfuscated
-    };
     let uid = "urn:uuid:12345678-9abc-def0-1234-56789abcdef0";
-    let mut idpf = face(&font("Idpf Inside"));
+    let mut idpf = font("Idpf Inside");
     fonts::deobfuscate(&mut idpf, Obfuscation::Idpf, uid);
-    let mut adobe = face(&font("Adobe Inside"));
+    let mut adobe = font("Adobe Inside");
     fonts::deobfuscate(&mut adobe, Obfuscation::Adobe, uid);
     assert_ne!(&adobe[..4], &[0, 1, 0, 0]);
 
@@ -605,10 +600,7 @@ fn builds_the_tree() {
     assert!(all_text.contains("x^2"));
     assert!(all_text.contains("Form text"));
     for absent in ["no", "var x", "no video"] {
-        assert!(
-            !all_text.split_whitespace().any(|w| w == absent),
-            "{absent}"
-        );
+        assert!(!all_text.contains(absent), "{absent}");
     }
     let images: Vec<(&str, &str, &Display)> = all
         .iter()

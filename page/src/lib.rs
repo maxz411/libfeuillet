@@ -421,6 +421,16 @@ impl Default for LayoutOptions {
     }
 }
 
+/// The scheme of an absolute URL (`https`, `mailto`), if it has one. A drive
+/// letter counts as one.
+pub fn scheme(href: &str) -> Option<&str> {
+    let (scheme, _) = href.split_once(':')?;
+    let mut chars = scheme.chars();
+    (chars.next()?.is_ascii_alphabetic()
+        && chars.all(|c| c.is_ascii_alphanumeric() || matches!(c, '+' | '-' | '.')))
+    .then_some(scheme)
+}
+
 /// Files a document refers to by path and doesn't contain: a Markdown file's
 /// local images. The host reads them (from the folder of the file it opened,
 /// or over the network for a web host).

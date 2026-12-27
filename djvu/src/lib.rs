@@ -4,7 +4,7 @@
 //! - IFF85 `AT&TFORM` containers: single-page (`FORM:DJVU`), bundled multi-page (`FORM:DJVM`
 //!   with `DIRM`), and shared components (`FORM:DJVI` referenced via `INCL`).
 //! - Codecs: Z'-Coder (ZP-Coder), BZZ, JB2 (`Sjbz` and shared `Djbz` dictionaries),
-//!   IW44 wavelets (`BG44`, `FG44`, `TH44`, progressive multi-chunk color & grayscale),
+//!   IW44 wavelets (`BG44`, `FG44`, progressive multi-chunk color & grayscale),
 //!   and `FGbz` foreground palettes.
 //! - Three-layer MRC compositing at any subsample reduction `1..=12` and sub-region,
 //!   reconstructing IW44 planes at reduced wavelet resolution when zoomed out.
@@ -125,10 +125,6 @@ enum Unresolved {
     TooDeep,
 }
 
-struct SharedComponent {
-    form_data: Range<usize>,
-}
-
 /// The shared components' dictionaries decoded so far, with their include heights,
 /// by component, and the bytes they hold.
 #[derive(Default)]
@@ -182,7 +178,8 @@ pub struct Document {
     data: Arc<[u8]>,
     limits: Limits,
     pages: Vec<PageEntry>,
-    shared: Vec<SharedComponent>,
+    /// Where each shared component's payload is in `data`.
+    shared: Vec<Range<usize>>,
     shared_by_id: HashMap<String, usize>,
     page_by_id: HashMap<String, usize>,
     navm_chunk: Option<Range<usize>>,
@@ -216,8 +213,8 @@ impl Document {
         let (form_type, body) = parse_root_form(&data)?;
         let form_data = range_in(&data, body);
         match &form_type {
-            b"DJVU" => {
-                let info = extract_page_info(body, limits.max_page_pixels)?;
+            b"DJVU" | b"PM44" | b"BM44" => {
+                let info = extract_info(&form_type, body, limits.max_page_pixels)?;
                 Ok(Self {
                     data,
                     limits,
@@ -225,7 +222,7 @@ impl Document {
                         id: None,
                         title: None,
                         info,
-                        form_data: form_data.clone(),
+                        form_data,
                     }],
                     shared: Vec::new(),
                     shared_by_id: HashMap::new(),
@@ -236,26 +233,6 @@ impl Document {
                 })
             }
             b"DJVM" => Self::open_djvm(data, limits),
-            b"PM44" | b"BM44" => {
-                // Standalone IW44 photo/grayscale image (single page without INFO).
-                let info = extract_iw44_standalone_info(body, limits.max_page_pixels)?;
-                Ok(Self {
-                    data,
-                    limits,
-                    pages: vec![PageEntry {
-                        id: None,
-                        title: None,
-                        info,
-                        form_data: form_data.clone(),
-                    }],
-                    shared: Vec::new(),
-                    shared_by_id: HashMap::new(),
-                    page_by_id: HashMap::new(),
-                    navm_chunk: None,
-                    shared_anno_indices: Vec::new(),
-                    dicts: Mutex::default(),
-                })
-            }
             other => Err(Error::UnsupportedFormat(format!(
                 "unsupported root FORM type {:?}",
                 String::from_utf8_lossy(other)
@@ -310,11 +287,7 @@ impl Document {
                             String::from_utf8_lossy(&comp_type)
                         )));
                     }
-                    let info = if &comp_type == b"DJVU" {
-                        extract_page_info(comp_body, limits.max_page_pixels)?
-                    } else {
-                        extract_iw44_standalone_info(comp_body, limits.max_page_pixels)?
-                    };
+                    let info = extract_info(&comp_type, comp_body, limits.max_page_pixels)?;
                     let page_idx = pages.len();
                     page_by_id.insert(entry.id.clone(), page_idx);
                     if let Some(ref name) = entry.name {
@@ -339,9 +312,7 @@ impl Document {
                     if entry.kind == ComponentKind::SharedAnno {
                         shared_anno_indices.push(sidx);
                     }
-                    shared.push(SharedComponent {
-                        form_data: range_in(file, comp_body),
-                    });
+                    shared.push(range_in(file, comp_body));
                 }
                 ComponentKind::Thumbnails => {
                     // Embedded thumbnails are ignored; pages can be rendered directly at reduction 1..=12.
@@ -386,11 +357,7 @@ impl Document {
 
     /// Returns the `INFO` metadata (dimensions, dpi, gamma, rotation) for page `index`.
     pub fn page_info(&self, index: usize) -> Result<PageInfo> {
-        let entry = self.pages.get(index).ok_or(Error::PageOutOfBounds {
-            index,
-            count: self.pages.len(),
-        })?;
-        Ok(entry.info)
+        Ok(self.page(index)?.info())
     }
 
     /// Returns a lightweight handle to page `index` (0-based).
@@ -450,11 +417,6 @@ impl Document {
     /// The shared JB2 dictionary (`Djbz`) of `FORM:DJVI` component `sidx` and the
     /// components it includes, kept decoded within [`Limits::max_shared_dict_bytes`].
     fn shared_dict(&self, sidx: usize) -> Result<Option<Arc<Jb2Dictionary>>> {
-        if sidx >= self.shared.len() {
-            return Err(Error::InvalidInclude(format!(
-                "missing shared component {sidx}"
-            )));
-        }
         match self.resolve_shared_dict(sidx, &mut Vec::new()) {
             Ok((dict, _)) => Ok(dict),
             Err(Unresolved::Failed(error)) => Err(error),
@@ -492,11 +454,6 @@ impl Document {
                 "cyclic INCL reference involving shared component {sidx}"
             ))));
         }
-        let Some(comp) = self.shared.get(sidx) else {
-            return Err(Unresolved::Failed(Error::InvalidInclude(format!(
-                "missing shared component {sidx}"
-            ))));
-        };
         let cached = self
             .dicts
             .lock()
@@ -517,7 +474,7 @@ impl Document {
             let mut parent_dict: Option<Arc<Jb2Dictionary>> = None;
             let mut djbz_data: Option<&[u8]> = None;
             let mut below = 0;
-            for chunk_res in ChunkIter::new(self.form(&comp.form_data)) {
+            for chunk_res in ChunkIter::new(self.form(&self.shared[sidx])) {
                 let chunk = chunk_res.map_err(Unresolved::Failed)?;
                 match &chunk.id {
                     b"INCL" => {
@@ -603,14 +560,11 @@ impl Document {
         if path.len() >= self.limits.max_incl_depth {
             return Err(Error::LimitExceeded("INCL recursion depth"));
         }
-        let Some(comp) = self.shared.get(sidx) else {
-            return Ok(());
-        };
         if std::mem::replace(&mut done[sidx], true) {
             return Ok(());
         }
         path.push(sidx);
-        let res = self.collect_chunks(self.form(&comp.form_data), wanted, path, done, out);
+        let res = self.collect_chunks(self.form(&self.shared[sidx]), wanted, path, done, out);
         path.pop();
         res
     }
@@ -705,13 +659,12 @@ impl<'doc> Page<'doc> {
     }
 
     /// Decodes the page's JB2 bitonal foreground mask (`Sjbz`), resolving any `INCL`/`Djbz`
-    /// shared dictionary (cached once per document).
+    /// shared dictionary (kept decoded within [`Limits::max_shared_dict_bytes`]).
     pub fn decode_mask(&self) -> Result<Option<Jb2Mask>> {
         let mut dict: Option<Arc<Jb2Dictionary>> = None;
         let mut sjbz_data: Option<&[u8]> = None;
-        // Dictionaries in the page itself, not shared with other pages.
-        let mut own_dict_bytes = 0;
-        let mut own_dict = false;
+        // The bytes of the page's own dictionary, not shared with other pages.
+        let mut own_dict_bytes = None;
 
         for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
@@ -727,12 +680,11 @@ impl<'doc> Page<'doc> {
                 }
                 b"Djbz" => {
                     // A page has at most one dictionary of its own.
-                    if own_dict {
+                    if own_dict_bytes.is_some() {
                         return Err(Error::InvalidJb2("more than one Djbz in a page".into()));
                     }
-                    own_dict = true;
                     let local_d = jb2::decode_djbz(chunk.data, dict, self.doc.jb2_limits())?;
-                    own_dict_bytes += local_d.own_bytes();
+                    own_dict_bytes = Some(local_d.own_bytes());
                     dict = Some(Arc::new(local_d));
                 }
                 b"Sjbz" => {
@@ -751,7 +703,7 @@ impl<'doc> Page<'doc> {
             return Ok(None);
         };
         let mut mask = jb2::decode_sjbz(raw, dict, self.doc.jb2_limits())?;
-        mask.hold_dictionary(own_dict_bytes);
+        mask.hold_dictionary(own_dict_bytes.unwrap_or(0));
         // Drawing copies of a symbol visits every pixel they cover on the page's canvas,
         // where a newly decoded shape has already cost its area: hold the copies to a
         // generous multiple of the canvas.
@@ -882,26 +834,14 @@ impl<'doc> Page<'doc> {
     pub fn text(&self) -> Result<Option<PageText>> {
         for chunk_res in ChunkIter::new(self.form_data()) {
             let chunk = chunk_res?;
-            match &chunk.id {
-                b"TXTa" => {
-                    return Ok(Some(text::parse_text_chunk(
-                        chunk.data,
-                        false,
-                        self.entry.info,
-                        self.doc.limits.max_bzz_output,
-                        self.doc.limits.max_text_zones,
-                    )?));
-                }
-                b"TXTz" => {
-                    return Ok(Some(text::parse_text_chunk(
-                        chunk.data,
-                        true,
-                        self.entry.info,
-                        self.doc.limits.max_bzz_output,
-                        self.doc.limits.max_text_zones,
-                    )?));
-                }
-                _ => {}
+            if matches!(&chunk.id, b"TXTa" | b"TXTz") {
+                return Ok(Some(text::parse_text_chunk(
+                    chunk.data,
+                    &chunk.id == b"TXTz",
+                    self.entry.info,
+                    self.doc.limits.max_bzz_output,
+                    self.doc.limits.max_text_zones,
+                )?));
             }
         }
         Ok(None)
@@ -933,10 +873,6 @@ impl<'doc> Page<'doc> {
             .map(|(id, data)| (data, &id == b"ANTz"))
             .collect();
 
-        if chunks.is_empty() {
-            return Ok(PageAnnotations::default());
-        }
-
         let (_dw, dh) = self.entry.info.display_size();
         anno::parse_annotations(&chunks, dh, self.doc.limits.max_bzz_output, |url| {
             self.doc.resolve_page_url(url, Some(self.index))
@@ -963,6 +899,16 @@ fn parse_incl_id(data: &[u8]) -> &str {
     std::str::from_utf8(trimmed)
         .unwrap_or("")
         .trim_end_matches(['\r', '\n'])
+}
+
+/// The page metadata in a `form_type` payload: its `INFO`, or for a standalone IW44 image
+/// (a single page without one) its first chunk's header.
+fn extract_info(form_type: &[u8; 4], form_body: &[u8], max_page_pixels: u64) -> Result<PageInfo> {
+    if form_type == b"DJVU" {
+        extract_page_info(form_body, max_page_pixels)
+    } else {
+        extract_iw44_standalone_info(form_body, max_page_pixels)
+    }
 }
 
 fn extract_page_info(form_body: &[u8], max_page_pixels: u64) -> Result<PageInfo> {

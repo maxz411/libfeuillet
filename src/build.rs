@@ -248,9 +248,6 @@ impl Page {
 
 impl<'a> Device<'a> for Page {
     fn draw_path(&mut self, path: &BezPath, props: DrawProps<'a>, mode: &DrawMode) {
-        if self.complex {
-            return;
-        }
         if let Some(color) = self.solid(&props) {
             let rect = crate::device::rectangle(path);
             let bbox = rect.unwrap_or_else(|| path.bounding_box());
@@ -271,9 +268,6 @@ impl<'a> Device<'a> for Page {
         }
         if !matches!(mode, DrawMode::Fill(_)) || run.is_stroked_or_clipped() {
             self.mark_complex();
-            return;
-        }
-        if self.complex {
             return;
         }
         let Some(color) = self.solid(&props) else {
@@ -345,8 +339,7 @@ impl<'a> Device<'a> for Page {
     }
 }
 
-/// Keep the font programs (which have thread-local state) on the interpreter
-/// thread. Only final coverage, never a substitute zoom, crosses to the host.
+/// The part of a document a viewer needs coverage for.
 pub(crate) struct Request {
     pub size: (u32, u32),
     pub visible: Vec<(usize, Rect)>,
@@ -369,11 +362,6 @@ struct Cache {
 }
 
 impl Cache {
-    #[cfg(not(target_arch = "wasm32"))]
-    fn page(&mut self, i: usize, read: impl FnOnce(usize) -> Drawing) -> &mut Drawing {
-        self.pages.entry(i).or_insert_with(|| read(i))
-    }
-
     fn evict_distant(&mut self, request: &Request) {
         if self.pages.len() <= MAX_CACHED_PAGES {
             return;
@@ -386,16 +374,11 @@ impl Cache {
         }
     }
 
-    fn prepare(
-        &mut self,
-        mut read: impl FnMut(usize) -> Drawing,
-        request: &Request,
-        mut coverage: Coverage,
-    ) -> Coverage {
+    fn prepare(&mut self, holder: &Holder, request: &Request, mut coverage: Coverage) -> Coverage {
         coverage.reset(request);
         self.evict_distant(request);
         for &(i, paper) in &request.visible {
-            match self.pages.entry(i).or_insert_with(|| read(i)) {
+            match self.pages.entry(i).or_insert_with(|| holder.read(i)) {
                 Drawing::Simple(pair) => pair.1.page(
                     &mut coverage,
                     &pair.0,
@@ -430,12 +413,10 @@ impl Holder {
         }
     }
 
-    fn prepare(&self, cache: &mut Cache, request: &Request, coverage: Coverage) -> Coverage {
+    fn read(&self, i: usize) -> Drawing {
         match self {
-            Self::Pdf(owned) => owned.with(|pdf, interpreter| {
-                cache.prepare(|i| Page::read(pdf, i, interpreter), request, coverage)
-            }),
-            Self::Laid(laid) => cache.prepare(|i| laid.read(i), request, coverage),
+            Self::Pdf(owned) => owned.with(|pdf, interpreter| Page::read(pdf, i, interpreter)),
+            Self::Laid(laid) => laid.read(i),
         }
     }
 
@@ -444,20 +425,6 @@ impl Holder {
         match self {
             Self::Pdf(owned) => owned.pdf.pages().len(),
             Self::Laid(laid) => laid.source.page_count(),
-        }
-    }
-
-    /// Reads a page into the cache, returning whether it is simple.
-    #[cfg(not(target_arch = "wasm32"))]
-    fn read(&self, cache: &mut Cache, i: usize) -> bool {
-        match self {
-            Self::Pdf(owned) => owned.with(|pdf, interpreter| {
-                matches!(
-                    cache.page(i, |i| Page::read(pdf, i, interpreter)),
-                    Drawing::Simple(_)
-                )
-            }),
-            Self::Laid(laid) => matches!(cache.page(i, |i| laid.read(i)), Drawing::Simple(_)),
         }
     }
 }
@@ -487,7 +454,7 @@ impl OwnedWorkerPdf {
 enum WorkerCommand {
     Prepare(Request, Coverage),
     ReleasePdf,
-    SetPdf(Arc<Pdf>, Option<Vec<usize>>),
+    SetPdf(Arc<Pdf>, Vec<usize>),
 }
 
 #[cfg(not(target_arch = "wasm32"))]
@@ -518,27 +485,18 @@ impl Pages {
                         if done.send(WorkerReply::Released).is_err() {
                             break;
                         }
-                        next = todo.recv();
-                        continue;
                     }
                     WorkerCommand::SetPdf(new_pdf, dirty_pages) => {
-                        match dirty_pages {
-                            Some(pages) => {
-                                for p in pages {
-                                    cache.pages.remove(&p);
-                                }
-                            }
-                            None => cache.pages.clear(),
+                        for p in dirty_pages {
+                            cache.pages.remove(&p);
                         }
                         holder = Some(Holder::Pdf(OwnedWorkerPdf::new(new_pdf)));
-                        next = todo.recv();
-                        continue;
                     }
                     WorkerCommand::Prepare(request, coverage) => {
                         let Some(ref owned) = holder else {
                             break;
                         };
-                        let ready = owned.prepare(&mut cache, &request, coverage);
+                        let ready = cache.prepare(owned, &request, coverage);
                         if done.send(WorkerReply::Prepared(ready)).is_err() {
                             break;
                         }
@@ -569,8 +527,12 @@ impl Pages {
                                     }
                                     Err(std::sync::mpsc::TryRecvError::Empty) => {}
                                 }
-                                if !cache.pages.contains_key(&i) {
-                                    let is_simple = owned.read(&mut cache, i);
+                                if let std::collections::hash_map::Entry::Vacant(slot) =
+                                    cache.pages.entry(i)
+                                {
+                                    let drawing = owned.read(i);
+                                    let is_simple = matches!(drawing, Drawing::Simple(_));
+                                    slot.insert(drawing);
                                     if is_simple {
                                         match todo.try_recv() {
                                             Ok(job) => {
@@ -604,7 +566,7 @@ impl Pages {
         }
     }
 
-    pub fn set_pdf(&mut self, pdf: Arc<Pdf>, dirty_pages: Option<Vec<usize>>) {
+    pub fn set_pdf(&mut self, pdf: Arc<Pdf>, dirty_pages: Vec<usize>) {
         let _ = self.jobs.send(WorkerCommand::SetPdf(pdf, dirty_pages));
     }
 
@@ -640,14 +602,9 @@ impl Pages {
     pub fn release_pdf(&mut self) {
         self.owned = None;
     }
-    pub fn set_pdf(&mut self, pdf: Arc<Pdf>, dirty_pages: Option<Vec<usize>>) {
-        match dirty_pages {
-            Some(pages) => {
-                for p in pages {
-                    self.cache.pages.remove(&p);
-                }
-            }
-            None => self.cache.pages.clear(),
+    pub fn set_pdf(&mut self, pdf: Arc<Pdf>, dirty_pages: Vec<usize>) {
+        for p in dirty_pages {
+            self.cache.pages.remove(&p);
         }
         self.owned = Some(Holder::Pdf(OwnedWorkerPdf::new(pdf)));
     }
@@ -659,6 +616,6 @@ impl Pages {
         let Some(ref owned) = self.owned else {
             return Err(RenderError::WorkerStopped);
         };
-        Ok(owned.prepare(&mut self.cache, &request, coverage))
+        Ok(self.cache.prepare(owned, &request, coverage))
     }
 }

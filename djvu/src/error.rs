@@ -23,7 +23,7 @@ pub enum Error {
     InvalidBzz(String),
     /// Malformed `JB2` (`Sjbz`/`Djbz`) stream.
     InvalidJb2(String),
-    /// Malformed `IW44` (`BG44`/`FG44`/`TH44`/`PM44`/`BM44`) stream.
+    /// Malformed `IW44` (`BG44`/`FG44`/`PM44`/`BM44`) stream.
     InvalidIw44(String),
     /// Malformed `FGbz` palette chunk.
     InvalidPalette(String),

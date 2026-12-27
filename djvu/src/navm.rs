@@ -65,11 +65,6 @@ where
     if depth > MAX_OUTLINE_DEPTH {
         return Err(Error::LimitExceeded("NAVM outline nesting depth"));
     }
-    if *parsed >= total_count {
-        return Err(Error::InvalidOutline(
-            "NAVM children exceed declared count".into(),
-        ));
-    }
     if *pos + 4 > raw.len() {
         return Err(Error::InvalidOutline("truncated NAVM entry header".into()));
     }
@@ -81,9 +76,7 @@ where
         | (raw[*pos + 3] as usize);
     *pos += 4;
 
-    let desc_end = pos
-        .checked_add(desc_len)
-        .ok_or_else(|| Error::InvalidOutline("NAVM description length overflow".into()))?;
+    let desc_end = *pos + desc_len;
     if desc_end + 3 > raw.len() {
         return Err(Error::InvalidOutline(
             "truncated NAVM description or URL length".into(),
@@ -96,9 +89,7 @@ where
         ((raw[*pos] as usize) << 16) | ((raw[*pos + 1] as usize) << 8) | (raw[*pos + 2] as usize);
     *pos += 3;
 
-    let url_end = pos
-        .checked_add(url_len)
-        .ok_or_else(|| Error::InvalidOutline("NAVM URL length overflow".into()))?;
+    let url_end = *pos + url_len;
     if url_end > raw.len() {
         return Err(Error::InvalidOutline("truncated NAVM URL".into()));
     }
@@ -133,7 +124,7 @@ where
 #[cfg(test)]
 mod tests {
     use super::*;
-    use crate::bzz::encode_bzz;
+    use crate::fixtures::build_navm;
 
     #[test]
     fn parse_navm_spec_example() {
@@ -142,24 +133,13 @@ mod tests {
         //   Introduction (#p0001.djvu)
         //   Datasheet (#p0002.djvu, 1 child)
         //     For More Info (Online) (https://example.org)
-        let mut raw = Vec::new();
-        raw.extend_from_slice(&4u16.to_be_bytes());
-        let push_entry = |buf: &mut Vec<u8>, nch: u8, desc: &str, url: &str| {
-            buf.push(nch);
-            let dl = desc.len();
-            buf.extend_from_slice(&[(dl >> 16) as u8, (dl >> 8) as u8, dl as u8]);
-            buf.extend_from_slice(desc.as_bytes());
-            let ul = url.len();
-            buf.extend_from_slice(&[(ul >> 16) as u8, (ul >> 8) as u8, ul as u8]);
-            buf.extend_from_slice(url.as_bytes());
-        };
-        push_entry(&mut raw, 2, "Table of Contents", "");
-        push_entry(&mut raw, 0, "Introduction", "#p0001.djvu");
-        push_entry(&mut raw, 1, "Datasheet", "#p0002.djvu");
-        push_entry(&mut raw, 0, "For More Info (Online)", "https://example.org");
-
-        let bzz = encode_bzz(&raw);
-        let items = parse_navm(&bzz, 65536, 1000, |u| match u {
+        let navm = build_navm(&[
+            (2, "Table of Contents", ""),
+            (0, "Introduction", "#p0001.djvu"),
+            (1, "Datasheet", "#p0002.djvu"),
+            (0, "For More Info (Online)", "https://example.org"),
+        ]);
+        let items = parse_navm(&navm[8..], 65536, 1000, |u| match u {
             "#p0001.djvu" => Some(0),
             "#p0002.djvu" => Some(1),
             _ => None,

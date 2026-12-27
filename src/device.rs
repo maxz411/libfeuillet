@@ -50,7 +50,7 @@ pub(crate) struct Cache {
     /// Hayro's key only identifies the stream. The draw's color space and transfer
     /// function affect the pixels, so always verify those before reusing an atlas slot.
     images: FxHashMap<(u128, u32, u32), WeakBlob<u8>>,
-    /// Strong LRU keeping recent decoded image blobs alive across zoom steps so
+    /// The most recently decoded image blobs, kept alive across zoom steps so
     /// Vello's GPU image atlas reuses the same `Blob::id()`.
     recent_images: VecDeque<Blob<u8>>,
     recent_image_bytes: usize,
@@ -251,7 +251,12 @@ fn box_sample(
     [r, g, b, ((alpha + area / 2) / area) as u8]
 }
 
-fn brush(pixels: Blob<u8>, width: u32, height: u32, quality: ImageQuality) -> ImageBrush {
+pub(crate) fn brush(
+    pixels: Blob<u8>,
+    width: u32,
+    height: u32,
+    quality: ImageQuality,
+) -> ImageBrush {
     ImageBrush::new(peniko::ImageData {
         data: pixels,
         format: ImageFormat::Rgba8,

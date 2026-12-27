@@ -17,7 +17,8 @@ use crate::tree::{self, Family, Generic};
 #[derive(Clone)]
 pub(crate) struct Fonts {
     pub context: FontContext,
-    /// The host's families, appended to every family list so a browser host
+    /// The host's families, then symbol families, the book's own and last
+    /// the placeholder, appended to every family list so a browser host
     /// with no system fonts still finds glyphs.
     pub fallbacks: Vec<Arc<str>>,
     /// Set when a layout met text it had no face for. Shared by clones.
@@ -131,12 +132,11 @@ impl Fonts {
         if !host_ids.is_empty() {
             for generic in GENERICS {
                 let system: Vec<_> = collection.generic_families(generic).collect();
-                let families: Vec<_> = host_ids
+                let families = host_ids
                     .iter()
                     .copied()
-                    .chain(system.into_iter().filter(|id| !host_ids.contains(id)))
-                    .collect();
-                collection.set_generic_families(generic, families.into_iter());
+                    .chain(system.into_iter().filter(|id| !host_ids.contains(id)));
+                collection.set_generic_families(generic, families);
             }
         }
         Self {

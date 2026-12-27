@@ -1,4 +1,5 @@
 //! A PDF's links and outline, as every format gives them.
+use hayro_edit::flags::{HIDDEN, NO_VIEW};
 use hayro_interpret::hayro_syntax::Pdf;
 use hayro_interpret::hayro_syntax::object::dict::keys::{
     A, ANNOTS, D, DEST, DESTS, F, FIRST, KIDS, LIMITS, NAMES, NEXT, RECT, S, SUBTYPE, TITLE, URI,
@@ -11,8 +12,6 @@ use rustc_hash::{FxHashMap, FxHashSet};
 use vello::kurbo::{Affine, Point, Rect};
 
 use feuillet_page::{Action, Destination, Link, OutlineEntry};
-
-use crate::cpu::{ANNOT_HIDDEN, ANNOT_NO_VIEW};
 
 /// Outline entries read at most, against files whose outline loops.
 const MAX_OUTLINE: usize = 100_000;
@@ -62,7 +61,7 @@ impl<'a> Navigator<'a> {
                 a.get::<Name<'_>>(SUBTYPE)
                     .is_some_and(|n| n.as_ref() == b"Link")
                     // Hidden or NoView: not drawn, so not followed.
-                    && a.get::<u32>(F).unwrap_or(0) & (ANNOT_HIDDEN | ANNOT_NO_VIEW) == 0
+                    && a.get::<u32>(F).unwrap_or(0) & (HIDDEN | NO_VIEW) == 0
             })
             .filter_map(|annotation| {
                 let rect = to_page
@@ -335,7 +334,7 @@ fn decode_text(bytes: &[u8]) -> String {
                 0xa0 => '€',
                 _ => char::from(b),
             })
-            .filter(|c| !c.is_control() || *c == ' ')
+            .filter(|c| !c.is_control())
             .collect()
     }
 }

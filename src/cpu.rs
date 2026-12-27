@@ -3,13 +3,16 @@ use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 
 use crate::build::{Drawing, Page as BuiltPage};
-use crate::cache::{BaseSnapshot, ContextGuard, CoverageGuard, MAX_SNAPSHOT_PAGES, SnapshotKey};
+use crate::cache::{ContextGuard, CoverageGuard, MAX_SNAPSHOT_PAGES, SnapshotKey};
 use crate::coverage::{Band, Coverage, GlyphCache, ROWS, Rasterizer, SOLID};
 use crate::document::{Content, PdfRenderer, RendererContent};
 use crate::laid::Laid;
+use crate::navigation::Navigator;
+use crate::viewer::BACKGROUND;
 use crate::{Document, Link, OutlineEntry, Part, Renderer, Viewport};
 use hayro::vello_cpu::{
-    Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, TargetInit,
+    Image, ImageSource, PixelMetadata, Pixmap, PixmapMut, RasterizerSettings, RenderContext,
+    TargetInit,
     peniko::{self, ImageAlphaType, ImageQuality, ImageSampler},
 };
 use hayro_interpret::hayro_syntax::object::dict::keys::{
@@ -19,7 +22,7 @@ use hayro_interpret::hayro_syntax::object::{Array, Dict, Name, Object, Rect as P
 use hayro_interpret::hayro_syntax::page::Page;
 use hayro_interpret::util::{RectExt, TransformExt};
 use hayro_interpret::{InterpreterSettings, RenderContent};
-use vello::kurbo::{Affine, Rect, Size};
+use vello::kurbo::{Affine, Rect, Size, Vec2};
 use vello::peniko::Color;
 
 /// A viewer that draws directly to an RGBA pixel buffer on the CPU.
@@ -120,13 +123,31 @@ impl CpuViewer {
                     let mut guard = ContextGuard::checkout(cw as u16, dirty_h);
                     let (ctx, resources) = guard.parts();
                     let zoom = self.zoom();
+                    let color = self.document.paper();
+                    // Fills a page's paper, unless none of it is dirty, and
+                    // gives where it falls in the band.
+                    let start_page = |ctx: &mut RenderContext, paper: Rect| {
+                        if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                            return None;
+                        }
+                        let shifted_paper = paper - Vec2::new(dx0, dy0);
+                        ctx.take_current_state();
+                        ctx.reset_mask();
+                        ctx.set_paint(color);
+                        ctx.fill_rect(&shifted_paper);
+                        Some(shifted_paper)
+                    };
                     match &self.document.content {
                         Content::Pdf(document) => {
                             let has_edits = !document.layer.edits.is_empty();
                             let mut source_cache = document.source_caches.checkout();
                             let annot_cache = has_edits.then(hayro::RenderCache::new);
                             let page_settings = InterpreterSettings {
-                                render_content: RenderContent::PAGE,
+                                render_content: if has_edits {
+                                    RenderContent::PAGE
+                                } else {
+                                    RenderContent::all()
+                                },
                                 ..Default::default()
                             };
                             let annot_settings = InterpreterSettings {
@@ -136,61 +157,33 @@ impl CpuViewer {
                             let render_settings = hayro::RenderSettings::default();
 
                             for &(i, paper) in &self.coverage.complex {
-                                if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                                let Some(shifted_paper) = start_page(ctx, paper) else {
                                     continue;
-                                }
-                                let shifted_paper = Rect::new(
-                                    paper.x0 - dx0,
-                                    paper.y0 - dy0,
-                                    paper.x1 - dx0,
-                                    paper.y1 - dy0,
-                                );
-                                ctx.take_current_state();
-                                ctx.reset_mask();
-                                ctx.set_paint(Color::WHITE);
-                                ctx.fill_rect(&shifted_paper);
-                                if !has_edits {
-                                    source_cache.with_render(i, |page, cache| {
-                                        let transform =
-                                            Affine::translate(shifted_paper.origin().to_vec2())
-                                                * Affine::scale(zoom)
-                                                * page.initial_transform(true).to_kurbo();
-                                        hayro::render_into(
-                                            page,
-                                            cache,
-                                            &Default::default(),
-                                            &render_settings,
-                                            ctx,
-                                            transform,
-                                        );
-                                    });
-                                } else {
-                                    source_cache.with_render(i, |page, cache| {
-                                        let transform =
-                                            Affine::translate(shifted_paper.origin().to_vec2())
-                                                * Affine::scale(zoom)
-                                                * page.initial_transform(true).to_kurbo();
-                                        hayro::render_into(
-                                            page,
-                                            cache,
-                                            &page_settings,
-                                            &render_settings,
-                                            ctx,
-                                            transform,
-                                        );
-                                    });
-                                    let page = &document.pdf.pages()[i];
-                                    let transform =
-                                        Affine::translate(shifted_paper.origin().to_vec2())
-                                            * Affine::scale(zoom)
-                                            * page.initial_transform(true).to_kurbo();
+                                };
+                                let to_device = |page: &Page<'_>| {
+                                    Affine::translate(shifted_paper.origin().to_vec2())
+                                        * Affine::scale(zoom)
+                                        * page.initial_transform(true).to_kurbo()
+                                };
+                                source_cache.with_render(i, |page, cache| {
                                     hayro::render_into(
                                         page,
-                                        annot_cache.as_ref().unwrap(),
+                                        cache,
+                                        &page_settings,
+                                        &render_settings,
+                                        ctx,
+                                        to_device(page),
+                                    );
+                                });
+                                if let Some(annot_cache) = &annot_cache {
+                                    let page = &document.pdf.pages()[i];
+                                    hayro::render_into(
+                                        page,
+                                        annot_cache,
                                         &annot_settings,
                                         &render_settings,
                                         ctx,
-                                        transform,
+                                        to_device(page),
                                     );
                                 }
                             }
@@ -198,19 +191,9 @@ impl CpuViewer {
                         Content::Laid(laid) => {
                             let visible = Rect::new(0., 0., cw as f64, f64::from(dirty_h));
                             for &(i, paper) in &self.coverage.complex {
-                                if paper.y1 <= dy0 || paper.y0 >= dy1 {
+                                let Some(shifted_paper) = start_page(ctx, paper) else {
                                     continue;
-                                }
-                                let shifted_paper = Rect::new(
-                                    paper.x0 - dx0,
-                                    paper.y0 - dy0,
-                                    paper.x1 - dx0,
-                                    paper.y1 - dy0,
-                                );
-                                ctx.take_current_state();
-                                ctx.reset_mask();
-                                ctx.set_paint(laid.color());
-                                ctx.fill_rect(&shifted_paper);
+                                };
                                 let to_device = Affine::translate(shifted_paper.origin().to_vec2())
                                     * Affine::scale(zoom);
                                 laid.paint(
@@ -224,14 +207,13 @@ impl CpuViewer {
                         }
                     }
                     ctx.flush();
-                    let bg = Color::from_rgb8(82, 82, 82);
                     let dst = &mut self.backend.pixels[dirty_start * w..dirty_end * w];
                     ctx.render_with(
                         PixmapMut::new(width as u16, dirty_h, bytemuck::cast_slice_mut(dst))
                             .unwrap(),
                         resources,
                         RasterizerSettings {
-                            target_init: TargetInit::Clear(bg),
+                            target_init: TargetInit::Clear(BACKGROUND),
                             offset: (cx0 as i32, 0),
                             ..Default::default()
                         },
@@ -243,11 +225,7 @@ impl CpuViewer {
             #[cfg(not(target_arch = "wasm32"))]
             use rayon::prelude::*;
             let bands = &self.coverage.bands;
-            let background = if self.coverage.white_clear() {
-                self.coverage.paper
-            } else {
-                [82, 82, 82, 255]
-            };
+            let background = self.coverage.background();
             let paint = |(i, pixels): (usize, &mut [[u8; 4]])| {
                 let first = i * ROWS;
                 let start = first.max(dirty.start);
@@ -266,29 +244,24 @@ impl CpuViewer {
             };
             let stride = w * ROWS;
             #[cfg(not(target_arch = "wasm32"))]
-            {
-                let dirty_rows = dirty.end.saturating_sub(dirty.start);
-                if dirty_rows > ROWS
-                    && let Some(pool) = crate::coverage::POOL.as_ref()
-                {
-                    pool.install(|| {
-                        self.backend
-                            .pixels
-                            .par_chunks_mut(stride)
-                            .enumerate()
-                            .for_each(paint)
-                    });
-                } else if dirty_rows > 0 {
-                    let first_chunk = dirty.start / ROWS;
-                    let last_chunk = (dirty.end - 1) / ROWS;
-                    for (offset, pixels) in self.backend.pixels[first_chunk * stride..]
-                        .chunks_mut(stride)
+            let pool = crate::coverage::POOL
+                .as_ref()
+                .filter(|_| dirty.len() > ROWS);
+            #[cfg(not(target_arch = "wasm32"))]
+            if let Some(pool) = pool {
+                pool.install(|| {
+                    self.backend
+                        .pixels
+                        .par_chunks_mut(stride)
                         .enumerate()
-                        .take(last_chunk - first_chunk + 1)
-                    {
-                        paint((first_chunk + offset, pixels));
-                    }
-                }
+                        .for_each(paint)
+                });
+            } else {
+                self.backend
+                    .pixels
+                    .chunks_mut(stride)
+                    .enumerate()
+                    .for_each(paint);
             }
             #[cfg(target_arch = "wasm32")]
             self.backend
@@ -456,9 +429,6 @@ pub enum SnapshotError {
     Cancelled,
 }
 
-pub(crate) const ANNOT_HIDDEN: u32 = 1 << 1;
-pub(crate) const ANNOT_NO_VIEW: u32 = 1 << 5;
-
 fn appearance_stream<'a>(annot: &Dict<'a>) -> Option<Stream<'a>> {
     match annot.get::<Dict<'_>>(AP)?.get::<Object<'_>>(N)? {
         Object::Stream(stream) => Some(stream),
@@ -509,7 +479,7 @@ fn annotation_dirty_bounds(
 
     for annot in annot_arr.filter_iter::<Dict<'_>>() {
         let flags = annot.get::<u32>(F).unwrap_or(0);
-        if flags & (ANNOT_HIDDEN | ANNOT_NO_VIEW) != 0 {
+        if flags & (hayro_edit::flags::HIDDEN | hayro_edit::flags::NO_VIEW) != 0 {
             continue;
         }
         let Some(stream) = appearance_stream(&annot) else {
@@ -543,7 +513,7 @@ fn annotation_dirty_bounds(
 }
 
 #[inline]
-fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
+pub(crate) fn is_cancelled(cancel: Option<&CancelToken>) -> bool {
     cancel.is_some_and(CancelToken::is_cancelled)
 }
 
@@ -682,52 +652,39 @@ fn compose_simple_into(
     let bands = &coverage.bands;
     let chunk_elems = stride_px * ROWS;
     let dst_pixels: &mut [[u8; 4]] = bytemuck::cast_slice_mut(dst);
+    let paint = |(i, chunk): (usize, &mut [[u8; 4]])| {
+        if is_cancelled(cancel) {
+            return;
+        }
+        fill_rows(chunk, color, w, stride_px);
+        compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
+    };
     #[cfg(not(target_arch = "wasm32"))]
+    if bands.len() > 1
+        && let Some(pool) = crate::coverage::POOL.as_ref()
     {
         use rayon::prelude::*;
-        if bands.len() > 1
-            && let Some(pool) = crate::coverage::POOL.as_ref()
-        {
-            pool.install(|| {
-                dst_pixels
-                    .par_chunks_mut(chunk_elems)
-                    .enumerate()
-                    .for_each(|(i, chunk)| {
-                        if is_cancelled(cancel) {
-                            return;
-                        }
-                        fill_rows(chunk, color, w, stride_px);
-                        compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
-                    });
-            });
-        } else {
-            for (i, chunk) in dst_pixels.chunks_mut(chunk_elems).enumerate() {
-                if is_cancelled(cancel) {
-                    return Err(SnapshotError::Cancelled);
-                }
-                fill_rows(chunk, color, w, stride_px);
-                compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
-            }
-        }
+        pool.install(|| {
+            dst_pixels
+                .par_chunks_mut(chunk_elems)
+                .enumerate()
+                .for_each(paint);
+        });
+    } else {
+        dst_pixels
+            .chunks_mut(chunk_elems)
+            .enumerate()
+            .for_each(paint);
     }
     #[cfg(target_arch = "wasm32")]
-    {
-        for (i, chunk) in dst_pixels.chunks_mut(chunk_elems).enumerate() {
-            if is_cancelled(cancel) {
-                return Err(SnapshotError::Cancelled);
-            }
-            fill_rows(chunk, color, w, stride_px);
-            compose_strided(&bands[i], chunk, stride_px, (i * ROWS) as i32, bgra);
-        }
-    }
+    dst_pixels
+        .chunks_mut(chunk_elems)
+        .enumerate()
+        .for_each(paint);
     if is_cancelled(cancel) {
         return Err(SnapshotError::Cancelled);
     }
     Ok(())
-}
-
-fn clone_pixels(src: &[u8]) -> Vec<u8> {
-    src.to_vec()
 }
 
 /// A snapshot's size in pixels and scale in pixels per point, or `None` for
@@ -826,12 +783,7 @@ impl Renderer {
     /// The table of contents, top level first.
     pub fn outline(&self) -> Vec<OutlineEntry> {
         match &self.content {
-            RendererContent::Pdf(pdf) => {
-                let pages = pdf
-                    .page_objects
-                    .get_or_init(|| crate::navigation::page_objects(&pdf.source));
-                crate::navigation::Navigator::new(&pdf.source, pages).outline()
-            }
+            RendererContent::Pdf(pdf) => pdf.navigator().outline(),
             RendererContent::Laid(laid) => laid.source.outline(),
         }
     }
@@ -843,12 +795,7 @@ impl Renderer {
             return Vec::new();
         }
         match &self.content {
-            RendererContent::Pdf(pdf) => {
-                let pages = pdf
-                    .page_objects
-                    .get_or_init(|| crate::navigation::page_objects(&pdf.source));
-                crate::navigation::Navigator::new(&pdf.source, pages).links(page)
-            }
+            RendererContent::Pdf(pdf) => pdf.navigator().links(page),
             RendererContent::Laid(laid) => laid.source.links(page),
         }
     }
@@ -995,16 +942,7 @@ fn laid_snapshot(
     let bounds = laid.source.page_size(index).to_rect();
     let (width, height, scale) =
         snapshot_size(bounds, region, edge).ok_or(SnapshotError::Invalid)?;
-    let key = SnapshotKey {
-        page: index,
-        region: [
-            region.x0.to_bits(),
-            region.y0.to_bits(),
-            region.x1.to_bits(),
-            region.y1.to_bits(),
-        ],
-        edge,
-    };
+    let key = SnapshotKey::new(index, region, edge);
     let base = if let Some(cached) = laid.snapshots.get(key) {
         cached
     } else {
@@ -1022,18 +960,14 @@ fn laid_snapshot(
             PixelFormat::Rgba8,
             cancel,
         )?;
-        let base = Arc::new(BaseSnapshot {
-            width,
-            height,
-            pixels,
-        });
+        let base = Arc::new(pixels);
         laid.snapshots.insert(key, Arc::clone(&base));
         base
     };
     Ok(Snapshot {
-        width: base.width,
-        height: base.height,
-        pixels: clone_pixels(&base.pixels),
+        width,
+        height,
+        pixels: base.to_vec(),
     })
 }
 
@@ -1053,19 +987,10 @@ fn laid_render_into(
         snapshot_size(bounds, region, edge).ok_or(SnapshotError::Invalid)?;
     let required = validate_target(width, height, target).ok_or(SnapshotError::Invalid)?;
     let dst = &mut target.pixels[..required];
-    let key = SnapshotKey {
-        page: index,
-        region: [
-            region.x0.to_bits(),
-            region.y0.to_bits(),
-            region.x1.to_bits(),
-            region.y1.to_bits(),
-        ],
-        edge,
-    };
+    let key = SnapshotKey::new(index, region, edge);
     if let Some(cached) = laid.snapshots.get(key) {
         blit_rgba_to_strided(
-            &cached.pixels,
+            &cached,
             usize::from(width),
             usize::from(height),
             dst,
@@ -1189,10 +1114,6 @@ impl<'a> PaddingGuard<'a> {
             saved,
         }
     }
-
-    fn dst_mut(&mut self) -> &mut [u8] {
-        self.dst
-    }
 }
 
 impl Drop for PaddingGuard<'_> {
@@ -1213,7 +1134,7 @@ impl Drop for PaddingGuard<'_> {
 
 #[allow(clippy::too_many_arguments)]
 fn render_vello_into(
-    ctx: &mut hayro::vello_cpu::RenderContext,
+    ctx: &mut RenderContext,
     resources: &mut hayro::vello_cpu::Resources,
     width: u16,
     height: u16,
@@ -1233,13 +1154,9 @@ fn render_vello_into(
             // including row padding; save and restore each row's trailing
             // padding via a drop guard so bytes past `width * 4` are preserved
             // on every exit path, including cancellation and panics.
-            let mut guard = PaddingGuard::save(dst, w * 4, stride, h);
-            let pixmap = PixmapMut::new(
-                stride_u16,
-                height,
-                bytemuck::cast_slice_mut(guard.dst_mut()),
-            )
-            .ok_or(SnapshotError::Invalid)?;
+            let guard = PaddingGuard::save(dst, w * 4, stride, h);
+            let pixmap = PixmapMut::new(stride_u16, height, bytemuck::cast_slice_mut(guard.dst))
+                .ok_or(SnapshotError::Invalid)?;
             ctx.render_with(
                 pixmap,
                 resources,
@@ -1285,6 +1202,14 @@ struct PdfSnapshotGeometry {
 }
 
 impl PdfRenderer {
+    /// Reads the opened file's links and outline.
+    fn navigator(&self) -> Navigator<'_> {
+        let pages = self
+            .page_objects
+            .get_or_init(|| crate::navigation::page_objects(&self.source));
+        Navigator::new(&self.source, pages)
+    }
+
     fn snapshot_geometry(
         &self,
         index: usize,
@@ -1298,16 +1223,7 @@ impl PdfRenderer {
         let transform = Affine::scale(scale)
             * Affine::translate(-region.origin().to_vec2())
             * page.initial_transform(true).to_kurbo();
-        let key = SnapshotKey {
-            page: index,
-            region: [
-                region.x0.to_bits(),
-                region.y0.to_bits(),
-                region.x1.to_bits(),
-                region.y1.to_bits(),
-            ],
-            edge,
-        };
+        let key = SnapshotKey::new(index, region, edge);
         Some(PdfSnapshotGeometry {
             width,
             height,
@@ -1333,13 +1249,13 @@ impl PdfRenderer {
         let Some(annot) = annotation_dirty_bounds(page, geom.transform, geom.width, geom.height)
         else {
             return Ok(Snapshot {
-                width: base.width,
-                height: base.height,
-                pixels: clone_pixels(&base.pixels),
+                width: geom.width,
+                height: geom.height,
+                pixels: base.to_vec(),
             });
         };
 
-        let mut pixels = clone_pixels(&base.pixels);
+        let mut pixels = base.to_vec();
         let (x0, y0, x1, y1, needs_backdrop) = annot;
         let sub_pixels = self.render_annotations_subrect(
             page,
@@ -1350,15 +1266,14 @@ impl PdfRenderer {
             cancel,
         )?;
         let row_bytes = usize::from(geom.width) * 4;
-        let bw = usize::from(x1 - x0);
-        let bh = usize::from(y1 - y0);
-        let sub_row_bytes = bw * 4;
-        for row in 0..bh {
-            let dst_off = (usize::from(y0) + row) * row_bytes + usize::from(x0) * 4;
-            let src_off = row * sub_row_bytes;
-            pixels[dst_off..dst_off + sub_row_bytes]
-                .copy_from_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
-        }
+        blit_rgba_to_strided(
+            &sub_pixels,
+            usize::from(x1 - x0),
+            usize::from(y1 - y0),
+            &mut pixels[usize::from(y0) * row_bytes + usize::from(x0) * 4..],
+            row_bytes,
+            PixelFormat::Rgba8,
+        );
 
         Ok(Snapshot {
             width: geom.width,
@@ -1385,13 +1300,13 @@ impl PdfRenderer {
         let dst = &mut target.pixels[..required];
 
         let page = &self.pdf.pages()[index];
-        let annot = annotation_dirty_bounds(page, geom.transform, geom.width, geom.height);
-
-        if annot.is_none() {
+        let Some((x0, y0, x1, y1, needs_backdrop)) =
+            annotation_dirty_bounds(page, geom.transform, geom.width, geom.height)
+        else {
             // Unannotated page: render straight into the caller's target without
             // an intermediate full-page allocation.
             if let Some(cached) = self.snapshots.get(geom.key) {
-                blit_rgba_to_strided(&cached.pixels, w, h, dst, target.stride, target.format);
+                blit_rgba_to_strided(&cached, w, h, dst, target.stride, target.format);
                 return Ok((geom.width, geom.height));
             }
             self.render_base_directly(
@@ -1404,15 +1319,14 @@ impl PdfRenderer {
                 cancel,
             )?;
             return Ok((geom.width, geom.height));
-        }
+        };
 
         // Annotated page: cache the invariant PAGE base so annotation edits
         // reuse it across `set_layer`, then composite only the dirty bbox.
         let base = self.render_or_get_base(index, region, &geom, cancel)?;
-        let (x0, y0, x1, y1, needs_backdrop) = annot.unwrap();
         let sub_pixels = self.render_annotations_subrect(
             page,
-            &base.pixels,
+            &base,
             geom.width,
             geom.transform,
             (x0, y0, x1, y1, needs_backdrop),
@@ -1422,30 +1336,16 @@ impl PdfRenderer {
             return Err(SnapshotError::Cancelled);
         }
 
-        blit_rgba_to_strided(&base.pixels, w, h, dst, target.stride, target.format);
+        blit_rgba_to_strided(&base, w, h, dst, target.stride, target.format);
 
-        let bw = usize::from(x1 - x0);
-        let bh = usize::from(y1 - y0);
-        let sub_row_bytes = bw * 4;
-        for row in 0..bh {
-            let src_off = row * sub_row_bytes;
-            let dst_off = (usize::from(y0) + row) * target.stride + usize::from(x0) * 4;
-            match target.format {
-                PixelFormat::Rgba8 => {
-                    dst[dst_off..dst_off + sub_row_bytes]
-                        .copy_from_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
-                }
-                PixelFormat::Bgra8 => {
-                    let s: &[[u8; 4]] =
-                        bytemuck::cast_slice(&sub_pixels[src_off..src_off + sub_row_bytes]);
-                    let d: &mut [[u8; 4]] =
-                        bytemuck::cast_slice_mut(&mut dst[dst_off..dst_off + sub_row_bytes]);
-                    for (dp, &sp) in d.iter_mut().zip(s) {
-                        *dp = [sp[2], sp[1], sp[0], sp[3]];
-                    }
-                }
-            }
-        }
+        blit_rgba_to_strided(
+            &sub_pixels,
+            usize::from(x1 - x0),
+            usize::from(y1 - y0),
+            &mut dst[usize::from(y0) * target.stride + usize::from(x0) * 4..],
+            target.stride,
+            target.format,
+        );
 
         Ok((geom.width, geom.height))
     }
@@ -1537,7 +1437,7 @@ impl PdfRenderer {
         region: Rect,
         geom: &PdfSnapshotGeometry,
         cancel: Option<&CancelToken>,
-    ) -> Result<Arc<BaseSnapshot>, SnapshotError> {
+    ) -> Result<Arc<Vec<u8>>, SnapshotError> {
         if let Some(cached) = self.snapshots.get(geom.key) {
             return Ok(cached);
         }
@@ -1553,16 +1453,11 @@ impl PdfRenderer {
             PixelFormat::Rgba8,
             cancel,
         )?;
-        let base = Arc::new(BaseSnapshot {
-            width: geom.width,
-            height: geom.height,
-            pixels,
-        });
+        let base = Arc::new(pixels);
         self.snapshots.insert(geom.key, Arc::clone(&base));
         Ok(base)
     }
 
-    #[allow(clippy::too_many_arguments)]
     fn render_annotations_subrect(
         &self,
         page: &Page<'_>,
@@ -1665,6 +1560,7 @@ impl PdfRenderer {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_pdf::build_test_pdf;
     use crate::{Annotation, Edit, Kind};
     use vello::kurbo::Point;
 
@@ -1679,17 +1575,7 @@ mod tests {
             "<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".into(),
             format!("<< /Length {} >>\nstream\n{content}\nendstream", content.len()),
         ];
-        let mut pdf = "%PDF-1.7\n".to_string();
-        let mut xref = "xref\n0 6\n0000000000 65535 f \n".to_string();
-        for (i, object) in objects.iter().enumerate() {
-            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-        }
-        pdf.push_str(&format!(
-            "{xref}trailer\n<< /Size 6 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            pdf.len()
-        ));
-        let mut doc = Document::new(pdf.into_bytes()).unwrap();
+        let mut doc = Document::new(build_test_pdf(&objects)).unwrap();
         let full = doc.page_size(0).to_rect();
         // Warm base cache
         let _ = doc.snapshot(0, full, 800).unwrap();
@@ -1719,47 +1605,9 @@ mod tests {
         .unwrap();
         let cached = doc.snapshot(0, full, 800).unwrap();
 
-        // Direct reference render using hayro::render_into
-        let page = &doc.pdf().unwrap().pdf.pages()[0];
-        let scale = 800.0 / full.width().max(full.height());
-        let mut ctx = hayro::vello_cpu::RenderContext::new(cached.width, cached.height);
-        let transform = Affine::scale(scale) * page.initial_transform(true).to_kurbo();
-        hayro::render_into(
-            page,
-            &hayro::RenderCache::new(),
-            &Default::default(),
-            &hayro::RenderSettings {
-                hinting: false,
-                glyph_caching: true,
-                ..Default::default()
-            },
-            &mut ctx,
-            transform,
-        );
-        ctx.flush();
-        let mut direct = vec![0u8; cached.pixels.len()];
-        ctx.render_with(
-            PixmapMut::new(
-                cached.width,
-                cached.height,
-                bytemuck::cast_slice_mut(&mut direct),
-            )
-            .unwrap(),
-            &mut hayro::vello_cpu::Resources::new(),
-            RasterizerSettings {
-                target_init: TargetInit::Clear(Color::WHITE),
-                ..Default::default()
-            },
-        );
-
-        let max_diff = cached
-            .pixels
-            .iter()
-            .zip(&direct)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+        let direct = render_direct(&doc, 0, 800, true);
+        let diff = max_diff(&cached.pixels, &direct);
+        assert!(diff <= 1, "max channel diff was {diff}");
     }
 
     #[test]
@@ -1768,19 +1616,14 @@ mod tests {
         assert_send_sync::<Document>();
     }
 
-    fn build_test_pdf(objects: &[String]) -> Vec<u8> {
-        let mut pdf = "%PDF-1.7\n".to_string();
-        let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-        for (i, object) in objects.iter().enumerate() {
-            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-        }
-        pdf.push_str(&format!(
-            "{xref}trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            objects.len() + 1,
-            pdf.len()
-        ));
-        pdf.into_bytes()
+    /// The largest channel difference between two images of the same size.
+    fn max_diff(a: &[u8], b: &[u8]) -> u8 {
+        assert_eq!(a.len(), b.len());
+        a.iter()
+            .zip(b)
+            .map(|(a, b)| a.abs_diff(*b))
+            .max()
+            .unwrap_or(0)
     }
 
     fn render_direct(doc: &Document, page_index: usize, edge: u16, glyph_caching: bool) -> Vec<u8> {
@@ -1844,14 +1687,8 @@ mod tests {
                 .iter()
                 .any(|p| p[0] > 180 && p[1] < 80)
         );
-        let max_diff = snap
-            .pixels
-            .iter()
-            .zip(&direct)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(max_diff <= 2, "max channel diff was {max_diff}");
+        let diff = max_diff(&snap.pixels, &direct);
+        assert!(diff <= 2, "max channel diff was {diff}");
     }
 
     #[test]
@@ -1882,14 +1719,8 @@ mod tests {
         // must be dark green ~(51, 102, 0), NOT opaque yellow (255, 255, 0).
         let center = &snap.pixels[(100 * 200 + 100) * 4..][..4];
         assert!(center[0] < 80 && center[1] > 80 && center[1] < 130 && center[2] < 10);
-        let max_diff = snap
-            .pixels
-            .iter()
-            .zip(&direct)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+        let diff = max_diff(&snap.pixels, &direct);
+        assert!(diff <= 1, "max channel diff was {diff}");
     }
 
     #[test]
@@ -1964,14 +1795,8 @@ mod tests {
         let doc = Document::new(bytes).unwrap();
         let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 360).unwrap();
         let direct = render_direct(&doc, 0, 360, false);
-        let max_diff = snap
-            .pixels
-            .iter()
-            .zip(&direct)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+        let diff = max_diff(&snap.pixels, &direct);
+        assert!(diff <= 1, "max channel diff was {diff}");
     }
 
     #[test]
@@ -2072,14 +1897,8 @@ mod tests {
         let doc = Document::new(bytes).unwrap();
         let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 300).unwrap();
         let direct = render_direct(&doc, 0, 300, false);
-        let max_diff = snap
-            .pixels
-            .iter()
-            .zip(&direct)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(max_diff <= 1, "max channel diff was {max_diff}");
+        let diff = max_diff(&snap.pixels, &direct);
+        assert!(diff <= 1, "max channel diff was {diff}");
     }
 
     #[test]
@@ -2092,57 +1911,37 @@ mod tests {
         let page_content = "q 10 0 0 10 4 4 cm /Im1 Do Q\n\
                             q /GSFont gs BT 20 40.29 Td (a) Tj ET Q\n";
         let img = [20u8, 80, 160];
-        let bytes = {
-            let mut objects: Vec<Vec<u8>> = vec![
-                b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
-                b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 120] /Resources << /XObject << /Im1 4 0 R >> /ExtGState << /GSFont 5 0 R >> >> >>".to_vec(),
-                b"<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>".to_vec(),
-            ];
-            let mut im = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n".to_vec();
-            im.extend_from_slice(&img);
-            im.extend_from_slice(b"\nendstream");
-            objects.push(im);
-            // 5: ExtGState selecting Type 3 font (obj 6) at size 1.0
-            objects.push(b"<< /Type /ExtGState /Font [6 0 R 1] >>".to_vec());
-            // 6: Type 3 font whose /a CharProc draws fill-and-stroke text with /F1
-            objects.push(
-                b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 7 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [500] /Resources << /Font << /F1 8 0 R >> >> >>".to_vec(),
-            );
-            objects.push(
-                format!(
-                    "<< /Length {} >>\nstream\n{char_proc}\nendstream",
-                    char_proc.len()
-                )
-                .into_bytes(),
-            );
-            objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
-            objects.push(
-                format!(
-                    "<< /Length {} >>\nstream\n{page_content}\nendstream",
-                    page_content.len()
-                )
-                .into_bytes(),
-            );
-
-            let mut pdf = b"%PDF-1.7\n".to_vec();
-            let mut xref = format!("xref\n0 {}\n0000000000 65535 f \n", objects.len() + 1);
-            for (i, obj) in objects.iter().enumerate() {
-                xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-                pdf.extend_from_slice(format!("{} 0 obj\n", i + 1).as_bytes());
-                pdf.extend_from_slice(obj);
-                pdf.extend_from_slice(b"\nendobj\n");
-            }
-            let xref_pos = pdf.len();
-            pdf.extend_from_slice(xref.as_bytes());
-            pdf.extend_from_slice(
-                format!(
-                    "trailer\n<< /Size {} /Root 1 0 R >>\nstartxref\n{xref_pos}\n%%EOF\n",
-                    objects.len() + 1
-                )
-                .as_bytes(),
-            );
-            pdf
-        };
+        let mut objects: Vec<Vec<u8>> = vec![
+            b"<< /Type /Catalog /Pages 2 0 R >>".to_vec(),
+            b"<< /Type /Pages /Kids [3 0 R] /Count 1 /MediaBox [0 0 200 120] /Resources << /XObject << /Im1 4 0 R >> /ExtGState << /GSFont 5 0 R >> >> >>".to_vec(),
+            b"<< /Type /Page /Parent 2 0 R /Contents 9 0 R >>".to_vec(),
+        ];
+        let mut im = b"<< /Type /XObject /Subtype /Image /Width 1 /Height 1 /ColorSpace /DeviceRGB /BitsPerComponent 8 /Length 3 >>\nstream\n".to_vec();
+        im.extend_from_slice(&img);
+        im.extend_from_slice(b"\nendstream");
+        objects.push(im);
+        // 5: ExtGState selecting Type 3 font (obj 6) at size 1.0
+        objects.push(b"<< /Type /ExtGState /Font [6 0 R 1] >>".to_vec());
+        // 6: Type 3 font whose /a CharProc draws fill-and-stroke text with /F1
+        objects.push(
+            b"<< /Type /Font /Subtype /Type3 /FontBBox [0 0 1000 1000] /FontMatrix [1 0 0 1 0 0] /CharProcs << /a 7 0 R >> /Encoding << /Type /Encoding /Differences [97 /a] >> /FirstChar 97 /LastChar 97 /Widths [500] /Resources << /Font << /F1 8 0 R >> >> >>".to_vec(),
+        );
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{char_proc}\nendstream",
+                char_proc.len()
+            )
+            .into_bytes(),
+        );
+        objects.push(b"<< /Type /Font /Subtype /Type1 /BaseFont /Helvetica >>".to_vec());
+        objects.push(
+            format!(
+                "<< /Length {} >>\nstream\n{page_content}\nendstream",
+                page_content.len()
+            )
+            .into_bytes(),
+        );
+        let bytes = build_test_pdf(&objects);
 
         let doc = Document::new(bytes.clone()).unwrap();
         let snap = doc.snapshot(0, doc.page_size(0).to_rect(), 300).unwrap();
@@ -2155,29 +1954,15 @@ mod tests {
                 .any(|p| p[0] > 180 && p[1] < 80),
             "expected stroked red text inside Type 3 glyph"
         );
-        let max_diff = snap
-            .pixels
-            .iter()
-            .zip(&direct_snap)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(max_diff <= 1, "snapshot max channel diff was {max_diff}");
+        let diff = max_diff(&snap.pixels, &direct_snap);
+        assert!(diff <= 1, "snapshot max channel diff was {diff}");
 
         let mut viewer = CpuViewer::new(Document::new(bytes).unwrap());
         viewer.resize(300, 180);
         viewer.zoom_to(1.5, vello::kurbo::Point::ZERO);
         let frame = viewer.render().unwrap();
-        let max_diff_cpu = frame
-            .iter()
-            .zip(&direct_snap)
-            .map(|(a, b)| a.abs_diff(*b))
-            .max()
-            .unwrap_or(0);
-        assert!(
-            max_diff_cpu <= 1,
-            "CpuViewer max channel diff was {max_diff_cpu}"
-        );
+        let diff = max_diff(frame, &direct_snap);
+        assert!(diff <= 1, "CpuViewer max channel diff was {diff}");
     }
 
     #[test]

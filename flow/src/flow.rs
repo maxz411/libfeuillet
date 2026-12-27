@@ -114,7 +114,7 @@ impl Flow {
     /// slice's first item; a slice grows to hold its items, so a page that
     /// shows a line shows all of it.
     pub fn absorb(&mut self, other: Flow, dx: f64, dy: f64, slice_of: impl Fn(f64) -> usize) {
-        let shift = Affine::translate((dx, dy));
+        let by = Vec2::new(dx, dy);
         // Each of the other flow's slices goes where its first item does,
         // so a line's place and its drawing land on the same page.
         let mut moved = vec![None; other.slices.len()];
@@ -124,31 +124,15 @@ impl Flow {
             None => slice_of(y),
         };
         for mut item in other.items {
-            item.top += dy;
-            item.bottom += dy;
-            item.drawn_bottom += dy;
+            item.shift(by);
             item.slice = place(item.slice, item.top);
             if let Some(slice) = self.slices.get_mut(item.slice) {
                 slice.bottom = slice.bottom.max(item.bottom);
             }
-            for op in &mut item.ops {
-                translate(op, shift);
-            }
-            for line in &mut item.lines {
-                for (_, rect) in &mut line.glyphs {
-                    *rect = *rect + Vec2::new(dx, dy);
-                }
-            }
-            for (rect, _) in &mut item.links {
-                *rect = *rect + Vec2::new(dx, dy);
-            }
-            for (_, rect) in &mut item.parts {
-                *rect = *rect + Vec2::new(dx, dy);
-            }
             self.items.push(item);
         }
         for mut decoration in other.decorations {
-            decoration.rect = decoration.rect + Vec2::new(dx, dy);
+            decoration.rect = decoration.rect + by;
             self.decorations.push(decoration);
         }
         for mut anchor in other.anchors {
@@ -169,7 +153,7 @@ impl Flow {
     /// at least `gap` before its first slice.
     pub fn append(&mut self, other: Flow, dy: f64, gap: Gap) {
         let base = self.slices.len();
-        let shift = Affine::translate((0., dy));
+        let by = Vec2::new(0., dy);
         for (index, mut slice) in other.slices.into_iter().enumerate() {
             slice.top += dy;
             slice.bottom += dy;
@@ -180,27 +164,11 @@ impl Flow {
         }
         for mut item in other.items {
             item.slice += base;
-            item.top += dy;
-            item.bottom += dy;
-            item.drawn_bottom += dy;
-            for op in &mut item.ops {
-                translate(op, shift);
-            }
-            for line in &mut item.lines {
-                for (_, rect) in &mut line.glyphs {
-                    *rect = *rect + Vec2::new(0., dy);
-                }
-            }
-            for (rect, _) in &mut item.links {
-                *rect = *rect + Vec2::new(0., dy);
-            }
-            for (_, rect) in &mut item.parts {
-                *rect = *rect + Vec2::new(0., dy);
-            }
+            item.shift(by);
             self.items.push(item);
         }
         for mut decoration in other.decorations {
-            decoration.rect = decoration.rect + Vec2::new(0., dy);
+            decoration.rect = decoration.rect + by;
             self.decorations.push(decoration);
         }
         for mut anchor in other.anchors {
@@ -406,8 +374,7 @@ impl Flow {
                 start = cut;
                 // The rest of the slice starts at its next drawn item; empty
                 // space before it is skipped.
-                let rest = self
-                    .items_in(&(first..first + 1))
+                let rest = items
                     .iter()
                     .filter(|item| item.drawn_bottom > start + EPSILON)
                     .map(|item| item.top)
@@ -477,6 +444,23 @@ impl Item {
             _ => 0.,
         });
         sizes.fold(0., f64::max)
+    }
+
+    fn shift(&mut self, by: Vec2) {
+        self.top += by.y;
+        self.bottom += by.y;
+        self.drawn_bottom += by.y;
+        for op in &mut self.ops {
+            translate(op, Affine::translate(by));
+        }
+        let glyphs = self.lines.iter_mut().flat_map(|line| &mut line.glyphs);
+        let rects = glyphs
+            .map(|(_, rect)| rect)
+            .chain(self.links.iter_mut().map(|(rect, _)| rect))
+            .chain(self.parts.iter_mut().map(|(_, rect)| rect));
+        for rect in rects {
+            *rect = *rect + by;
+        }
     }
 }
 

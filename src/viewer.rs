@@ -1,8 +1,6 @@
 use crate::build::{Origin, Pages};
-use crate::document::Content;
-use crate::{
-    Destination, Document, Edit, LayoutOptions, Location, coverage::Coverage, gpu::Compositor,
-};
+use crate::document::{Content, edit_page};
+use crate::{Destination, Document, LayoutOptions, Location, coverage::Coverage, gpu::Compositor};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
 use vello::kurbo::{Affine, Point, Rect, Size, Vec2};
@@ -15,7 +13,8 @@ const GAP: f64 = 12.0;
 pub const MIN_ZOOM: f64 = 0.05;
 /// Largest supported number of physical pixels per point.
 pub const MAX_ZOOM: f64 = 64.0;
-const BACKGROUND: Color = Color::from_rgb8(0x52, 0x52, 0x52);
+/// The gray around the pages.
+pub(crate) const BACKGROUND: Color = Color::from_rgb8(0x52, 0x52, 0x52);
 
 /// Layout and input shared by the GPU and CPU viewers. All coordinates are physical pixels.
 pub struct Viewport<T> {
@@ -35,12 +34,6 @@ pub struct Viewport<T> {
     /// the user scrolls or zooms the view so that the next relayout starts
     /// from it, not from where the end of the document clamped the view.
     anchor: Option<Location>,
-}
-
-fn edit_page(edit: &Edit) -> usize {
-    match edit {
-        Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => *page,
-    }
 }
 
 impl<T> Viewport<T> {
@@ -93,7 +86,7 @@ impl<T> Viewport<T> {
         self.shown = None;
         let result = pdf.set_layer(edits);
         if let Some(ref mut drawings) = self.drawings {
-            drawings.set_pdf(pdf.pdf.clone(), Some(dirty_pages));
+            drawings.set_pdf(pdf.pdf.clone(), dirty_pages);
         }
         result
     }
@@ -444,12 +437,14 @@ impl Viewer {
 
         let complex = &self.coverage.complex;
         let zoom = self.zoom;
+        self.backend
+            .complex
+            .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
 
         if has_prev_frame
             && let Some(shift) = shift
             && let rows = shift.unsigned_abs()
             && rows > 0
-            && rows < height
         {
             let (dirty_y0, dirty_y1) = if shift > 0 {
                 (0, rows)
@@ -542,14 +537,6 @@ impl Viewer {
                 )?;
             }
 
-            if complex.is_empty() {
-                self.backend.complex.clear();
-            } else {
-                self.backend
-                    .complex
-                    .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
-            }
-
             if self
                 .backend
                 .prev_frame
@@ -606,9 +593,6 @@ impl Viewer {
                 let (_, drawing) = &self.backend.complex[&index];
                 scene.append(drawing, Some(onto));
             }
-            self.backend
-                .complex
-                .retain(|i, (z, _)| *z == zoom && complex.iter().any(|&(idx, _)| *i == idx));
 
             let renderer = match &mut self.backend.renderer {
                 Some(renderer) => renderer,
@@ -632,8 +616,6 @@ impl Viewer {
                     antialiasing_method: AaConfig::Area,
                 },
             )?;
-        } else {
-            self.backend.complex.clear();
         }
         self.backend
             .compositor

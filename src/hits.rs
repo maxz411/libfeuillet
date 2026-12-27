@@ -79,6 +79,22 @@ pub struct Hit {
 }
 
 impl HitTester {
+    /// The opened file's annotations on a page, in user space. One that more
+    /// than one page lists is left out: the writer refuses to change it, so
+    /// it's never offered for editing and only draws as part of the page.
+    pub(crate) fn found(&self, page: usize) -> &[Found] {
+        let (Some(source), Some(slot)) = (&self.source, self.found.get(page)) else {
+            return &[];
+        };
+        slot.get_or_init(|| {
+            let shared = self.shared.get_or_init(|| hayro_edit::shared(source));
+            hayro_edit::annotations(&source.pages()[page])
+                .into_iter()
+                .filter(|f| !shared.contains(&f.object))
+                .collect()
+        })
+    }
+
     /// Every displayed annotation within `reach` of `point` on a page, topmost
     /// first, with both in displayed page points from its top left. An
     /// invalid page has none.
@@ -93,22 +109,11 @@ impl HitTester {
                 .iter()
                 .map(|s| (s.object, s.edit, &s.annotation, s.drawn))
                 .collect(),
-            None => {
-                let (Some(source), Some(slot)) = (&self.source, self.found.get(page)) else {
-                    return Vec::new();
-                };
-                let found = slot.get_or_init(|| {
-                    let shared = self.shared.get_or_init(|| hayro_edit::shared(source));
-                    hayro_edit::annotations(&source.pages()[page])
-                        .into_iter()
-                        .filter(|f| !shared.contains(&f.object))
-                        .collect()
-                });
-                found
-                    .iter()
-                    .map(|f| (Some(f.object), None, &f.annotation, f.has_appearance))
-                    .collect()
-            }
+            None => self
+                .found(page)
+                .iter()
+                .map(|f| (Some(f.object), None, &f.annotation, f.has_appearance))
+                .collect(),
         };
         shown
             .into_iter()

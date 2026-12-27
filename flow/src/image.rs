@@ -66,10 +66,6 @@ impl Image {
         }))
     }
 
-    pub fn size(&self) -> (u32, u32) {
-        (self.width, self.height)
-    }
-
     fn decode(&self) -> Option<Arc<Vec<u8>>> {
         if let Some(pixels) = cache_get(self.key) {
             return Some(pixels);
@@ -177,7 +173,6 @@ fn cache_put(key: u128, pixels: Arc<Vec<u8>>) {
     }
 }
 
-/// FNV-1a over 128 bits.
 /// A picture's cache key: its document and its path in it, which name the
 /// same bytes for as long as the process runs.
 fn key(document: u64, source: &str) -> u128 {
@@ -189,6 +184,15 @@ fn key(document: u64, source: &str) -> u128 {
         hash = hash.wrapping_mul(PRIME);
     }
     (u128::from(document) << 64) | u128::from(hash)
+}
+
+/// The size of the PNG, JPEG, GIF or WebP picture `bytes` hold, from its
+/// header, or `None` for anything else.
+pub fn image_size(bytes: &[u8]) -> Option<(u32, u32)> {
+    match header(bytes) {
+        Header::Found((_, width, height)) if width > 0 && height > 0 => Some((width, height)),
+        _ => None,
+    }
 }
 
 /// What a file's start says about the picture.
@@ -315,9 +319,6 @@ fn decode_gif(bytes: &[u8]) -> Option<Vec<u8>> {
     let mut decoder = options.read_info(Cursor::new(bytes)).ok()?;
     let width = usize::from(decoder.width());
     let height = usize::from(decoder.height());
-    if (width * height) as u64 > MAX_PIXELS {
-        return None;
-    }
     let frame = decoder.read_next_frame().ok()??;
     // The first frame, placed on a transparent screen.
     let mut screen = vec![0; width * height * 4];

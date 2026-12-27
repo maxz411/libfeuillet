@@ -52,13 +52,10 @@ impl BorrowedBytes {
 
 impl AsRef<[u8]> for BorrowedBytes {
     fn as_ref(&self) -> &[u8] {
-        if self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: caller contract guarantees `[ptr, ptr + len)` is readable
-            // and immutable while this `BorrowedBytes` is alive.
-            unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
-        }
+        // SAFETY: `ptr` is non-null and aligned, and the caller contract
+        // guarantees `[ptr, ptr + len)` is readable and immutable while this
+        // `BorrowedBytes` is alive.
+        unsafe { std::slice::from_raw_parts(self.ptr.as_ptr(), self.len) }
     }
 }
 
@@ -129,14 +126,11 @@ pub(crate) struct TailView {
 
 impl AsRef<[u8]> for TailView {
     fn as_ref(&self) -> &[u8] {
-        if self.len == 0 {
-            &[]
-        } else {
-            // SAFETY: `self.start + self.len <= self.slab.cap`, every byte in
-            // `[start, start + len)` was initialized before construction, and
-            // `views >= 1` prevents `AppendArena` from rewinding over it.
-            unsafe { std::slice::from_raw_parts(self.slab.ptr.as_ptr().add(self.start), self.len) }
-        }
+        // SAFETY: `ptr` is non-null and aligned,
+        // `self.start + self.len <= self.slab.cap`, every byte in
+        // `[start, start + len)` was initialized before construction, and
+        // `views >= 1` prevents `AppendArena` from rewinding over it.
+        unsafe { std::slice::from_raw_parts(self.slab.ptr.as_ptr().add(self.start), self.len) }
     }
 }
 
@@ -213,7 +207,7 @@ impl AppendArena {
         self.try_reclaim();
         let offset = self.base_len + self.end;
         let bytes = build(offset);
-        if self.slab.is_some() && self.fits(bytes.len()) {
+        if self.fits(bytes.len()) {
             return self.write_in_place(&bytes);
         }
 
@@ -282,18 +276,17 @@ impl AppendArena {
         let slab = self.slab.as_ref().expect("slab allocated before write");
         let start = self.end;
         let new_end = start + bytes.len();
-        if !bytes.is_empty() {
-            // SAFETY:
-            // - `self.fits(bytes.len())` guarantees `[start, new_end)` is
-            //   within `[0, slab.cap)`.
-            // - `&mut self` serializes all writes to the active slab.
-            // - Every live `TailView` on this slab covers `[v.start, v.end)`
-            //   with `v.end <= start` (`self.end` only moves forward while any
-            //   view is alive, and only rewinds to 0 after `try_reclaim`
-            //   observes `views == 0` with `Acquire`).
-            unsafe {
-                ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.as_ptr().add(start), bytes.len());
-            }
+        // SAFETY:
+        // - Both pointers are non-null and aligned.
+        // - `self.fits(bytes.len())` guarantees `[start, new_end)` is
+        //   within `[0, slab.cap)`.
+        // - `&mut self` serializes all writes to the active slab.
+        // - Every live `TailView` on this slab covers `[v.start, v.end)`
+        //   with `v.end <= start` (`self.end` only moves forward while any
+        //   view is alive, and only rewinds to 0 after `try_reclaim`
+        //   observes `views == 0` with `Acquire`).
+        unsafe {
+            ptr::copy_nonoverlapping(bytes.as_ptr(), slab.ptr.as_ptr().add(start), bytes.len());
         }
         self.end = new_end;
         let prev = slab.views.fetch_add(1, Ordering::Relaxed);

@@ -361,7 +361,7 @@ pub(crate) struct PdfDocument {
     /// The PDF with the displayed layer: what every page is drawn and read from.
     pub(crate) pdf: Arc<Pdf>,
     /// The displayed edits, in PDF user space.
-    pub(crate) layer: Arc<Layer>,
+    pub(crate) layer: Layer,
     /// What the displayed layer shows on each page it edits, read back from
     /// `pdf`.
     edited: Arc<Edited>,
@@ -402,7 +402,7 @@ impl PdfDocument {
         password: &str,
         release: impl FnOnce() + Send + Sync + 'static,
     ) -> Result<Self, LoadPdfError> {
-        if len > isize::MAX as usize || (len > 0 && ptr.is_null()) {
+        if len > isize::MAX as usize {
             return Err(LoadPdfError::Invalid);
         }
         let non_null = if len == 0 {
@@ -434,7 +434,7 @@ impl PdfDocument {
             snapshots: SnapshotCache::default(),
             page_objects: Arc::new(OnceLock::new()),
             pdf,
-            layer: Arc::default(),
+            layer: Layer::default(),
             cache: Cache::default(),
         })
     }
@@ -457,47 +457,32 @@ impl PdfDocument {
         Size::new(f64::from(width), f64::from(height))
     }
 
-    /// Draws a page into a scene measured in points, with the page's top left corner at the
-    /// origin and y pointing down. The paper itself is not drawn.
-    ///
-    /// The scene is vector and can be shown at any size, but it is drawn for `scale` pixels
-    /// per point: text is fitted to that pixel grid, hairlines are a pixel wide there, and
-    /// what has to be rasterized (images, mesh shadings) is sharp up to the next power of two.
-    /// For the fitted text to stay sharp, show the scene at `scale` and a whole pixel offset.
+    /// See [`Document::page_scene`].
     pub(crate) fn page_scene(&mut self, page: usize, scale: f64) -> Scene {
         let bounds = self.page_size(page).to_rect();
         let mut scene = Scene::new();
         self.cache.prepare(scale);
         let mut source_cache = self.source_caches.checkout();
-        if self.layer.edits.is_empty() {
-            source_cache.with_interpreter(page, |p, icache, hinting| {
-                let mut device =
-                    SceneDevice::new(&mut scene, &mut self.cache, scale, bounds, hinting);
-                let mut context = Context::new(
-                    p.initial_transform(true).to_kurbo(),
-                    bounds,
-                    icache,
-                    p.xref(),
-                    InterpreterSettings::default(),
-                );
-                interpret_page(p, &mut context, &mut device);
-            });
-        } else {
-            source_cache.with_interpreter(page, |p, icache, hinting| {
-                let mut device =
-                    SceneDevice::new(&mut scene, &mut self.cache, scale, bounds, hinting);
-                let mut context = Context::new(
-                    p.initial_transform(true).to_kurbo(),
-                    bounds,
-                    icache,
-                    p.xref(),
-                    InterpreterSettings {
-                        render_content: RenderContent::PAGE,
-                        ..Default::default()
+        let has_edits = !self.layer.edits.is_empty();
+        source_cache.with_interpreter(page, |p, icache, hinting| {
+            let mut device = SceneDevice::new(&mut scene, &mut self.cache, scale, bounds, hinting);
+            let mut context = Context::new(
+                p.initial_transform(true).to_kurbo(),
+                bounds,
+                icache,
+                p.xref(),
+                InterpreterSettings {
+                    render_content: if has_edits {
+                        RenderContent::PAGE
+                    } else {
+                        RenderContent::all()
                     },
-                );
-                interpret_page(p, &mut context, &mut device);
-            });
+                    ..Default::default()
+                },
+            );
+            interpret_page(p, &mut context, &mut device);
+        });
+        if has_edits {
             let annot_icache = InterpreterCache::new();
             let annot_hinting = hayro_interpret::font::HintingCache::new();
             let p = &self.pdf.pages()[page];
@@ -518,15 +503,13 @@ impl PdfDocument {
         scene
     }
 
-    /// The highlight, underline, strike-out, ink and note annotations the
-    /// opened file has on a page, in displayed page points from its top left.
-    /// The layer's edits are not included, nor an annotation more than one
-    /// page lists, which can't be edited. An invalid page has none.
+    /// See [`Document::annotations`].
     pub(crate) fn annotations(&self, page: usize) -> Vec<Found> {
         let Some(&(to_page, scale)) = self.spaces.get(page) else {
             return Vec::new();
         };
-        self.found(page)
+        self.hit_tester()
+            .found(page)
             .iter()
             .map(|found| Found {
                 annotation: transform(&found.annotation, to_page, scale),
@@ -535,21 +518,7 @@ impl PdfDocument {
             .collect()
     }
 
-    /// The opened file's annotations on a valid page, in user space. One that
-    /// more than one page lists is left out: the writer refuses to change it,
-    /// so it's never offered for editing and only draws as part of the page.
-    fn found(&self, page: usize) -> &Arc<[Found]> {
-        self.found[page].get_or_init(|| {
-            let shared = self.shared.get_or_init(|| hayro_edit::shared(&self.source));
-            hayro_edit::annotations(&self.source.pages()[page])
-                .into_iter()
-                .filter(|f| !shared.contains(&f.object))
-                .collect()
-        })
-    }
-
-    /// What the document displays now, for hit-testing from any thread while
-    /// it renders. Make a new one after each [`Document::set_layer`].
+    /// See [`Document::hit_tester`].
     pub(crate) fn hit_tester(&self) -> HitTester {
         HitTester {
             source: Some(Arc::clone(&self.source)),
@@ -569,11 +538,7 @@ impl PdfDocument {
         layer
             .edits
             .iter()
-            .map(|edit| match edit {
-                Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => {
-                    *page
-                }
-            })
+            .map(edit_page)
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|page| {
@@ -597,16 +562,9 @@ impl PdfDocument {
             .collect()
     }
 
-    /// Replaces the displayed layer with `edits`, whose geometry is in
-    /// displayed page points from the page's top left. An empty list shows the
-    /// opened PDF again. The displayed layer is never saved: [`Document::save`]
-    /// takes its own edits, so it can include things shown only here, such as
-    /// a stroke still being drawn. If the file can't be edited, an edit
-    /// doesn't apply, or the PDF with the layer doesn't read back as the
-    /// opened one with exactly these edits, returns the reason and leaves the
-    /// document, and hit-testing, as they were.
+    /// See [`Document::set_layer`].
     pub(crate) fn set_layer(&mut self, edits: &[Edit]) -> Result<(), EditError> {
-        let layer = Arc::new(self.user_layer(edits)?);
+        let layer = self.user_layer(edits)?;
         if layer.edits.is_empty() {
             self.pdf = self.source.clone();
             self.layer = layer;
@@ -707,12 +665,7 @@ impl PdfDocument {
         }
     }
 
-    /// The file to save: the opened bytes followed by one incremental update
-    /// holding `edits` (in displayed page points, as for
-    /// [`Document::set_layer`]), with `modified` (Unix seconds) as each written
-    /// annotation's `/M`, verified to read back as the opened file with
-    /// exactly these edits. With no edits, the opened bytes. The displayed
-    /// layer is neither read nor changed.
+    /// See [`Document::save`].
     pub(crate) fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
         let layer = self.user_layer(edits)?;
         let base = self.source.data().as_ref();
@@ -722,7 +675,7 @@ impl PdfDocument {
         let editor = self.editor()?;
         let update = layer.write(&editor.pdf, &editor.editable, base.len(), Some(modified))?;
         let saved = Arc::new([base, &update.bytes].concat());
-        let reread = editor.reopen(saved.clone())?;
+        let reread = reopen(&editor.pdf, saved.clone())?;
         update.expected.verify(&editor.pdf, &reread)?;
         self.read_back(&reread, &layer, &update.expected)?;
         drop(reread);
@@ -730,8 +683,7 @@ impl PdfDocument {
         Ok(Arc::try_unwrap(saved).unwrap_or_else(|saved| saved.to_vec()))
     }
 
-    /// Why the file can't take edits (damaged), or `None` if it can. An
-    /// encrypted file takes them like any other, and saves encrypted.
+    /// See [`Document::edit_error`].
     pub(crate) fn edit_error(&self) -> Option<EditError> {
         self.editor().err()
     }
@@ -744,12 +696,7 @@ impl PdfDocument {
         let editor = self
             .editor
             .get_or_init(|| {
-                let view = self.source.data().clone();
-                let pdf = match self.source.encryption() {
-                    Some(encryption) => Pdf::new_with_encryption(view, &encryption),
-                    None => Pdf::new(view),
-                }
-                .map_err(|_| EditError::Damaged)?;
+                let pdf = reopen(&self.source, self.source.data().clone())?;
                 let editable = hayro_edit::check(&pdf)?;
                 Ok(Editor { pdf, editable })
             })
@@ -762,27 +709,15 @@ impl PdfDocument {
         Ok(editor)
     }
 
-    /// How the file is encrypted, when it is: its permission flags (`/P`) and
-    /// whether it was opened with the owner password.
+    /// See [`Document::encryption`].
     pub(crate) fn encryption(&self) -> Option<Encryption> {
         self.source.encryption()
     }
 
-    /// Whether the file allows adding and changing annotations: it isn't
-    /// encrypted, was opened with the owner password, or its permissions grant
-    /// it (bit 6 of `/P`). Edits apply either way; honouring this is up to
-    /// the host.
+    /// See [`Document::may_annotate`].
     pub(crate) fn may_annotate(&self) -> bool {
         self.encryption()
             .is_none_or(|e| e.owner() || e.permissions() & 1 << 5 != 0)
-    }
-
-    /// Reads the opened file's links and outline.
-    pub(crate) fn navigator(&self) -> crate::navigation::Navigator<'_> {
-        let pages = self
-            .page_objects
-            .get_or_init(|| crate::navigation::page_objects(&self.source));
-        crate::navigation::Navigator::new(&self.source, pages)
     }
 
     fn user_layer(&self, edits: &[Edit]) -> Result<Layer, EditError> {
@@ -821,22 +756,25 @@ impl PdfDocument {
     }
 }
 
-/// From the page's user space to displayed points from its top left, and how
-/// much that scales lengths.
-impl Editor {
-    /// The opened file followed by an update, opened as the file was.
-    fn reopen(
-        &self,
-        data: impl Into<hayro_interpret::hayro_syntax::PdfData>,
-    ) -> Result<Pdf, EditError> {
-        match self.pdf.encryption() {
-            Some(encryption) => Pdf::new_with_encryption(data, &encryption),
-            None => Pdf::new(data),
-        }
-        .map_err(|_| EditError::Damaged)
+/// The page an edit is on.
+pub(crate) fn edit_page(edit: &Edit) -> usize {
+    match edit {
+        Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => *page,
     }
 }
 
+/// Opens `data`, the bytes of `original` or those with an update, as
+/// `original` was opened.
+fn reopen(original: &Pdf, data: impl Into<PdfData>) -> Result<Pdf, EditError> {
+    match original.encryption() {
+        Some(encryption) => Pdf::new_with_encryption(data, &encryption),
+        None => Pdf::new(data),
+    }
+    .map_err(|_| EditError::Damaged)
+}
+
+/// From the page's user space to displayed points from its top left, and how
+/// much that scales lengths.
 fn page_space(page: &Page<'_>) -> (Affine, f64) {
     let to_page = page.initial_transform(true).to_kurbo();
     (to_page, to_page.determinant().abs().sqrt())
@@ -882,6 +820,7 @@ pub(crate) fn interpret_cancellable<'a>(
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::test_pdf::build_test_pdf;
     use hayro_edit::Kind;
     use vello::kurbo::Point;
 
@@ -891,17 +830,7 @@ mod tests {
             "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
             "<< /Type /Page /Parent 2 0 R /MediaBox [0 0 200 200] >>",
         ];
-        let mut pdf = "%PDF-1.7\n".to_string();
-        let mut xref = "xref\n0 4\n0000000000 65535 f \n".to_string();
-        for (i, object) in objects.iter().enumerate() {
-            xref.push_str(&format!("{:010} 00000 n \n", pdf.len()));
-            pdf.push_str(&format!("{} 0 obj\n{object}\nendobj\n", i + 1));
-        }
-        pdf.push_str(&format!(
-            "{xref}trailer\n<< /Size 4 /Root 1 0 R >>\nstartxref\n{}\n%%EOF\n",
-            pdf.len()
-        ));
-        pdf.into_bytes()
+        build_test_pdf(&objects)
     }
 
     #[test]
