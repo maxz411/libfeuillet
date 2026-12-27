@@ -211,7 +211,8 @@ impl Context<'_> {
     /// points wide and the page's height.
     /// A picture's size in `available` points of width. A block picture's
     /// box already has its `width` and `max-width` (`boxed`): an explicit
-    /// width fills the box.
+    /// width fills the box. In `f64::MAX` points, to measure it, a
+    /// percentage is of a width not known yet: the picture has its own size.
     fn image_size(
         &self,
         style: &Style,
@@ -224,6 +225,7 @@ impl Context<'_> {
         let ratio = natural_height / natural_width;
         let width = match style.width {
             Length::Auto => None,
+            Length::Percent(_) if available == f64::MAX => None,
             _ if boxed => Some(available),
             length => Some(self.length(length, available)),
         };
@@ -2636,8 +2638,24 @@ fn intrinsic(cx: &mut Context, nodes: &[Node], style: &Arc<Style>, space: f64) -
     for node in nodes {
         gather_inline(cx, node, &mut paragraph, 0, &mut blocks);
     }
-    if let Some(shaped) = paragraph.build(cx) {
-        let (min, max) = shaped.widths(cx.scale);
+    if let Some(mut shaped) = paragraph.build(cx) {
+        let (mut min, max) = shaped.widths(cx.scale);
+        // A picture with a percentage width shrinks with its column.
+        let shrinks = |object: &InlineObject| {
+            let style = &paragraph.spans[object.span as usize].style;
+            matches!(object.kind, InlineKind::Image(..))
+                && matches!(style.width, Length::Percent(_))
+        };
+        if paragraph.objects.iter().any(shrinks) {
+            for index in 0..paragraph.objects.len() {
+                shaped.layout.edit_inline_box(index, |placed| {
+                    if shrinks(&paragraph.objects[placed.id as usize]) {
+                        placed.width = 0.;
+                    }
+                });
+            }
+            min = shaped.widths(cx.scale).0;
+        }
         shaped.keep(cx);
         let indent = cx.length(style.text_indent, space).max(0.);
         result.0 = result.0.max(min + indent);
