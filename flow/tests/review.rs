@@ -222,6 +222,112 @@ fn a_picture_with_a_percentage_width_leaves_its_table_s_other_columns_room() {
     }
 }
 
+/// Lays out a table of a cell of `nodes` and one that says "beside", and
+/// where the second one's column is: its text is whole, on one line.
+fn beside(indent: Length, nodes: Vec<Node>) -> (Arc<dyn feuillet_page::Source>, f64) {
+    let measured = element(
+        Display::TableCell {
+            columns: 1,
+            rows: 1,
+        },
+        style(|s| s.text_indent = indent),
+        nodes,
+    );
+    let mut book = book(vec![vec![table(vec![row(vec![
+        measured,
+        cell(1, 1, vec![text("beside", 100)]),
+    ])])]]);
+    book.resources
+        .insert("wide.png".into(), png(1000, 50).into());
+    book.resources
+        .insert("small.png".into(), png(100, 50).into());
+    let source = lay_out(book, &options());
+    let layer = source.text(0);
+    let line = layer.lines.iter().find(|line| line.text == "beside");
+    let bounds = line.expect("the text on one line").bounds;
+    assert!(bounds.x1 <= 280.5, "{bounds:?}");
+    (source, bounds.x0)
+}
+
+fn picture(source: &str, display: Display, f: impl FnOnce(&mut Style)) -> Node {
+    let mut node = image(source, "", display, 0);
+    if let Node::Element(element) = &mut node {
+        element.style = style(f);
+    }
+    node
+}
+
+#[test]
+fn an_indented_cell_is_wider_by_its_indent_once() {
+    let words = || vec![text("indented", 0)];
+    let (_, plain) = beside(Length::Px(0.), words());
+    // 20 pixels, and 5% of the table's 260 points at most.
+    for (indent, wider) in [(Length::Px(20.), 15.), (Length::Percent(5.), 13.)] {
+        let (source, x) = beside(indent, words());
+        assert!((x - plain - wider).abs() < 0.5, "{x} after {plain}");
+        assert!(lines(&source.text(0)).contains(&"indented".into()));
+    }
+}
+
+#[test]
+fn a_picture_at_most_as_wide_as_its_column_shrinks_with_it() {
+    for display in [Display::Inline, Display::Block] {
+        let full = |s: &mut Style| s.max_width = Length::Percent(100.);
+        let (source, x) = beside(Length::Px(0.), vec![picture("wide.png", display, full)]);
+        let rect = pictures(&*source, 0)[0];
+        assert!(rect.width() > 200., "{rect:?}");
+        assert!((rect.x1 - x).abs() < 0.5, "{rect:?} {x}");
+    }
+}
+
+#[test]
+fn a_block_picture_reserves_no_more_than_its_max_width() {
+    let capped = |s: &mut Style| {
+        s.width = Length::Px(1000.);
+        s.max_width = Length::Px(40.);
+    };
+    let (source, x) = beside(
+        Length::Px(0.),
+        vec![picture("wide.png", Display::Block, capped)],
+    );
+    assert!((pictures(&*source, 0)[0].width() - 30.).abs() < 0.01);
+    assert!((x - 50.).abs() < 0.5, "{x}");
+}
+
+#[test]
+fn pictures_around_a_block_take_the_width_of_one() {
+    let small = || picture("small.png", Display::Inline, |_| ());
+    let (source, x) = beside(
+        Length::Px(0.),
+        vec![small(), block(vec![text("between", 0)]), small()],
+    );
+    assert_eq!(pictures(&*source, 0).len(), 2);
+    assert!((x - 95.).abs() < 0.5, "{x}");
+}
+
+#[test]
+fn a_nested_table_has_room_for_its_columns() {
+    let words = |a: &str, b: &str| {
+        row(vec![
+            cell(1, 1, vec![text(a, 0)]),
+            cell(1, 1, vec![text(b, 50)]),
+        ])
+    };
+    let nested = table(vec![words("lanterns", "a"), words("a", "carried")]);
+    let (source, _) = beside(Length::Px(0.), vec![nested]);
+    let lines = lines(&source.text(0));
+    assert!(lines.contains(&"lanterns".into()), "{lines:?}");
+    assert!(lines.contains(&"carried".into()), "{lines:?}");
+}
+
+#[test]
+fn a_block_picture_that_can_t_be_shown_has_room_for_its_alt_text() {
+    let missing = image("missing.png", "a lantern", Display::Block, 0);
+    let (source, _) = beside(Length::Px(0.), vec![missing]);
+    let lines = lines(&source.text(0));
+    assert!(lines.contains(&"a lantern".into()), "{lines:?}");
+}
+
 #[test]
 fn locating_in_a_table_finds_the_highest_line_of_any_cell() {
     // The short cell sits in the middle of its row, below the long cell's
