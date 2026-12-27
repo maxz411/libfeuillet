@@ -5,6 +5,7 @@ use std::sync::Arc;
 
 use feuillet_flow::FontFace;
 use feuillet_page::peniko::{Blob, FontData};
+use quick_xml::XmlVersion;
 use quick_xml::events::Event;
 use sha1::{Digest, Sha1};
 
@@ -33,9 +34,12 @@ pub fn encryption_entries(xml: &[u8]) -> Vec<(String, String)> {
             Ok(Event::Eof) | Err(_) => break,
             Ok(Event::Start(e) | Event::Empty(e)) => {
                 let attr = |key: &str| {
-                    e.attributes().flatten().find_map(|a| {
-                        (a.key.local_name().as_ref() == key).then(|| a.value.to_string())
-                    })
+                    let a = e
+                        .attributes()
+                        .flatten()
+                        .find(|a| a.key.local_name().as_ref() == key)?;
+                    let value = a.normalized_value(XmlVersion::Implicit1_0);
+                    Some(value.unwrap_or(a.value).into_owned())
                 };
                 match e.local_name().as_ref() {
                     "EncryptedData" => {
@@ -119,7 +123,7 @@ pub fn face(
     let mut sources = Vec::new();
     for d in css::declarations(body) {
         match d.name.to_ascii_lowercase().as_str() {
-            "font-family" => family = Some(css::unquote(d.value).trim().to_string()),
+            "font-family" => family = Some(css::unquote(&d.value).trim().to_string()),
             "font-weight" => {
                 weight = match d.value.trim().to_ascii_lowercase().as_str() {
                     "normal" => Some(400),
@@ -134,7 +138,7 @@ pub fn face(
                     _ => None,
                 }
             }
-            "src" => sources = css::urls(d.value),
+            "src" => sources = css::urls(&d.value),
             _ => {}
         }
     }

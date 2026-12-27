@@ -4,9 +4,9 @@ use std::cell::RefCell;
 use std::collections::HashMap;
 use std::sync::OnceLock;
 
-use simplecss::{AttributeOperator, Declaration, PseudoClass, Selector};
+use simplecss::{AttributeOperator, PseudoClass, Selector};
 
-use crate::css::{self, Item};
+use crate::css::{self, Declaration, Item};
 use crate::dom::{Data, Dom, Id};
 
 /// Where a declaration comes from, lowest priority first for normal

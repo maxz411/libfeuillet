@@ -10,8 +10,8 @@ use feuillet_flow::tree::{
 };
 use feuillet_page::OpenError;
 
-use crate::Epub;
 use crate::fonts::{self, Obfuscation};
+use crate::{Epub, css};
 
 const CONTAINER: &str = r#"<?xml version="1.0"?>
 <container version="1.0" xmlns="urn:oasis:names:tc:opendocument:xmlns:container">
@@ -317,21 +317,21 @@ fn reads_embedded_and_obfuscated_fonts() {
         "",
         r#"<item id="c1" href="c1.xhtml" media-type="application/xhtml+xml"/>
            <item id="css" href="css/s.css" media-type="text/css"/>
-           <item id="f1" href="fonts/idpf.otf" media-type="font/otf"/>
+           <item id="f1" href="fonts/body%20&amp;%20(idpf).otf" media-type="font/otf"/>
            <item id="f2" href="fonts/adobe.otf" media-type="application/vnd.ms-opentype"/>
            <item id="f3" href="fonts/plain.ttf" media-type="font/ttf"/>
            <item id="f4" href="fonts/junk.otf" media-type="font/otf"/>"#,
         r#"<itemref idref="c1"/>"#,
     );
     let css = r#"
-        @font-face { font-family: "Body Serif"; src: url(../fonts/idpf.otf); font-weight: bold; font-style: italic }
+        @font-face { font-family: "Body Serif"; src: url("../fonts/body & (idpf).otf"); font-weight: bold; font-style: italic }
         @media print { @font-face { font-family: Hidden; src: url(../fonts/plain.ttf) } }
         @font-face { font-family: 'Display'; src: url("../fonts/missing.woff2") format("woff2"), url(../fonts/adobe.otf) }
         @font-face { font-family: Junk; src: url(../fonts/junk.otf) }
     "#;
     let encryption_xml = r#"<encryption xmlns="urn:oasis:names:tc:opendocument:xmlns:container" xmlns:enc="http://www.w3.org/2001/04/xmlenc#">
   <enc:EncryptedData><enc:EncryptionMethod Algorithm="http://www.idpf.org/2008/embedding"/>
-    <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/idpf.otf"/></enc:CipherData></enc:EncryptedData>
+    <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/body%20&amp;%20(idpf).otf"/></enc:CipherData></enc:EncryptedData>
   <enc:EncryptedData><enc:EncryptionMethod Algorithm="http://ns.adobe.com/pdf/enc#RC"/>
     <enc:CipherData><enc:CipherReference URI="OEBPS/fonts/adobe.otf"/></enc:CipherData></enc:EncryptedData>
 </encryption>"#;
@@ -342,7 +342,7 @@ fn reads_embedded_and_obfuscated_fonts() {
         ("OEBPS/content.opf", opf.as_bytes()),
         ("OEBPS/c1.xhtml", c1.as_bytes()),
         ("OEBPS/css/s.css", css.as_bytes()),
-        ("OEBPS/fonts/idpf.otf", &idpf),
+        ("OEBPS/fonts/body & (idpf).otf", &idpf),
         ("OEBPS/fonts/adobe.otf", &adobe),
         ("OEBPS/fonts/plain.ttf", &plain),
         ("OEBPS/fonts/junk.otf", b"not a font"),
@@ -697,6 +697,7 @@ fn numbers_lists() {
         <ul><li id="disc">x<ul><li id="circle">y<ul><li id="square">z</li></ul></li></ul></li></ul>
         <ul class="none"><li id="plain">x</li></ul>
         <ol type="a"><li id="alpha">x</li><li id="beta">y</li></ol>
+        <ol start="9223372036854775807"><li id="last">x</li><li>y</li></ol>
     "#;
     let book = chapter(css, body);
     let nodes = book.section(0).nodes.clone();
@@ -717,6 +718,7 @@ fn numbers_lists() {
     assert_eq!(marker("plain"), Marker::None);
     assert_eq!(marker("alpha"), t("a."));
     assert_eq!(marker("beta"), t("b."));
+    assert_eq!(marker("last"), t("9223372036854775807."));
     assert_eq!(by_id(&nodes, "o").style.padding[3], Length::Px(40.));
 }
 
@@ -760,6 +762,7 @@ fn builds_tables() {
             (Some("foot"), &row(false)),
         ]
     );
+    // `rowspan="0"` reaches the last row of its group.
     let r1 = by_id(&nodes, "r1");
     match &children(r1)[0] {
         Node::Element(cell) => {
@@ -767,7 +770,7 @@ fn builds_tables() {
                 cell.display,
                 Display::TableCell {
                     columns: 2,
-                    rows: 1
+                    rows: 2
                 }
             );
             assert_eq!(cell.style.border[0].width, 1.);
@@ -948,6 +951,41 @@ fn local_books() {
         }
     }
     eprintln!("opened {opened}, failed {failed}, {exact} of {runs} text runs match their bytes");
+}
+
+#[test]
+fn reads_values_with_comments_and_hues_with_units() {
+    let css = r#"
+        #a { /* one: */ color /* two */: red /* three; */; margin: 1px /* four */ 2px;
+             text-indent: 3px !important /* five */; font-family: "a /* b */" }
+        #a { text-indent: 4px }
+        #turn { color: hsl(0.5turn 100% 50%) }
+        #grad { color: hsl(200grad, 100%, 50%) }
+        #rad { color: hsl(3.14159265rad 100% 50%) }
+        #deg { color: hsl(540deg 100% 50%) }
+        #unknown { color: hsl(1px 100% 50%) }
+    "#;
+    let body = r#"<p id="a">a</p><p id="turn">b</p><p id="grad">c</p>
+        <p id="rad">d</p><p id="deg">e</p><p id="unknown">f</p>"#;
+    let book = chapter(css, body);
+    let nodes = book.section(0).nodes.clone();
+    let style = &by_id(&nodes, "a").style;
+    assert_eq!(style.color, [255, 0, 0, 255]);
+    assert_eq!(style.margin[0], Length::Px(1.));
+    assert_eq!(style.margin[1], Length::Px(2.));
+    assert_eq!(style.text_indent, Length::Px(3.));
+    assert_eq!(style.font_family[..], [Family::Named("a /* b */".into())]);
+    for id in ["turn", "grad", "rad", "deg"] {
+        assert_eq!(by_id(&nodes, id).style.color, [0, 255, 255, 255], "{id}");
+    }
+    assert_eq!(by_id(&nodes, "unknown").style.color, [0, 0, 0, 255]);
+}
+
+#[test]
+fn an_imported_name_can_have_parentheses() {
+    let mut items = Vec::new();
+    css::split(r#"@import url( "theme (dark).css" ) screen;"#, &mut items);
+    assert!(matches!(&items[..], [css::Item::Import(url)] if url == "theme (dark).css"));
 }
 
 #[test]

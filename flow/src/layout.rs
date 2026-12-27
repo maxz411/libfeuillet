@@ -888,6 +888,8 @@ impl Builder {
         let widths: Vec<f64> = if target >= sum_max {
             if explicit && sum_max > 0. {
                 max.iter().map(|w| w * target / sum_max).collect()
+            } else if explicit {
+                vec![target / grid.columns as f64; grid.columns]
             } else {
                 max
             }

@@ -59,13 +59,14 @@ pub fn resolve(base: &str, href: &str) -> Option<(String, Option<String>)> {
 /// The bytes of a `data:` URI (after `data:`): base64 or percent-encoded.
 pub fn data_uri(data: &str) -> Option<Vec<u8>> {
     let (header, payload) = data.split_once(',')?;
+    let payload: Vec<u8> = percent_decode_str(payload).collect();
     if !header.to_ascii_lowercase().ends_with(";base64") {
-        return Some(percent_decode(payload).into_bytes());
+        return Some(payload);
     }
     let mut out = Vec::with_capacity(payload.len() * 3 / 4);
     let mut buffer = 0u32;
     let mut bits = 0;
-    for c in payload.bytes() {
+    for c in payload {
         let value = match c {
             b'A'..=b'Z' => c - b'A',
             b'a'..=b'z' => c - b'a' + 26,
@@ -74,7 +75,6 @@ pub fn data_uri(data: &str) -> Option<Vec<u8>> {
             b'/' | b'_' => 63,
             b'=' => break,
             c if c.is_ascii_whitespace() => continue,
-            b'%' => continue,
             _ => return None,
         };
         buffer = (buffer << 6) | u32::from(value);
@@ -118,6 +118,18 @@ mod tests {
             data_uri("image/png;base64,aGVsbG8="),
             Some(b"hello".to_vec())
         );
+        assert_eq!(
+            data_uri("image/png;base64,aGVsbG8%3D"),
+            Some(b"hello".to_vec())
+        );
+        assert_eq!(
+            data_uri("image/png;base64,%2B%2F%2B%2F"),
+            Some(vec![0xfb, 0xff, 0xbf])
+        );
         assert_eq!(data_uri("text/plain,a%20b"), Some(b"a b".to_vec()));
+        assert_eq!(
+            data_uri("image/png,%89PNG%FF"),
+            Some(b"\x89PNG\xff".to_vec())
+        );
     }
 }

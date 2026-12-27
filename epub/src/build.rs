@@ -333,7 +333,7 @@ impl<'a> Builder<'a> {
                     .and_then(|v| v.trim().parse::<i64>().ok());
                 let counter = self.counters.last_mut().expect("a counter");
                 let n = value.unwrap_or(counter.next);
-                counter.next = n + counter.step;
+                counter.next = n.saturating_add(counter.step);
                 Display::ListItem(css::marker(c.list_style, n))
             }
             _ => Display::Block,
@@ -499,6 +499,7 @@ impl<'a> Builder<'a> {
         let mut parts = Parts::default();
         self.rows(id, c, false, &mut parts);
         let mut rows = parts.rows;
+        span_rest(&mut rows);
         rows.extend(parts.footer);
         out.extend(parts.before);
         let node = self.make(
@@ -543,6 +544,7 @@ impl<'a> Builder<'a> {
                         header || cc.display == Disp::HeaderGroup,
                         &mut group,
                     );
+                    span_rest(&mut group.rows);
                     if cc.display == Disp::FooterGroup {
                         parts.footer.extend(group.rows);
                     } else {
@@ -661,16 +663,17 @@ impl<'a> Builder<'a> {
         out
     }
 
+    /// A cell; [`span_rest`] sets the rows of one with `rowspan="0"`.
     fn cell(&mut self, id: Id, c: &Computed) -> Node {
         let e = self.dom.element(id).expect("an element");
-        let span = |name| {
+        let span = |name, least| {
             e.attr(name)
                 .and_then(|v| v.trim().parse::<u32>().ok())
-                .map_or(1, |v| v.clamp(1, 1000) as u16)
+                .map_or(1, |v| v.clamp(least, 1000) as u16)
         };
         let display = Display::TableCell {
-            columns: span("colspan"),
-            rows: span("rowspan"),
+            columns: span("colspan", 1),
+            rows: span("rowspan", 0),
         };
         let mut kids = Vec::new();
         self.children(id, c, &mut kids);
@@ -695,6 +698,30 @@ struct Parts {
     footer: Vec<Node>,
     before: Vec<Node>,
     after: Vec<Node>,
+}
+
+/// Makes the cells with `rowspan="0"` in a row group's rows reach its last.
+fn span_rest(group: &mut [Node]) {
+    let count = group.len();
+    for (index, row) in group.iter_mut().enumerate() {
+        let Node::Element(Element {
+            body: Body::Children(cells),
+            ..
+        }) = row
+        else {
+            continue;
+        };
+        for cell in cells {
+            if let Node::Element(Element {
+                display: Display::TableCell { rows, .. },
+                ..
+            }) = cell
+                && *rows == 0
+            {
+                *rows = u16::try_from(count - index).unwrap_or(u16::MAX);
+            }
+        }
+    }
 }
 
 /// The `<image>` an `<svg>` wraps, if that is all it draws besides

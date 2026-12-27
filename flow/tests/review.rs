@@ -222,6 +222,37 @@ fn a_picture_with_a_percentage_width_leaves_its_table_s_other_columns_room() {
     }
 }
 
+#[test]
+fn a_table_of_empty_cells_is_as_wide_as_it_says() {
+    let blank = || {
+        let style = style(|s| {
+            s.background = Some([255, 0, 0, 255]);
+            s.padding[0] = Length::Px(8.);
+        });
+        let display = Display::TableCell {
+            columns: 1,
+            rows: 1,
+        };
+        element(display, style, Vec::new())
+    };
+    let table = element(
+        Display::Table { collapse: false },
+        style(|s| s.width = Length::Percent(50.)),
+        vec![row(vec![blank(), blank()])],
+    );
+    let source = lay_out(book(vec![vec![table]]), &options());
+    let widths: Vec<f64> = source
+        .drawing(0)
+        .ops
+        .into_iter()
+        .filter_map(|op| match op {
+            Op::Rect { rect, .. } => Some(rect.width()),
+            _ => None,
+        })
+        .collect();
+    assert_eq!(widths, [65., 65.]);
+}
+
 /// Lays out a table of a cell of `nodes` and one that says "beside", and
 /// where the second one's column is: its text is whole, on one line.
 fn beside(indent: Length, nodes: Vec<Node>) -> (Arc<dyn feuillet_page::Source>, f64) {
