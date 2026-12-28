@@ -22,6 +22,7 @@ use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
 use feuillet_page::peniko::FontData;
 use feuillet_page::{Format, LayoutOptions, OpenError, Source};
 
+pub use fonts::faces;
 pub use image::image_size;
 use tree::{Section, Target};
 

@@ -3,7 +3,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use hayro_edit::{Annotation, Edit, Editable, Expected, Found, Layer};
+use hayro_edit::{Annotation, Control, Edit, Editable, Expected, Face, Form, Found, Layer};
 use hayro_interpret::hayro_syntax::{
     LoadPdfError, Pdf, PdfData, object::ObjectIdentifier, page::Page,
 };
@@ -48,8 +48,8 @@ pub(crate) struct PdfRenderer {
 }
 
 /// A document of any format, laid out into fixed-size pages that can be
-/// turned into vello scenes. A PDF can show a layer of annotation edits over
-/// it. The opened bytes are never modified.
+/// turned into vello scenes. A PDF can show a layer of edits, to its
+/// annotations and the fields of its form, over it. The opened bytes are never modified.
 pub struct Document {
     pub(crate) content: Content,
 }
@@ -59,12 +59,12 @@ pub(crate) enum Content {
     Laid(Arc<Laid>),
 }
 
-/// Why an annotation edit didn't apply: hayro-edit's reasons, and a document
+/// Why an edit didn't apply: hayro-edit's reasons, and a document
 /// that isn't a PDF.
 #[derive(Clone, Copy, Debug, PartialEq, Eq, thiserror::Error)]
 pub enum EditError {
-    /// The document isn't a PDF, the only format that takes annotations.
-    #[error("only PDF files take annotations")]
+    /// The document isn't a PDF, the only format that takes edits.
+    #[error("only PDF files take annotations and form values")]
     Unsupported,
     /// The trailer names an encryption the file wasn't opened with.
     #[error("the PDF's encryption can't be written")]
@@ -81,6 +81,9 @@ pub enum EditError {
         page: usize,
         object: ObjectIdentifier,
     },
+    /// The object isn't a form field that holds a value.
+    #[error("object {} {} is not a field that can be filled", .0.obj_number, .0.gen_number)]
+    NotAField(ObjectIdentifier),
     /// The update offset lies inside the base file.
     #[error("the update would overwrite the file")]
     OffsetInsideBase,
@@ -103,6 +106,7 @@ impl From<hayro_edit::Error> for EditError {
             hayro_edit::Error::Damaged => Self::Damaged,
             hayro_edit::Error::PageOutOfRange(page) => Self::PageOutOfRange(page),
             hayro_edit::Error::NotOnPage { page, object } => Self::NotOnPage { page, object },
+            hayro_edit::Error::NotAField(object) => Self::NotAField(object),
             hayro_edit::Error::OffsetInsideBase => Self::OffsetInsideBase,
             hayro_edit::Error::NoRandom => Self::NoRandom,
             hayro_edit::Error::Shared { page, object } => Self::Shared { page, object },
@@ -276,6 +280,15 @@ impl Document {
             .map_or_else(Vec::new, |pdf| pdf.annotations(page))
     }
 
+    /// The form the opened file has, with its fields where they are displayed,
+    /// in page points from the page's top left, and what the file's signatures
+    /// allow. The layer's edits are not included. A document that isn't a PDF
+    /// has an empty one.
+    pub fn form(&self) -> Form {
+        self.pdf()
+            .map_or_else(Form::default, |pdf| pdf.form().clone())
+    }
+
     /// What the document displays now, for hit-testing from any thread while
     /// it renders. Make a new one after each [`Document::set_layer`]. A
     /// document that isn't a PDF hits nothing.
@@ -342,6 +355,19 @@ impl Document {
     pub fn may_annotate(&self) -> bool {
         self.pdf().is_some_and(PdfDocument::may_annotate)
     }
+
+    /// Whether the file allows filling its form: as [`Document::may_annotate`],
+    /// or by a permission for that alone (bit 9 of `/P`).
+    pub fn may_fill(&self) -> bool {
+        self.pdf().is_some_and(PdfDocument::may_fill)
+    }
+
+    /// Whether the file allows printing: a PDF says so as for
+    /// [`Document::may_annotate`], by bit 3 of `/P`; other formats always do.
+    pub fn may_print(&self) -> bool {
+        self.encryption()
+            .is_none_or(|e| e.owner() || e.permissions() & 1 << 2 != 0)
+    }
 }
 
 /// A PDF file whose pages can be turned into vello scenes, with a layer of
@@ -369,6 +395,8 @@ pub(crate) struct PdfDocument {
     found: Arc<[OnceLock<Arc<[Found]>>]>,
     /// The annotations more than one page lists, which no edit may change.
     shared: Arc<OnceLock<BTreeSet<ObjectIdentifier>>>,
+    /// The opened file's form, in displayed points, read once.
+    form: OnceLock<Form>,
     /// Each page's transform from user space to displayed points from its top
     /// left, and how much it scales lengths.
     spaces: Arc<[(Affine, f64)]>,
@@ -429,6 +457,7 @@ impl PdfDocument {
             edited: Arc::default(),
             found: (0..pages.len()).map(|_| OnceLock::new()).collect(),
             shared: Arc::new(OnceLock::new()),
+            form: OnceLock::new(),
             spaces: (0..pages.len()).map(|i| page_space(&pages[i])).collect(),
             source_caches: SourceCachePool::new(pdf.clone()),
             snapshots: SnapshotCache::default(),
@@ -518,6 +547,34 @@ impl PdfDocument {
             .collect()
     }
 
+    /// See [`Document::form`].
+    pub(crate) fn form(&self) -> &Form {
+        self.form.get_or_init(|| {
+            let mut form = hayro_edit::form(&self.source);
+            for field in &mut form.fields {
+                let (to_page, _) = self.spaces[field.page];
+                field.rect = to_page.transform_rect_bbox(field.rect);
+            }
+            form
+        })
+    }
+
+    /// The pages an edit shows on.
+    pub(crate) fn edit_pages(&self, edit: &Edit) -> Vec<usize> {
+        match edit {
+            Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => {
+                vec![*page]
+            }
+            Edit::Fill { field, .. } => {
+                let fields = self.form().fields.iter();
+                fields
+                    .filter(|f| f.object == *field)
+                    .map(|f| f.page)
+                    .collect()
+            }
+        }
+    }
+
     /// See [`Document::hit_tester`].
     pub(crate) fn hit_tester(&self) -> HitTester {
         HitTester {
@@ -538,7 +595,7 @@ impl PdfDocument {
         layer
             .edits
             .iter()
-            .map(edit_page)
+            .flat_map(|edit| self.edit_pages(edit))
             .collect::<BTreeSet<_>>()
             .into_iter()
             .map(|page| {
@@ -720,6 +777,14 @@ impl PdfDocument {
             .is_none_or(|e| e.owner() || e.permissions() & 1 << 5 != 0)
     }
 
+    /// See [`Document::may_fill`].
+    pub(crate) fn may_fill(&self) -> bool {
+        self.may_annotate()
+            || self
+                .encryption()
+                .is_some_and(|e| e.permissions() & 1 << 8 != 0)
+    }
+
     fn user_layer(&self, edits: &[Edit]) -> Result<Layer, EditError> {
         Ok(Layer {
             edits: edits
@@ -752,15 +817,55 @@ impl PdfDocument {
                 annotation: to_user(*page, annotation)?,
             },
             Edit::Remove { .. } => edit.clone(),
+            Edit::Fill {
+                field,
+                values,
+                faces,
+            } => Edit::Fill {
+                field: *field,
+                values: values.clone(),
+                faces: match faces.is_empty() {
+                    true => {
+                        let fields = &self.form().fields;
+                        let filled = fields.iter().find(|f| f.object == *field);
+                        // A choice shows its options' labels.
+                        let labels = match filled.map(|field| &field.control) {
+                            Some(Control::Choice { options, .. }) => &options[..],
+                            _ => &[],
+                        };
+                        system_faces(values.iter().chain(labels.iter().map(|o| &o.label)))
+                    }
+                    false => faces.clone(),
+                },
+            },
         })
     }
 }
 
-/// The page an edit is on.
-pub(crate) fn edit_page(edit: &Edit) -> usize {
-    match edit {
-        Edit::Add { page, .. } | Edit::Replace { page, .. } | Edit::Remove { page, .. } => *page,
+/// The system's fonts for what a field's own font and the standard ones, all
+/// of Latin letters, can't write.
+#[cfg(all(feature = "system-fonts", any(feature = "epub", feature = "markdown")))]
+fn system_faces<'a>(shown: impl Iterator<Item = &'a String>) -> Vec<Face> {
+    let characters: BTreeSet<_> = shown
+        .flat_map(|text| text.chars())
+        .filter(|c| *c > '\u{ff}')
+        .collect();
+    if characters.is_empty() {
+        return Vec::new();
     }
+    let text: String = characters.into_iter().collect();
+    let faces = feuillet_flow::faces(&text).into_iter();
+    faces
+        .map(|font| Face {
+            index: font.index,
+            data: font.data.into_raw_parts().0,
+        })
+        .collect()
+}
+
+#[cfg(not(all(feature = "system-fonts", any(feature = "epub", feature = "markdown"))))]
+fn system_faces<'a>(_: impl Iterator<Item = &'a String>) -> Vec<Face> {
+    Vec::new()
 }
 
 /// Opens `data`, the bytes of `original` or those with an update, as
@@ -861,6 +966,41 @@ mod tests {
         assert_eq!(doc.arena.capacity(), capacity);
         assert_eq!(doc.source().as_ptr(), base);
         assert_eq!(doc.source(), blank_page());
+    }
+
+    /// A page of 200 x 100 turned a quarter, with a text field.
+    #[test]
+    fn a_field_shows_and_saves_its_value() {
+        let bytes = build_test_pdf(&[
+            "<< /Type /Catalog /Pages 2 0 R /AcroForm << /Fields [4 0 R] >> >>",
+            "<< /Type /Pages /Kids [3 0 R] /Count 1 >>",
+            "<< /Type /Page /Parent 2 0 R /Rotate 90 /MediaBox [0 0 200 100] /Annots [4 0 R] >>",
+            "<< /Subtype /Widget /FT /Tx /T (name) /Rect [20 10 120 30] /F 4 >>",
+        ]);
+        let mut doc = Document::new(bytes).unwrap();
+        let field = doc.form().fields[0].clone();
+        assert_eq!(field.rect, Rect::new(10., 20., 30., 120.));
+
+        let fill = |value: &str| {
+            [Edit::Fill {
+                field: field.object,
+                values: vec![value.into()],
+                faces: Vec::new(),
+            }]
+        };
+        let text = |doc: &Document| -> String {
+            doc.text_lines(0)
+                .into_iter()
+                .map(|line| line.text)
+                .collect()
+        };
+        doc.set_layer(&fill("Ada")).unwrap();
+        assert_eq!(text(&doc), "Ada");
+        doc.set_layer(&[]).unwrap();
+        assert_eq!(text(&doc), "");
+        let saved = Document::new(doc.save(&fill("Grace"), 0).unwrap()).unwrap();
+        assert_eq!(saved.form().fields[0].values, ["Grace"]);
+        assert_eq!(text(&saved), "Grace");
     }
 
     /// `pages` pages, each with a content stream, two highlights and, when
