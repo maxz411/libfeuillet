@@ -1,5 +1,5 @@
 use crate::build::{Origin, Pages};
-use crate::document::{Content, edit_page};
+use crate::document::Content;
 use crate::{Destination, Document, LayoutOptions, Location, coverage::Coverage, gpu::Compositor};
 use rustc_hash::FxHashMap;
 use std::ops::Range;
@@ -73,7 +73,7 @@ impl<T> Viewport<T> {
             .edits
             .iter()
             .chain(edits.iter())
-            .map(edit_page)
+            .flat_map(|edit| pdf.edit_pages(edit))
             .collect();
         dirty_pages.sort_unstable();
         dirty_pages.dedup();

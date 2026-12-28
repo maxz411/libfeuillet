@@ -34,6 +34,8 @@ mod gpu;
 mod hits;
 mod laid;
 mod navigation;
+#[cfg(not(target_arch = "wasm32"))]
+mod print;
 #[cfg(test)]
 mod test_pdf;
 mod text;
@@ -52,10 +54,14 @@ pub use feuillet_page::{
     Part, PartKey, PartKind, Resources,
 };
 pub use formats::OpenOptions;
-pub use hayro_edit::{Annotation, Edit, Found, Kind, flags};
+pub use hayro_edit::{
+    Align, Annotation, Changes, Choice, Control, Edit, Face, Field, Form, Found, Kind, OFF, flags,
+};
 pub use hayro_interpret::hayro_syntax::object::ObjectIdentifier;
 pub use hayro_interpret::hayro_syntax::{DecryptionError, Encryption, LoadPdfError};
 pub use hits::{Hit, HitTester};
+#[cfg(not(target_arch = "wasm32"))]
+pub use print::Tile;
 pub use text::{TextGlyph, TextLayer, TextLine};
 pub use theme::Theme;
 pub use vello;

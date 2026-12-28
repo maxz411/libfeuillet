@@ -8,7 +8,10 @@ use std::sync::{Arc, OnceLock};
 use feuillet_page::peniko::{Blob, FontData};
 
 use parley::fontique::{Collection, CollectionOptions, FontInfoOverride, Script, SourceCache};
-use parley::{FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily};
+use parley::{
+    FontContext, FontFamily, FontFamilyName, FontStyle, FontWeight, GenericFamily, LayoutContext,
+    StyleProperty,
+};
 
 use crate::FontFace;
 use crate::tree::{self, Family, Generic};
@@ -148,6 +151,25 @@ impl Fonts {
             faceless: Arc::default(),
         }
     }
+}
+
+/// The system's faces for `text`, one for each part of it no earlier one has.
+pub fn faces(text: &str) -> Vec<FontData> {
+    let mut fonts = Fonts::new(&[], &[]);
+    let mut layouts = LayoutContext::<u32>::new();
+    let sans = [Family::Generic(Generic::SansSerif)];
+    let mut builder = layouts.ranged_builder(&mut fonts.context, text, 1., false);
+    builder.push_default(StyleProperty::FontFamily(families(&fonts.fallbacks, &sans)));
+    let mut layout = builder.build(text);
+    layout.break_all_lines(None);
+    let mut found = Vec::<FontData>::new();
+    for run in layout.lines().flat_map(|line| line.runs()) {
+        let font = run.font();
+        if !is_placeholder(font) && !found.contains(font) {
+            found.push(font.clone());
+        }
+    }
+    found
 }
 
 const PLACEHOLDER: &str = "feuillet placeholder";
