@@ -36,9 +36,9 @@ feuillet-markdown = { path = "markdown", optional = true }
 feuillet-epub = { path = "epub", optional = true }
 feuillet-djvu = { path = "djvu", optional = true }
 # Our fork, for hayro-edit; hayro-interpret and hayro come from the same commit.
-hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "5036c270d4734616914e9261ab92e53f9ddf0907", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-hayro = { git = "https://github.com/maxz411/hayro", rev = "5036c270d4734616914e9261ab92e53f9ddf0907", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
-hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "5036c270d4734616914e9261ab92e53f9ddf0907", default-features = false }
+hayro-interpret = { git = "https://github.com/maxz411/hayro", rev = "0f84d29fbb46842fd5a01301f0e6eb6ddfb3d51e", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "0f84d29fbb46842fd5a01301f0e6eb6ddfb3d51e", default-features = false, features = ["embed-fonts", "embed-cmaps"] }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "0f84d29fbb46842fd5a01301f0e6eb6ddfb3d51e", default-features = false }
 vello_common = { version = "0.4.0", default-features = false, features = ["std"] }
 bytemuck = "1.25"
 rustc-hash = "2"
@@ -49,9 +49,9 @@ thiserror = "2"
 vello = { version = "0.12.1", default-features = false, features = ["wgpu"] }
 
 [target.'cfg(not(target_arch = "wasm32"))'.dependencies]
-hayro = { git = "https://github.com/maxz411/hayro", rev = "5036c270d4734616914e9261ab92e53f9ddf0907", default-features = false, features = ["parallel"] }
-hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "5036c270d4734616914e9261ab92e53f9ddf0907", default-features = false, features = ["parallel"] }
-hayro-write = { git = "https://github.com/maxz411/hayro", rev = "5036c270d4734616914e9261ab92e53f9ddf0907" }
+hayro = { git = "https://github.com/maxz411/hayro", rev = "0f84d29fbb46842fd5a01301f0e6eb6ddfb3d51e", default-features = false, features = ["parallel"] }
+hayro-edit = { git = "https://github.com/maxz411/hayro", rev = "0f84d29fbb46842fd5a01301f0e6eb6ddfb3d51e", default-features = false, features = ["parallel"] }
+hayro-write = { git = "https://github.com/maxz411/hayro", rev = "0f84d29fbb46842fd5a01301f0e6eb6ddfb3d51e" }
 flate2 = "1"
 rayon = "1.12"
 vello_cpu = { version = "0.4.0", default-features = false, features = ["multithreading"] }
