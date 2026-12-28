@@ -4,7 +4,6 @@ use std::io::Write;
 
 use flate2::Compression;
 use flate2::write::ZlibEncoder;
-use rayon::prelude::*;
 
 use crate::kurbo::Rect;
 use crate::{Document, PixelFormat, RenderTarget, Renderer, Snapshot};
@@ -13,8 +12,9 @@ use crate::{Document, PixelFormat, RenderTarget, Renderer, Snapshot};
 const RESOLUTION: f64 = 300.;
 /// The longest side of one. Pages larger than A1 are reduced to it.
 const LONGEST: f64 = 10_000.;
-/// The longest side of a tile, the largest a region is drawn at.
-const TILE: u32 = 4096;
+/// The sides of a tile: as wide as a region is ever drawn, and low, as a page
+/// is held in memory a row of them at a time.
+const TILE: [u32; 2] = [4096, 1024];
 
 /// A part of a page, `x` and `y` pixels from its top left.
 pub struct Tile {
@@ -24,15 +24,21 @@ pub struct Tile {
 }
 
 impl Document {
-    /// `pages` as they are displayed, in that order and each once, as a PDF
-    /// that is as sharp as the file. `None` where the document isn't a PDF, or
-    /// a printer couldn't read what is made of it: it is encrypted or damaged.
-    /// [`Renderer::pictures`] then prints it.
+    /// A PDF of `pages`, in that order, for a printer: with the displayed
+    /// layer, without the annotations that are only for the screen, and never
+    /// encrypted. A PDF's pages stay as sharp as they are, those of other
+    /// formats become pictures. `None` if there is no such page.
     ///
     /// Whether the file may be printed ([`Document::may_print`]) is up to the
     /// host to honour.
     pub fn to_print(&self, pages: &[usize]) -> Option<Vec<u8>> {
-        self.pdf()?.with_pages(pages)
+        match self.pdf() {
+            Some(pdf) => hayro_write::pages_to_print(&pdf.pdf, pages).ok(),
+            None => {
+                let exist = pages.iter().all(|&page| page < self.page_count());
+                exist.then(|| pictures(&self.renderer(), pages))
+            }
+        }
     }
 }
 
@@ -46,14 +52,15 @@ impl Renderer {
     }
 
     /// A page drawn at `scale` pixels to a point, however large that makes it,
-    /// in tiles drawn one at a time.
+    /// in rows of tiles drawn one at a time. For a printer that takes pixels,
+    /// draw the pages of what [`Document::to_print`] gives.
     pub fn tiles(&self, page: usize, scale: f64) -> impl Iterator<Item = Tile> {
         let (width, height) = self.pixel_size(page, scale);
-        let starts = move |length: u32| (0..length).step_by(TILE as usize);
-        starts(height)
-            .flat_map(move |y| starts(width).map(move |x| (x, y)))
+        let starts = |length: u32, side: u32| (0..length).step_by(side as usize);
+        starts(height, TILE[1])
+            .flat_map(move |y| starts(width, TILE[0]).map(move |x| (x, y)))
             .filter_map(move |(x, y)| {
-                let (right, bottom) = ((x + TILE).min(width), (y + TILE).min(height));
+                let (right, bottom) = ((x + TILE[0]).min(width), (y + TILE[1]).min(height));
                 let at = |pixel: u32| f64::from(pixel) / scale;
                 let region = Rect::new(at(x), at(y), at(right), at(bottom))
                     .intersect(self.page_size(page).to_rect());
@@ -76,57 +83,56 @@ impl Renderer {
                 Some(Tile { x, y, picture })
             })
     }
+}
 
-    /// A PDF of a picture of each of `pages`, to print what
-    /// [`Document::to_print`] can't.
-    pub fn pictures(&self, pages: &[usize]) -> Vec<u8> {
-        let count = pages.len();
-        let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
-        let mut offsets = Vec::new();
-        let mut object = |out: &mut Vec<u8>, dict: String, stream: Option<&[u8]>| {
-            offsets.push(out.len());
-            let _ = writeln!(out, "{} 0 obj", offsets.len());
-            match stream {
-                None => out.extend_from_slice(format!("<< {dict} >>").as_bytes()),
-                Some(stream) => {
-                    let _ = writeln!(out, "<< {dict} /Length {} >>\nstream", stream.len());
-                    out.extend_from_slice(stream);
-                    out.extend_from_slice(b"\nendstream");
-                }
+/// A PDF of a picture of each of `pages`.
+fn pictures(renderer: &Renderer, pages: &[usize]) -> Vec<u8> {
+    let count = pages.len();
+    let mut out = b"%PDF-1.7\n%\xe2\xe3\xcf\xd3\n".to_vec();
+    let mut offsets = Vec::new();
+    let mut object = |out: &mut Vec<u8>, dict: String, stream: Option<&[u8]>| {
+        offsets.push(out.len());
+        let _ = writeln!(out, "{} 0 obj", offsets.len());
+        match stream {
+            None => out.extend_from_slice(format!("<< {dict} >>").as_bytes()),
+            Some(stream) => {
+                let _ = writeln!(out, "<< {dict} /Length {} >>\nstream", stream.len());
+                out.extend_from_slice(stream);
+                out.extend_from_slice(b"\nendstream");
             }
-            out.extend_from_slice(b"\nendobj\n");
-        };
-        object(&mut out, "/Type /Catalog /Pages 2 0 R".into(), None);
-        let kids: Vec<_> = (0..count).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
-        let kids = kids.join(" ");
-        let tree = format!("/Type /Pages /Count {count} /Kids [{kids}]");
-        object(&mut out, tree, None);
-        for (i, &page) in pages.iter().enumerate() {
-            let size = self.page_size(page);
-            let (width, height) = (size.width, size.height);
-            let (content, image) = (4 + i * 3, 5 + i * 3);
-            let dict = format!(
-                "/Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents {content} 0 R /Resources << /XObject << /X {image} 0 R >> >>"
-            );
-            object(&mut out, dict, None);
-            let draw = format!("{width} 0 0 {height} 0 0 cm /X Do");
-            object(&mut out, String::new(), Some(draw.as_bytes()));
-            let (dict, data) = picture(self, page);
-            let dict = format!("/Type /XObject /Subtype /Image {dict}");
-            object(&mut out, dict, Some(&data));
         }
-        let table = out.len();
-        let size = offsets.len() + 1;
-        let _ = write!(out, "xref\n0 {size}\n0000000000 65535 f\r\n");
-        for at in &offsets {
-            let _ = write!(out, "{at:010} 00000 n\r\n");
-        }
-        let _ = write!(
-            out,
-            "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"
+        out.extend_from_slice(b"\nendobj\n");
+    };
+    object(&mut out, "/Type /Catalog /Pages 2 0 R".into(), None);
+    let kids: Vec<_> = (0..count).map(|i| format!("{} 0 R", 3 + i * 3)).collect();
+    let kids = kids.join(" ");
+    let tree = format!("/Type /Pages /Count {count} /Kids [{kids}]");
+    object(&mut out, tree, None);
+    for (i, &page) in pages.iter().enumerate() {
+        let size = renderer.page_size(page);
+        let (width, height) = (size.width, size.height);
+        let (content, image) = (4 + i * 3, 5 + i * 3);
+        let dict = format!(
+            "/Type /Page /Parent 2 0 R /MediaBox [0 0 {width} {height}] /Contents {content} 0 R /Resources << /XObject << /X {image} 0 R >> >>"
         );
-        out
+        object(&mut out, dict, None);
+        let draw = format!("{width} 0 0 {height} 0 0 cm /X Do");
+        object(&mut out, String::new(), Some(draw.as_bytes()));
+        let (dict, data) = picture(renderer, page);
+        let dict = format!("/Type /XObject /Subtype /Image {dict}");
+        object(&mut out, dict, Some(&data));
     }
+    let table = out.len();
+    let size = offsets.len() + 1;
+    let _ = write!(out, "xref\n0 {size}\n0000000000 65535 f\r\n");
+    for at in &offsets {
+        let _ = write!(out, "{at:010} 00000 n\r\n");
+    }
+    let _ = write!(
+        out,
+        "trailer\n<< /Size {size} /Root 1 0 R >>\nstartxref\n{table}\n%%EOF\n"
+    );
+    out
 }
 
 /// A page's picture as an image's entries and data, in grays where it has no
@@ -135,27 +141,41 @@ fn picture(renderer: &Renderer, page: usize) -> (String, Vec<u8>) {
     let size = renderer.page_size(page);
     let scale = (RESOLUTION / 72.).min(LONGEST / size.width.max(size.height));
     let (width, height) = renderer.pixel_size(page, scale);
-    let row = width as usize;
-    let mut pixels = vec![[255; 4]; row * height as usize];
-    for Tile { x, y, picture } in renderer.tiles(page, scale) {
-        let wide = usize::from(picture.width).min(row - x as usize);
-        let from = picture.pixels.as_chunks::<4>().0;
-        let from = from.chunks_exact(picture.width.into());
-        for (to, from) in pixels.chunks_exact_mut(row).skip(y as usize).zip(from) {
-            to[x as usize..][..wide].copy_from_slice(&from[..wide]);
+    let row = width as usize * 3;
+    let new = || ZlibEncoder::new(Vec::new(), Compression::fast());
+    // Whether it has colour is only known at its end, so it is written as both.
+    let (mut color, mut gray) = (new(), Some(new()));
+    let mut tiles = renderer.tiles(page, scale).peekable();
+    for top in (0..height).step_by(TILE[1] as usize) {
+        let mut samples = vec![255; row * TILE[1].min(height - top) as usize];
+        while let Some(Tile { x, picture, .. }) = tiles.next_if(|tile| tile.y == top) {
+            let from = picture.pixels.chunks_exact(usize::from(picture.width) * 4);
+            for (to, from) in samples.chunks_exact_mut(row).zip(from) {
+                let to = to[x as usize * 3..].as_chunks_mut::<3>().0;
+                for (to, from) in to.iter_mut().zip(from.as_chunks::<4>().0) {
+                    to.copy_from_slice(&from[..3]);
+                }
+            }
+        }
+        // Writing to memory doesn't fail.
+        let _ = color.write_all(&samples);
+        let pixels = samples.as_chunks::<3>().0;
+        gray = gray.filter(|_| pixels.iter().all(|[r, g, b]| r == g && g == b));
+        if let Some(gray) = &mut gray {
+            let samples: Vec<u8> = pixels.iter().map(|pixel| pixel[0]).collect();
+            let _ = gray.write_all(&samples);
         }
     }
-    let gray = pixels.par_iter().all(|[r, g, b, _]| r == g && g == b);
-    let kept = if gray { 1 } else { 3 };
-    let samples = pixels.iter().flat_map(|pixel| &pixel[..kept]);
-    let samples: Vec<u8> = samples.copied().collect();
-    let mut zlib = ZlibEncoder::new(Vec::new(), Compression::fast());
-    let data = zlib.write_all(&samples).and_then(|()| zlib.finish());
-    let space = if gray { "DeviceGray" } else { "DeviceRGB" };
+    let space = if gray.is_some() {
+        "DeviceGray"
+    } else {
+        "DeviceRGB"
+    };
+    let data = gray.unwrap_or(color).finish().unwrap_or_default();
     let dict = format!(
         "/Width {width} /Height {height} /ColorSpace /{space} /BitsPerComponent 8 /Filter /FlateDecode"
     );
-    (dict, data.unwrap_or_default())
+    (dict, data)
 }
 
 #[cfg(test)]
@@ -194,12 +214,13 @@ mod tests {
         };
         let want = (200, 100, vec![255, 0, 0], vec![255; 3]);
         assert_eq!(look(&doc, 1), want);
-        for printed in [doc.to_print(&[1]).unwrap(), doc.renderer().pictures(&[1])] {
+        for printed in [doc.to_print(&[1]).unwrap(), pictures(&doc.renderer(), &[1])] {
             let printed = Document::new(printed).unwrap();
             assert_eq!(printed.page_count(), 1);
             assert_eq!(look(&printed, 0), want);
         }
         let all = Document::new(doc.to_print(&[0, 1]).unwrap()).unwrap();
         assert_eq!((all.page_count(), look(&all, 1)), (2, want));
+        assert!(doc.to_print(&[2]).is_none());
     }
 }

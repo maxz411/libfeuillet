@@ -3,7 +3,7 @@ use std::ptr::NonNull;
 use std::sync::atomic::AtomicBool;
 use std::sync::{Arc, OnceLock};
 
-use hayro_edit::{Annotation, Edit, Editable, Expected, Face, Form, Found, Layer};
+use hayro_edit::{Annotation, Control, Edit, Editable, Expected, Face, Form, Found, Layer};
 use hayro_interpret::hayro_syntax::{
     LoadPdfError, Pdf, PdfData, object::ObjectIdentifier, page::Page,
 };
@@ -724,35 +724,17 @@ impl PdfDocument {
 
     /// See [`Document::save`].
     pub(crate) fn save(&self, edits: &[Edit], modified: i64) -> Result<Vec<u8>, EditError> {
-        self.written(&self.user_layer(edits)?, Some(modified))
-    }
-
-    /// The file with the displayed layer and only `pages`, or `None` where a
-    /// printer couldn't read it or it can't be written.
-    #[cfg(not(target_arch = "wasm32"))]
-    pub(crate) fn with_pages(&self, pages: &[usize]) -> Option<Vec<u8>> {
-        if self.encryption().is_some() || self.source.xref().is_repaired() {
-            return None;
-        }
-        let all = self.written(&self.layer, None).ok()?;
-        if pages.iter().copied().eq(0..self.page_count()) {
-            return Some(all);
-        }
-        hayro_edit::with_pages(&reopen(&self.source, all).ok()?, pages).ok()
-    }
-
-    /// The opened bytes with `layer`'s update, verified.
-    fn written(&self, layer: &Layer, modified: Option<i64>) -> Result<Vec<u8>, EditError> {
+        let layer = self.user_layer(edits)?;
         let base = self.source.data().as_ref();
         if layer.edits.is_empty() {
             return Ok(base.to_vec());
         }
         let editor = self.editor()?;
-        let update = layer.write(&editor.pdf, &editor.editable, base.len(), modified)?;
+        let update = layer.write(&editor.pdf, &editor.editable, base.len(), Some(modified))?;
         let saved = Arc::new([base, &update.bytes].concat());
         let reread = reopen(&editor.pdf, saved.clone())?;
         update.expected.verify(&editor.pdf, &reread)?;
-        self.read_back(&reread, layer, &update.expected)?;
+        self.read_back(&reread, &layer, &update.expected)?;
         drop(reread);
         // The reread file is gone, so the buffer is ours again.
         Ok(Arc::try_unwrap(saved).unwrap_or_else(|saved| saved.to_vec()))
@@ -843,7 +825,16 @@ impl PdfDocument {
                 field: *field,
                 values: values.clone(),
                 faces: match faces.is_empty() {
-                    true => system_faces(values),
+                    true => {
+                        let fields = &self.form().fields;
+                        let filled = fields.iter().find(|f| f.object == *field);
+                        // A choice shows its options' labels.
+                        let labels = match filled.map(|field| &field.control) {
+                            Some(Control::Choice { options, .. }) => &options[..],
+                            _ => &[],
+                        };
+                        system_faces(values.iter().chain(labels.iter().map(|o| &o.label)))
+                    }
                     false => faces.clone(),
                 },
             },
@@ -854,15 +845,15 @@ impl PdfDocument {
 /// The system's fonts for what a field's own font and the standard ones, all
 /// of Latin letters, can't write.
 #[cfg(all(feature = "system-fonts", any(feature = "epub", feature = "markdown")))]
-fn system_faces(values: &[String]) -> Vec<Face> {
-    let text: String = values
-        .iter()
-        .flat_map(|value| value.chars())
+fn system_faces<'a>(shown: impl Iterator<Item = &'a String>) -> Vec<Face> {
+    let characters: BTreeSet<_> = shown
+        .flat_map(|text| text.chars())
         .filter(|c| *c > '\u{ff}')
         .collect();
-    if text.is_empty() {
+    if characters.is_empty() {
         return Vec::new();
     }
+    let text: String = characters.into_iter().collect();
     let faces = feuillet_flow::faces(&text).into_iter();
     faces
         .map(|font| Face {
@@ -873,7 +864,7 @@ fn system_faces(values: &[String]) -> Vec<Face> {
 }
 
 #[cfg(not(all(feature = "system-fonts", any(feature = "epub", feature = "markdown"))))]
-fn system_faces(_: &[String]) -> Vec<Face> {
+fn system_faces<'a>(_: impl Iterator<Item = &'a String>) -> Vec<Face> {
     Vec::new()
 }
 

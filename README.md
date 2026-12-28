@@ -18,7 +18,7 @@ Highlights, underlines, strike-outs, ink and notes are edited in a layer over th
 
 ## Printing
 
-`Document::to_print(&pages)` gives a PDF of those pages with the displayed layer, as sharp as the file. Where it can't (another format, an encrypted or a damaged file), `Renderer::pictures(&pages)` gives one of 300 dpi pictures. For a printer that takes pixels, `Renderer::tiles(page, scale)` draws a page at any size, part by part. `Document::may_print()` says whether the file's permissions allow printing. None of this is in the web build or the C library.
+`Document::to_print(&pages)` gives a PDF of those pages alone, with the displayed layer and without the annotations that are only for the screen. A PDF's pages stay as sharp as the file, encrypted or not; other formats' become 300 dpi pictures. For a printer that takes pixels, open that PDF and draw its pages with `Renderer::tiles(page, scale)`, at any size and part by part. `Document::may_print()` says whether the file's permissions allow printing. None of this is in the web build or the C library.
 
 ## JavaScript and TypeScript
 
